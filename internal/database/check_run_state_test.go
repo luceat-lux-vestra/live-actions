@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gateixeira/live-actions/models"
 	"github.com/stretchr/testify/require"
 )
 
@@ -63,15 +64,6 @@ func TestCheckRunStateReportsUncertainOrdering(t *testing.T) {
 	require.Equal(t, "completed", state.Observation.Event.CheckRun.Status)
 	require.True(t, state.OrderingUncertain)
 
-	// A conflicting completion at the same native timestamp is not silently
-	// represented as a reliable current conclusion.
-	done.CheckRun.Conclusion = "failure"
-	_, err = db.StoreCheckRunObservation(ctx, done, "conflict", now.Add(2*time.Minute))
-	require.NoError(t, err)
-	state, err = db.GetCheckRunState(ctx, 12, 41)
-	require.NoError(t, err)
-	require.True(t, state.OrderingUncertain)
-
 	_, err = db.GetCheckRunState(ctx, 13, 41)
 	require.ErrorIs(t, err, sql.ErrNoRows)
 }
@@ -122,4 +114,43 @@ func TestCheckRunRetentionPreservesWholeRecentIdentities(t *testing.T) {
 	history, err := db.ListCheckRunObservations(ctx, 12, 42, 0, 10)
 	require.NoError(t, err)
 	require.Len(t, history, 2)
+}
+
+func TestCheckRunStatePreciseTimestampOrdering(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	earlier := time.Date(2026, 12, 11, 12, 0, 0, 100100000, time.UTC)
+	later := earlier.Add(100 * time.Microsecond)
+	for _, tc := range []struct {
+		name      string
+		id        int64
+		second    time.Time
+		uncertain bool
+	}{
+		{"distinct sub-millisecond times", 41, later.In(time.FixedZone("offset", 9*3600)), false},
+		{"equal instant across offsets", 42, earlier.In(time.FixedZone("offset", 9*3600)), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			done := checkObservationEvent(12, tc.id, "completed", "completed")
+			done.CheckRun.CompletedAt = &earlier
+			done.CheckRun.Conclusion = "success"
+			_, err := db.StoreCheckRunObservation(ctx, done, "z", earlier)
+			require.NoError(t, err)
+			done.CheckRun.CompletedAt = &tc.second
+			done.CheckRun.Conclusion = "failure"
+			_, err = db.StoreCheckRunObservation(ctx, done, "a", later)
+			require.NoError(t, err)
+			state, err := db.GetCheckRunState(ctx, 12, tc.id)
+			require.NoError(t, err)
+			require.Equal(t, tc.uncertain, state.OrderingUncertain)
+			if tc.uncertain {
+				require.Equal(t, "success", state.Observation.Event.CheckRun.Conclusion)
+			} else {
+				require.Equal(t, "failure", state.Observation.Event.CheckRun.Conclusion)
+			}
+			states, err := db.ListCheckRunStates(ctx, models.CheckRunFilter{Limit: 10})
+			require.NoError(t, err)
+			require.Contains(t, states, state)
+		})
+	}
 }

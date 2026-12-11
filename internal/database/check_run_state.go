@@ -8,16 +8,16 @@ import (
 	"github.com/gateixeira/live-actions/models"
 )
 
+// nativeTimeLayout is fixed-width UTC with nanosecond precision for lexical ordering.
+const nativeTimeLayout = "2006-01-02T15:04:05.000000000Z"
+
 // checkEvidenceColumns and checkEvidenceOrder are shared by detail and list
 // queries so native timestamp and tie-break rules cannot diverge.
 const checkEvidenceColumns = `
 	id, repository_id, check_run_id, delivery_id, received_at_ms, snapshot,
 	json_extract(snapshot, '$.check_run.status') AS native_status,
 	COALESCE(json_extract(snapshot, '$.check_run.conclusion'), '') AS conclusion,
-	CASE WHEN json_extract(snapshot, '$.check_run.status') = 'completed'
-		THEN julianday(json_extract(snapshot, '$.check_run.completed_at'))
-		ELSE julianday(json_extract(snapshot, '$.check_run.started_at'))
-	END AS event_time`
+	event_time`
 
 const checkEvidenceOrder = "event_time DESC, (native_status = 'completed') DESC, delivery_id DESC"
 

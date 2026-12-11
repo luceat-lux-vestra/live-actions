@@ -31,7 +31,7 @@ func (db *DBWrapper) StoreCommitStatusObservation(ctx context.Context, event mod
 	}
 	// Fixed-width UTC timestamps retain fractional precision and sort
 	// chronologically without relying on local time zones or SQLite floats.
-	createdAt := event.CreatedAt.UTC().Format("2006-01-02T15:04:05.000000000Z")
+	createdAt := event.CreatedAt.UTC().Format(nativeTimeLayout)
 	result, err := db.writeDB.ExecContext(ctx, `
 		INSERT INTO commit_status_observations
 			(repository_id, status_id, commit_sha, context_key, delivery_id, created_at, received_at_ms, snapshot)

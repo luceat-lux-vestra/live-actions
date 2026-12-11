@@ -25,12 +25,21 @@ func (db *DBWrapper) StoreCheckRunObservation(ctx context.Context, event models.
 	if _, err := models.DecodeCheckRunEvent(snapshot); err != nil {
 		return false, err
 	}
+	// Persist an exact, nullable UTC ordering key without changing the native snapshot.
+	stamp := event.CheckRun.StartedAt
+	if event.CheckRun.Status == "completed" {
+		stamp = event.CheckRun.CompletedAt
+	}
+	var eventTime any
+	if stamp != nil {
+		eventTime = stamp.UTC().Format(nativeTimeLayout)
+	}
 	result, err := db.writeDB.ExecContext(ctx, `
 		INSERT INTO check_run_observations
-			(repository_id, check_run_id, delivery_id, received_at_ms, snapshot)
-		VALUES (?, ?, ?, ?, ?)
+			(repository_id, check_run_id, delivery_id, received_at_ms, snapshot, event_time)
+		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT (repository_id, check_run_id, delivery_id) DO NOTHING`,
-		event.Repository.ID, event.CheckRun.ID, deliveryID, receivedAt.UnixMilli(), string(snapshot))
+		event.Repository.ID, event.CheckRun.ID, deliveryID, receivedAt.UnixMilli(), string(snapshot), eventTime)
 	if err != nil {
 		return false, fmt.Errorf("store check observation: %w", err)
 	}

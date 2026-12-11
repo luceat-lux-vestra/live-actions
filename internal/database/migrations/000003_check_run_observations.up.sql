@@ -7,6 +7,7 @@ CREATE TABLE check_run_observations (
     delivery_id TEXT NOT NULL CHECK (length(delivery_id) > 0),
     received_at_ms INTEGER NOT NULL,
     snapshot TEXT NOT NULL,
+    event_time TEXT,
     UNIQUE (repository_id, check_run_id, delivery_id)
 );
 

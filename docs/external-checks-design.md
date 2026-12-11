@@ -212,6 +212,20 @@ Replay workers now start after the handler registry is populated.
 Actual provider webhook capture and full repository build/test remain
 required. The README documents opt-in subscriptions and freshness limits.
 
+## Review hardening: replay and timestamp precision
+
+Transient failures during persisted replay remain pending; only permanent
+handler errors are marked failed. Both spill serializers retain fractional
+receipt timestamps. Age eligibility compares normalized SQLite date values
+to remain compatible with older timestamp strings; eligibility is not a
+native lifecycle ordering key. Observation receipt storage remains millisecond
+resolution. The unreleased migration 000003 now stores a nullable fixed-width
+UTC nanosecond event_time key, computed at insertion from native timestamps.
+Detail/list selection and conflict detection share this exact key. Existing
+production schema versions 1–2 upgrade normally; recreate disposable
+pre-release databases created with the earlier migration 000003.
+Legacy status publication ordering uses the same timestamp format.
+
 ## Boundaries
 
 - Use the existing transport-neutral `WebhookHandler.Ingest` and
