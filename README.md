@@ -115,13 +115,16 @@ To repair such runs using GitHub's authoritative state, configure:
 |----------|---------|-------------|
 | `RUN_RECONCILIATION_TOKEN` | unset (disabled) | Separate read-only GitHub token with Actions read permission for monitored repositories |
 | `RUN_RECONCILIATION_INTERVAL_MINUTES` | `15` | Interval between bounded reconciliation sweeps |
-| `RUN_RECONCILIATION_MIN_AGE_MINUTES` | `60` | Minimum age of a run's last observed update before querying GitHub |
+| `RUN_RECONCILIATION_MIN_AGE_MINUTES` | `60` | Minimum age of the stored GitHub `updated_at` (or `created_at` if missing) before querying GitHub |
 
 The service checks up to 20 eligible runs per sweep, starting at startup.
 It uses the configured `GITHUB_HOST` and validates stored run URLs against
 that host. Nonterminal responses, missing records, and API failures do not
-invent a completed status. A confirmed completion updates only an unchanged
-local nonterminal row and emits the existing workflow SSE update.
+invent a completed status. A confirmed completion updates a local row only if
+its ID, nonterminal status, stored update and creation timestamps, and run URL
+still match the selected snapshot. The authoritative completion must not be
+older than the stored update (or creation time when missing). It also restores
+the run start time if supplied and emits the existing workflow SSE update.
 No extra API calls occur without the separate reconciliation token, even
 when the WebSocket transport is configured.
 

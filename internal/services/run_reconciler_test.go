@@ -155,3 +155,35 @@ func TestRunReconcilerOnlyBacksOffForRateLimits(t *testing.T) {
 		})
 	}
 }
+
+func TestRunReconcilerNormalizesHTTPSHost(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		host    string
+		runHost string
+		apiBase string
+	}{
+		{"public default port", "github.com:443", "github.com", "https://api.github.com"},
+		{"public URL default port", "github.com", "github.com:443", "https://api.github.com"},
+		{"public uppercase", "GITHUB.COM:443", "github.com:443", "https://api.github.com"},
+		{"enterprise cloud", "tenant.ghe.com:443", "tenant.ghe.com", "https://api.tenant.ghe.com"},
+		{"enterprise server default", "git.example.org:443", "git.example.org", "https://git.example.org/api/v3"},
+		{"enterprise server custom", "git.example.org:8443", "git.example.org:8443", "https://git.example.org:8443/api/v3"},
+		{"enterprise server port mismatch", "git.example.org:8443", "git.example.org", ""},
+		{"public port mismatch", "github.com", "github.com:8443", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := NewRunReconciler(nil, tc.host, "test-token", time.Minute, time.Hour, nil)
+			require.NoError(t, err)
+			endpoint, err := r.endpoint(database.RunReconciliationCandidate{
+				ID: 41, HTMLURL: "https://" + tc.runHost + "/owner/repo/actions/runs/41",
+			})
+			if tc.apiBase == "" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.apiBase+"/repos/owner/repo/actions/runs/41", endpoint)
+		})
+	}
+}

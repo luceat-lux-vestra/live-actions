@@ -50,6 +50,7 @@ func NewRunReconciler(store runReconciliationStore, host, token string, interval
 	if token == "" || interval <= 0 || minAge <= 0 {
 		return nil, fmt.Errorf("reconciliation requires a token and positive durations")
 	}
+	host = normalizeReconciliationHost(u)
 	apiBase := "https://" + host + "/api/v3"
 	switch {
 	case strings.EqualFold(host, "github.com"):
@@ -83,11 +84,21 @@ func (r *RunReconciler) Run(ctx context.Context) {
 	}
 }
 
+// normalizeReconciliationHost treats an explicit default HTTPS port as
+// equivalent to an omitted port, preserving non-default GHES ports.
+func normalizeReconciliationHost(u *url.URL) string {
+	host := strings.ToLower(u.Host)
+	if u.Port() == "443" {
+		return strings.TrimSuffix(host, ":443")
+	}
+	return host
+}
+
 // endpoint derives only the repository path from a validated run URL.
 // Credentials are never sent to the hostname supplied by webhook data.
 func (r *RunReconciler) endpoint(candidate database.RunReconciliationCandidate) (string, error) {
 	u, err := url.Parse(candidate.HTMLURL)
-	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, r.host) || u.User != nil {
+	if err != nil || u.Scheme != "https" || normalizeReconciliationHost(u) != r.host || u.User != nil {
 		return "", fmt.Errorf("run URL does not match configured GitHub host")
 	}
 	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
