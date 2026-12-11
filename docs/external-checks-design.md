@@ -71,6 +71,30 @@ Existing runner metrics and workflow storage remain unchanged. The migration
 creates an empty table for existing installations. Actual webhook capture
 and full repository test execution remain pending.
 
+## Observed-state projection and retention
+
+A representative observation is selected per repository/check identity.
+Completed observations use the native completion time; nonterminal
+observations use the native start time. Dated evidence sorts ahead of
+undated evidence. Equal or absent timestamps favor completed observations
+and use delivery ID as a deterministic, non-chronological tie-breaker.
+The projection returns an explicit ordering-uncertain flag whenever
+conflicting status/conclusion evidence has equal or incomparable timestamps.
+An undated queued creation followed by a completion may therefore be
+flagged uncertain, even if it was an ordinary lifecycle. A dated later
+start can supersede an earlier completion; this is observed evidence,
+not proof of a distinct attempt. Do not label the projection a verified
+live state or infer a running transition that was never observed.
+
+Existing DATA_RETENTION_DAYS cleanup now expires entire check identities
+whose newest receipt precedes the cutoff. It retains older completion
+evidence for identities with newer observations, so cleanup alone cannot
+regress their displayed state. Deduplication is scoped to retained history.
+The unreleased migration uses AUTOINCREMENT for non-reused local cursors.
+The lookup is scoped to one indexed identity; cross-check pagination
+and filtering will be designed separately for dashboard workloads.
+The webhook handler is not registered yet. No external API is called.
+
 ## Boundaries
 
 - Use the existing transport-neutral `WebhookHandler.Ingest` and

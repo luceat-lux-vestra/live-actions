@@ -1,7 +1,7 @@
 -- Store typed observations, not entire webhook payloads. Delivery receipt
 -- order is not authoritative check lifecycle order.
 CREATE TABLE check_run_observations (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     repository_id INTEGER NOT NULL CHECK (repository_id > 0),
     check_run_id INTEGER NOT NULL CHECK (check_run_id > 0),
     delivery_id TEXT NOT NULL CHECK (length(delivery_id) > 0),

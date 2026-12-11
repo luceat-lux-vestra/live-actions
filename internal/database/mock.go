@@ -138,3 +138,9 @@ func (m *MockDatabase) ListCheckRunObservations(ctx context.Context, repositoryI
 	args := m.Called(ctx, repositoryID, checkRunID, afterID, limit)
 	return args.Get(0).([]models.CheckRunObservation), args.Error(1)
 }
+
+// GetCheckRunState returns the configured observed state and error.
+func (m *MockDatabase) GetCheckRunState(ctx context.Context, repositoryID, checkRunID int64) (models.CheckRunState, error) {
+	args := m.Called(ctx, repositoryID, checkRunID)
+	return args.Get(0).(models.CheckRunState), args.Error(1)
+}

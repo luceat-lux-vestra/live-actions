@@ -24,6 +24,9 @@ type DatabaseInterface interface {
 	StoreCheckRunObservation(ctx context.Context, event models.CheckRunEvent, deliveryID string, receivedAt time.Time) (bool, error)
 	ListCheckRunObservations(ctx context.Context, repositoryID, checkRunID, afterID int64, limit int) ([]models.CheckRunObservation, error)
 
+	// GetCheckRunState returns the strongest observed state, not an authoritative live status.
+	GetCheckRunState(ctx context.Context, repositoryID, checkRunID int64) (models.CheckRunState, error)
+
 	// Metrics Snapshots
 	InsertMetricsSnapshot(ctx context.Context, running, queued int) error
 	GetMetricsHistory(ctx context.Context, since time.Duration) ([]models.MetricsSnapshot, error)
