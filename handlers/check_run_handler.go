@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/gateixeira/live-actions/internal/services"
@@ -95,7 +96,7 @@ func (h *CheckRunHandler) HandleEvent(data []byte, sequence *models.EventSequenc
 	if err != nil {
 		return fmt.Errorf("invalid check_run observation: %v: %w", err, services.ErrPermanent)
 	}
-	if sequence == nil || sequence.DeliveryID == "" || sequence.ReceivedAt.IsZero() {
+	if sequence == nil || strings.TrimSpace(sequence.DeliveryID) == "" || sequence.ReceivedAt.IsZero() {
 		return fmt.Errorf("missing check_run delivery metadata: %w", services.ErrPermanent)
 	}
 	inserted, err := h.db.StoreCheckRunObservation(context.Background(), event, sequence.DeliveryID, sequence.ReceivedAt)

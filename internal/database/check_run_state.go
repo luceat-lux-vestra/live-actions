@@ -78,33 +78,40 @@ func (db *DBWrapper) ListCheckRunStates(ctx context.Context, filter models.Check
 		filter.Limit < 1 || filter.Limit > 101 || len(filter.Status) > 128 {
 		return nil, fmt.Errorf("invalid check filters or pagination")
 	}
+	// Walk first observations in descending cursor order and project each
+	// candidate using its indexed identity. Avoid ranking the entire retained
+	// history on every refresh; selective filters may still require a scan.
 	rows, err := db.readDB.QueryContext(ctx, `
-		WITH evidence AS (
-			SELECT `+checkEvidenceColumns+`
-			FROM check_run_observations
-			WHERE (? = 0 OR repository_id = ?)
-		), ranked AS (
-			SELECT *,
-				ROW_NUMBER() OVER (PARTITION BY repository_id, check_run_id ORDER BY `+checkEvidenceOrder+`) AS rank,
-				MIN(id) OVER (PARTITION BY repository_id, check_run_id) AS first_id,
-				MAX(received_at_ms) OVER (PARTITION BY repository_id, check_run_id) AS last_received
-			FROM evidence
-		), page AS (
-			SELECT * FROM ranked
-			WHERE rank = 1
-				AND (? = 0 OR first_id < ?)
-				AND (? = '' OR native_status = ?)
+		WITH evidence AS NOT MATERIALIZED (
+			SELECT `+checkEvidenceColumns+` FROM check_run_observations
+		), page AS MATERIALIZED (
+			SELECT chosen.*, first.id AS first_id
+			FROM check_run_observations first
+			JOIN evidence chosen ON chosen.id = (
+				SELECT candidate.id FROM evidence candidate
+				WHERE candidate.repository_id = first.repository_id AND candidate.check_run_id = first.check_run_id
+				ORDER BY `+checkEvidenceOrder+` LIMIT 1
+			)
+			WHERE (? = 0 OR first.repository_id = ?)
+				AND (? = 0 OR first.id < ?)
+				AND NOT EXISTS (
+					SELECT 1 FROM check_run_observations earlier
+					WHERE earlier.repository_id = first.repository_id AND earlier.check_run_id = first.check_run_id
+						AND earlier.id < first.id
+				)
+				AND (? = '' OR chosen.native_status = ?)
 				AND (NOT ? OR NOT (
-					COALESCE(json_extract(snapshot, '$.check_run.app.slug'), '') = 'github-actions'
-					AND COALESCE(json_extract(snapshot, '$.check_run.app.owner.login'), '') = 'github'
-					AND COALESCE(json_extract(snapshot, '$.check_run.app.id'), 0) > 0))
+					COALESCE(json_extract(chosen.snapshot, '$.check_run.app.slug'), '') = 'github-actions'
+					AND COALESCE(json_extract(chosen.snapshot, '$.check_run.app.owner.login'), '') = 'github'
+					AND COALESCE(json_extract(chosen.snapshot, '$.check_run.app.id'), 0) > 0))
 				AND (? = 0 OR
-					CASE WHEN COALESCE(json_extract(snapshot, '$.check_run.app.id'), 0) > 0
-						THEN json_extract(snapshot, '$.check_run.app.id') ELSE -1 END = ?)
-			ORDER BY first_id DESC LIMIT ?
+					CASE WHEN COALESCE(json_extract(chosen.snapshot, '$.check_run.app.id'), 0) > 0
+						THEN json_extract(chosen.snapshot, '$.check_run.app.id') ELSE -1 END = ?)
+			ORDER BY first.id DESC LIMIT ?
 		)
 		SELECT chosen.id, chosen.delivery_id, chosen.received_at_ms, chosen.snapshot,
-			chosen.last_received,
+			(SELECT MAX(received_at_ms) FROM check_run_observations other
+				WHERE other.repository_id = chosen.repository_id AND other.check_run_id = chosen.check_run_id),
 			EXISTS (
 				SELECT 1 FROM evidence other
 				WHERE other.repository_id = chosen.repository_id AND other.check_run_id = chosen.check_run_id

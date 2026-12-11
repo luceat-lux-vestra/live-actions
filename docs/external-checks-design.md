@@ -191,6 +191,27 @@ and keyset pagination. Both use the same SSE invalidation, cancellation,
 fallback polling, and safe external-link handling. Only the selected
 view is mounted and polls. No cross-source equivalence is inferred.
 
+## Query cost and integration audit
+
+The initial check list ranked all retained observations per request.
+The list now walks first observations in descending cursor order, uses
+indexed identity lookups for each candidate, and calculates uncertainty
+only for the selected page. Detail projection semantics are unchanged.
+A local Python SQLite 3.46.1 in-memory synthetic comparison with two
+observations per identity, 20 repositories and 26-row pages returned
+identical rows for all, repository, provider/status, cursor and empty
+filters at 10,000 and 100,000 observations. At 100,000 observations,
+median of three executions (milliseconds, old -> new):
+all 592.7 -> 0.3; repository 35.5 -> 0.5; provider/status 585.1 -> 2.7;
+cursor 549.2 -> 3.6; empty 546.4 -> 264.6. These are not S10 or
+modernc driver production benchmarks. Sparse/empty filters, discovery,
+legacy status lists and cleanup can still scan retained history.
+No materialized state table was introduced.
+
+Replay workers now start after the handler registry is populated.
+Actual provider webhook capture and full repository build/test remain
+required. The README documents opt-in subscriptions and freshness limits.
+
 ## Boundaries
 
 - Use the existing transport-neutral `WebhookHandler.Ingest` and
