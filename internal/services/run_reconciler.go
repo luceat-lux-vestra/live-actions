@@ -137,13 +137,14 @@ func (r *RunReconciler) sweep(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		r.cursor = candidate.ID
 		if err := r.reconcile(ctx, candidate); err != nil {
 			logger.Logger.Warn("Workflow run reconciliation failed", zap.Int64("run_id", candidate.ID), zap.Error(err))
 		}
 		if time.Now().Before(r.retryAt) {
 			return
 		}
+		// Keep a throttled candidate eligible for the next sweep.
+		r.cursor = candidate.ID
 	}
 	if len(candidates) < reconciliationBatchSize || r.cursor >= r.upperID {
 		r.cursor, r.upperID = 0, 0

@@ -165,7 +165,7 @@ func TestRunReconcilerOnlyBacksOffForRateLimits(t *testing.T) {
 			if tc.rateLimit {
 				require.Zero(t, store.completed)
 				require.True(t, r.retryAt.After(time.Now()))
-				require.EqualValues(t, 41, r.cursor)
+				require.Zero(t, r.cursor)
 				if tc.headers["Retry-After"] == "120" {
 					require.True(t, time.Until(r.retryAt) > time.Minute)
 				}
@@ -274,4 +274,67 @@ func TestRunReconcilerResetsAtQuietTail(t *testing.T) {
 	r.sweep(context.Background())
 	require.Zero(t, r.cursor)
 	require.Zero(t, r.upperID)
+}
+
+func TestRunReconcilerRetriesThrottledCandidateAfterBackoff(t *testing.T) {
+	logger.InitLogger("error")
+	store := &reconciliationTestStore{candidates: []database.RunReconciliationCandidate{
+		{ID: 41, HTMLURL: "https://github.com/owner/repo/actions/runs/41"},
+		{ID: 42, HTMLURL: "https://github.com/owner/repo/actions/runs/42"},
+	}}
+	var mu sync.Mutex
+	var requested []string
+	budget := 1
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		requested = append(requested, req.URL.Path)
+		if budget == 0 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		budget--
+		switch req.URL.Path {
+		case "/repos/owner/repo/actions/runs/41":
+			_, _ = fmt.Fprint(w, `{"id":41,"status":"in_progress"}`)
+		case "/repos/owner/repo/actions/runs/42":
+			_, _ = fmt.Fprint(w, `{"id":42,"status":"completed","conclusion":"success","updated_at":"2026-01-01T01:00:00Z"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	r, err := NewRunReconciler(store, "github.com", "test-token", time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	r.apiBase = srv.URL
+	ctx := context.Background()
+
+	r.sweep(ctx)
+	require.Zero(t, store.completed)
+	require.EqualValues(t, 41, r.cursor)
+	require.EqualValues(t, 42, r.upperID)
+	require.True(t, r.retryAt.After(time.Now()))
+
+	// A sweep during backoff must not consume another request.
+	r.sweep(ctx)
+	mu.Lock()
+	firstRequests := append([]string(nil), requested...)
+	budget = 1
+	mu.Unlock()
+	require.Equal(t, []string{
+		"/repos/owner/repo/actions/runs/41",
+		"/repos/owner/repo/actions/runs/42",
+	}, firstRequests)
+
+	// Simulate the next budget window without sleeping.
+	r.retryAt = time.Now().Add(-time.Second)
+	r.sweep(ctx)
+	require.Equal(t, 1, store.completed)
+	require.Equal(t, "success", store.result)
+	require.Zero(t, r.cursor)
+	require.Zero(t, r.upperID)
+	mu.Lock()
+	allRequests := append([]string(nil), requested...)
+	mu.Unlock()
+	require.Equal(t, append(firstRequests, "/repos/owner/repo/actions/runs/42"), allRequests)
 }
