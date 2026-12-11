@@ -139,3 +139,50 @@ export interface LabelDemandResponse {
 export interface RepositoriesResponse {
   repositories: string[]
 }
+
+export interface CheckRunOption {
+  id: number
+  label: string
+}
+
+export interface CheckRunOptions {
+  repositories: CheckRunOption[]
+  providers: CheckRunOption[]
+  truncated: boolean
+}
+
+export interface CheckRunQuery {
+  repositoryId: string
+  appId: string
+  status: string
+  beforeId: string
+}
+
+export interface CheckRunState {
+  first_observation_id: number
+  last_received_at: string
+  ordering_uncertain: boolean
+  observation: {
+    event: {
+      repository: { id: number; full_name: string }
+      check_run: {
+        id: number
+        name: string
+        head_sha: string
+        status: string
+        conclusion: string
+        details_url: string
+        html_url: string
+        started_at: string | null
+        completed_at: string | null
+        app: { id: number; name: string; slug: string; owner?: { login: string } | null } | null
+        pull_requests: { number: number; base: { repo: { id: number; full_name: string } } }[] | null
+      }
+    }
+  }
+}
+
+export interface CheckRunStatesResponse {
+  checks: CheckRunState[]
+  next_before_id: number
+}

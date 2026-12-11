@@ -6,6 +6,9 @@ import type {
   LabelDemandResponse,
   RepositoriesResponse,
   Period,
+  CheckRunOptions,
+  CheckRunStatesResponse,
+  CheckRunQuery,
 } from './types'
 
 let csrfToken: string | null = null
@@ -38,10 +41,11 @@ function headers(): Record<string, string> {
   return h
 }
 
-async function fetchJson<T>(url: string): Promise<T> {
+async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(url, {
     headers: headers(),
     credentials: 'same-origin',
+    signal,
   })
   if (res.status === 403) {
     // CSRF token may be stale after server restart — refresh and retry once
@@ -49,6 +53,7 @@ async function fetchJson<T>(url: string): Promise<T> {
     const retry = await fetch(url, {
       headers: headers(),
       credentials: 'same-origin',
+      signal,
     })
     if (!retry.ok) throw new Error(`${retry.status} ${retry.statusText}`)
     return retry.json()
@@ -97,4 +102,19 @@ export async function getLabelDemand(
 
 export async function getRepositories(): Promise<RepositoriesResponse> {
   return fetchJson('/api/repositories')
+}
+
+export function getCheckRunOptions(signal?: AbortSignal): Promise<CheckRunOptions> {
+  return fetchJson('/api/external-checks/options', signal)
+}
+
+export function getCheckRunStates(query: CheckRunQuery, signal?: AbortSignal): Promise<CheckRunStatesResponse> {
+  const params = new URLSearchParams({
+    repository_id: query.repositoryId,
+    app_id: query.appId,
+    status: query.status,
+    before_id: query.beforeId,
+    limit: '25',
+  })
+  return fetchJson('/api/external-checks?' + params.toString(), signal)
 }

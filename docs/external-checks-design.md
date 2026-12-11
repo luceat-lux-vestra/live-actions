@@ -142,6 +142,18 @@ providers, so a filter may return no representative state.
 Native Actions classification is still pending; the check view is
 separate from runner metrics and must not imply every app is external.
 
+## Frontend increment
+
+The External Checks navigation entry uses independent repository/app ID
+filters and a native status input. It displays retained observations,
+native conclusions, ordering uncertainty and native/receipt timestamps.
+Links are rendered only for absolute HTTP(S) URLs without credentials.
+The existing SSE connection receives external_checks_update; the view
+uses throttled invalidations, reconnect refresh and a 30-second fallback
+poll. Requests are cancelled when filter/page context changes. The
+view currently includes native Actions checks with an explicit notice;
+automatic native classification and legacy statuses are still pending.
+
 ## Boundaries
 
 - Use the existing transport-neutral `WebhookHandler.Ingest` and

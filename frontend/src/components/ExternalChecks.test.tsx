@@ -1,0 +1,61 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { ExternalChecks } from './ExternalChecks'
+import type { CheckRunState } from '../api/types'
+
+const { getCheckRunOptions, getCheckRunStates } = vi.hoisted(() => ({
+  getCheckRunOptions: vi.fn(),
+  getCheckRunStates: vi.fn(),
+}))
+vi.mock('../api/client', () => ({ getCheckRunOptions, getCheckRunStates }))
+
+const state: CheckRunState = {
+  first_observation_id: 1,
+  last_received_at: '2026-12-11T12:01:00Z',
+  ordering_uncertain: true,
+  observation: { event: {
+    repository: { id: 12, full_name: 'owner/repo' },
+    check_run: {
+      id: 41, name: 'Quality Gate', head_sha: '0123456789', status: 'completed',
+      conclusion: 'neutral', details_url: 'javascript:alert(1)', html_url: '',
+      started_at: null, completed_at: null, app: { id: 88, name: 'Arbitrary App', slug: 'arbitrary' },
+      pull_requests: [],
+    },
+  } },
+}
+
+describe('ExternalChecks', () => {
+  beforeEach(() => {
+    getCheckRunOptions.mockResolvedValue({
+      repositories: [{ id: 12, label: 'owner/repo' }],
+      providers: [{ id: 88, label: 'Arbitrary App' }],
+      truncated: false,
+    })
+    getCheckRunStates.mockResolvedValue({ checks: [state], next_before_id: 1 })
+  })
+  afterEach(() => {
+    cleanup()
+    vi.resetAllMocks()
+  })
+
+  it('renders native values and uncertainty without unsafe links', async () => {
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    expect(await screen.findByText('Quality Gate')).toBeInTheDocument()
+    expect(screen.getByText('neutral')).toBeInTheDocument()
+    expect(screen.getByText('Ordering uncertain')).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Quality Gate' })).not.toBeInTheDocument()
+  })
+
+  it('uses stable provider identity and resets pagination on filter changes', async () => {
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await screen.findByText('Quality Gate')
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ beforeId: '1' }), expect.any(AbortSignal),
+    ))
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: '88' } })
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ appId: '88', beforeId: '0' }), expect.any(AbortSignal),
+    ))
+  })
+})
