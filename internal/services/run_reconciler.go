@@ -18,7 +18,10 @@ import (
 	"go.uber.org/zap"
 )
 
-const reconciliationBatchSize = 20
+const (
+	reconciliationBatchSize     = 20
+	maxReconciliationRedirects = 3
+)
 
 var repositorySegment = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
@@ -64,10 +67,8 @@ func NewRunReconciler(store runReconciliationStore, host, token string, interval
 		store: store, host: host, apiBase: apiBase, token: token,
 		interval: interval, minAge: minAge, notify: notify,
 		client: &http.Client{
-			Timeout: 10 * time.Second,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+			Timeout:       10 * time.Second,
+			CheckRedirect: checkReconciliationRedirect,
 		},
 	}, nil
 }
@@ -94,6 +95,20 @@ func normalizeReconciliationHost(u *url.URL) string {
 		return strings.TrimSuffix(host, ":443")
 	}
 	return host
+}
+
+// checkReconciliationRedirect allows repository rename/transfer redirects only
+// within the trusted HTTPS origin of the initial API request.
+func checkReconciliationRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) == 0 || len(via) > maxReconciliationRedirects {
+		return http.ErrUseLastResponse
+	}
+	origin := via[0].URL
+	if origin.Scheme != "https" || req.URL.Scheme != origin.Scheme ||
+		req.URL.User != nil || normalizeReconciliationHost(req.URL) != normalizeReconciliationHost(origin) {
+		return http.ErrUseLastResponse
+	}
+	return nil
 }
 
 // endpoint derives only the repository path from a validated run URL.

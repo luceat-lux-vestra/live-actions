@@ -121,7 +121,9 @@ The service checks up to 20 eligible runs per sweep, starting at startup.
 Each scan captures a maximum run ID, so continuous new arrivals cannot
 indefinitely postpone revisiting older runs.
 It uses the configured `GITHUB_HOST` and validates stored run URLs against
-that host. Nonterminal responses, missing records, and API failures do not
+that host. Repository rename or transfer redirects are followed only within
+the original HTTPS API origin, up to three redirects per request.
+Nonterminal responses, missing records, and API failures do not
 invent a completed status. A confirmed completion updates a local row only if
 its ID, nonterminal status, stored update and creation timestamps, and run URL
 still match the selected snapshot. The authoritative completion must not be

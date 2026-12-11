@@ -338,3 +338,117 @@ func TestRunReconcilerRetriesThrottledCandidateAfterBackoff(t *testing.T) {
 	mu.Unlock()
 	require.Equal(t, append(firstRequests, "/repos/owner/repo/actions/runs/42"), allRequests)
 }
+
+func TestRunReconcilerRedirectPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		origin string
+		target string
+		hops   int
+		allow  bool
+	}{
+		{"same origin", "https://api.github.com/repos/old/repo", "https://api.github.com/repositories/123", 1, true},
+		{"default port", "https://api.github.com", "https://API.GITHUB.COM:443/repositories/123", 1, true},
+		{"enterprise port", "https://git.example.org:8443/api/v3", "https://git.example.org:8443/api/v3/repositories/123", 1, true},
+		{"third hop", "https://api.github.com", "https://api.github.com/repositories/123", 3, true},
+		{"fourth hop", "https://api.github.com", "https://api.github.com/repositories/123", 4, false},
+		{"external origin", "https://api.github.com", "https://example.org/repositories/123", 1, false},
+		{"subdomain", "https://api.github.com", "https://other.api.github.com/repositories/123", 1, false},
+		{"downgrade", "https://api.github.com", "http://api.github.com/repositories/123", 1, false},
+		{"different port", "https://git.example.org:8443", "https://git.example.org/repositories/123", 1, false},
+		{"userinfo", "https://api.github.com", "https://user@api.github.com/repositories/123", 1, false},
+		{"insecure initial origin", "http://api.github.com", "http://api.github.com/repositories/123", 1, false},
+		{"missing history", "https://api.github.com", "https://api.github.com/repositories/123", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origin, err := http.NewRequest(http.MethodGet, tc.origin, nil)
+			require.NoError(t, err)
+			target, err := http.NewRequest(http.MethodGet, tc.target, nil)
+			require.NoError(t, err)
+			via := make([]*http.Request, tc.hops)
+			for i := range via {
+				via[i] = origin
+			}
+			err = checkReconciliationRedirect(target, via)
+			if tc.allow {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, http.ErrUseLastResponse)
+			}
+		})
+	}
+}
+
+func TestRunReconcilerFollowsOnlyTrustedRedirects(t *testing.T) {
+	logger.InitLogger("error")
+	for _, tc := range []struct {
+		name        string
+		code        int
+		mode        string
+		want        int
+		wantRequest int
+	}{
+		{"renamed", http.StatusMovedPermanently, "same", 1, 2},
+		{"transferred", http.StatusTemporaryRedirect, "same", 1, 2},
+		{"wrong final ID", http.StatusMovedPermanently, "wrong ID", 0, 2},
+		{"cross origin", http.StatusTemporaryRedirect, "external", 0, 1},
+		{"HTTPS downgrade", http.StatusTemporaryRedirect, "downgrade", 0, 1},
+		{"redirect loop", http.StatusMovedPermanently, "loop", 0, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const token = "test-token"
+			var mu sync.Mutex
+			var requestCount, externalCount int
+			var badAuth bool
+			external := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				mu.Lock()
+				externalCount++
+				mu.Unlock()
+				w.WriteHeader(http.StatusForbidden)
+			}))
+			defer external.Close()
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				mu.Lock()
+				requestCount++
+				badAuth = badAuth || req.Header.Get("Authorization") != "Bearer "+token
+				mu.Unlock()
+				if req.URL.Path == "/repositories/123/actions/runs/41" {
+					id := 41
+					if tc.mode == "wrong ID" {
+						id = 42
+					}
+					_, _ = fmt.Fprintf(w, `{"id":%d,"status":"completed","conclusion":"success","updated_at":"2026-01-01T01:00:00Z"}`, id)
+					return
+				}
+				location := "/repositories/123/actions/runs/41"
+				switch tc.mode {
+				case "external":
+					location = external.URL + location
+				case "downgrade":
+					location = "http://" + req.Host + location
+				case "loop":
+					location = req.URL.Path
+				}
+				http.Redirect(w, req, location, tc.code)
+			}))
+			defer srv.Close()
+			store := &reconciliationTestStore{candidate: database.RunReconciliationCandidate{
+				ID: 41, HTMLURL: "https://github.com/owner/old/actions/runs/41",
+			}}
+			r, err := NewRunReconciler(store, "github.com", token, time.Minute, time.Hour, nil)
+			require.NoError(t, err)
+			// Use the test server's trusted TLS transport, retaining the real
+			// reconciler's timeout and redirect policy.
+			r.apiBase = srv.URL
+			r.client.Transport = srv.Client().Transport
+			r.sweep(context.Background())
+			mu.Lock()
+			gotRequests, gotExternal, gotBadAuth := requestCount, externalCount, badAuth
+			mu.Unlock()
+			require.Equal(t, tc.want, store.completed)
+			require.Equal(t, tc.wantRequest, gotRequests)
+			require.Zero(t, gotExternal)
+			require.False(t, gotBadAuth)
+		})
+	}
+}
