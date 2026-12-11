@@ -1,0 +1,68 @@
+package database
+
+import (
+	"context"
+	"time"
+
+	"github.com/gateixeira/live-actions/models"
+)
+
+// RunReconciliationCandidate is a snapshot of a nonterminal run. The raw
+// timestamp is retained for a compare-and-set write after network I/O.
+type RunReconciliationCandidate struct {
+	ID         int64
+	HTMLURL    string
+	Status     models.JobStatus
+	UpdatedRaw string
+	CreatedRaw string
+	ObservedAt time.Time
+}
+
+func (db *DBWrapper) ListRunReconciliationCandidates(ctx context.Context, cutoff time.Time, afterID int64, limit int) ([]RunReconciliationCandidate, error) {
+	rows, err := db.readDB.QueryContext(ctx, `
+		SELECT id, COALESCE(html_url, ''), status, COALESCE(updated_at, ''), created_at
+		FROM workflow_runs
+		WHERE id > ? AND status IN ('requested', 'in_progress')
+		  AND julianday(COALESCE(NULLIF(updated_at, ''), created_at)) <= julianday(?)
+		ORDER BY id LIMIT ?`, afterID, cutoff.UTC().Format(time.RFC3339), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var candidates []RunReconciliationCandidate
+	for rows.Next() {
+		var candidate RunReconciliationCandidate
+		if err := rows.Scan(&candidate.ID, &candidate.HTMLURL, &candidate.Status, &candidate.UpdatedRaw, &candidate.CreatedRaw); err != nil {
+			return nil, err
+		}
+		raw := candidate.UpdatedRaw
+		if raw == "" {
+			raw = candidate.CreatedRaw
+		}
+		candidate.ObservedAt = parseTime(raw)
+		candidates = append(candidates, candidate)
+	}
+	return candidates, rows.Err()
+}
+
+// CompleteReconciledRun cannot create rows or overwrite an already completed
+// run. It rejects outdated snapshots and concurrent webhook progress.
+func (db *DBWrapper) CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, conclusion string, updatedAt time.Time) (bool, error) {
+	if conclusion == "" || updatedAt.IsZero() || candidate.ObservedAt.IsZero() || updatedAt.Before(candidate.ObservedAt) {
+		return false, nil
+	}
+	result, err := db.writeDB.ExecContext(ctx, `
+		UPDATE workflow_runs
+		SET status = 'completed', conclusion = ?, updated_at = ?
+		WHERE id = ? AND status = ? AND status IN ('requested', 'in_progress')
+		  AND COALESCE(updated_at, '') = ? AND created_at = ?
+		  AND COALESCE(html_url, '') = ?`,
+		conclusion, updatedAt.UTC().Format(time.RFC3339),
+		candidate.ID, candidate.Status, candidate.UpdatedRaw, candidate.CreatedRaw, candidate.HTMLURL)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count > 0, err
+}

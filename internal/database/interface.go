@@ -20,6 +20,10 @@ type DatabaseInterface interface {
 	AddOrUpdateRun(ctx context.Context, workflowRun models.WorkflowRun, eventTimestamp time.Time) (bool, error)
 	GetWorkflowRunsPaginated(ctx context.Context, page int, limit int, repo string, status string) ([]models.WorkflowRun, int, error)
 
+	// Optional workflow run reconciliation
+	ListRunReconciliationCandidates(ctx context.Context, cutoff time.Time, afterID int64, limit int) ([]RunReconciliationCandidate, error)
+	CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, conclusion string, updatedAt time.Time) (bool, error)
+
 	// Metrics Snapshots
 	InsertMetricsSnapshot(ctx context.Context, running, queued int) error
 	GetMetricsHistory(ctx context.Context, since time.Duration) ([]models.MetricsSnapshot, error)

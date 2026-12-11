@@ -19,6 +19,10 @@ type Vars struct {
 	CleanupIntervalHours   int
 	StaleJobThresholdHours int
 
+	RunReconciliationToken string
+	RunReconciliationIntervalMinutes int
+	RunReconciliationMinAgeMinutes int
+
 	// WebhookTransport selects how GitHub deliveries reach this server.
 	// "http"      (default): the server only listens on POST /webhook and
 	//                        relies on GitHub being able to reach it.
@@ -54,6 +58,15 @@ func NewConfig() (*Config, error) {
 		return nil, err
 	}
 
+	runReconciliationInterval, err := getPositiveDurationEnvOrDefault("RUN_RECONCILIATION_INTERVAL_MINUTES", 15, time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	runReconciliationMinAge, err := getPositiveDurationEnvOrDefault("RUN_RECONCILIATION_MIN_AGE_MINUTES", 60, time.Minute)
+	if err != nil {
+		return nil, err
+	}
+
 	vars := Vars{
 		WebhookSecret:          os.Getenv("WEBHOOK_SECRET"),
 		Port:                   getEnvOrDefault("PORT", "8080"),
@@ -64,6 +77,10 @@ func NewConfig() (*Config, error) {
 		DataRetentionDays:      dataRetentionDays,       // Default 1 month
 		CleanupIntervalHours:   cleanupIntervalHours,    // Daily cleanup
 		StaleJobThresholdHours: staleJobThresholdHours, // Jobs queued/in_progress longer than this are considered stale
+
+		RunReconciliationToken: os.Getenv("RUN_RECONCILIATION_TOKEN"),
+		RunReconciliationIntervalMinutes: runReconciliationInterval,
+		RunReconciliationMinAgeMinutes: runReconciliationMinAge,
 
 		WebhookTransport: getEnvOrDefault("WEBHOOK_TRANSPORT", "http"),
 		GitHubToken:      os.Getenv("GITHUB_TOKEN"),
