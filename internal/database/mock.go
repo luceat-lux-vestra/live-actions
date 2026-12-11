@@ -151,3 +151,9 @@ func (m *MockDatabase) ListCheckRunStates(ctx context.Context, filter models.Che
 	states, _ := args.Get(0).([]models.CheckRunState)
 	return states, args.Error(1)
 }
+
+// GetCheckRunOptions returns the configured filter choices and error.
+func (m *MockDatabase) GetCheckRunOptions(ctx context.Context) (models.CheckRunOptions, error) {
+	args := m.Called(ctx)
+	return args.Get(0).(models.CheckRunOptions), args.Error(1)
+}

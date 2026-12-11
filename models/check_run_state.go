@@ -23,3 +23,16 @@ type CheckRunFilter struct {
 	BeforeID     int64
 	Limit        int
 }
+
+// CheckRunOption is a stable filter identity and its last observed display label.
+type CheckRunOption struct {
+	ID    int64  `json:"id"`
+	Label string `json:"label"`
+}
+
+// CheckRunOptions contains bounded discovery results from retained observations.
+type CheckRunOptions struct {
+	Repositories []CheckRunOption `json:"repositories"`
+	Providers    []CheckRunOption `json:"providers"`
+	Truncated    bool             `json:"truncated"`
+}

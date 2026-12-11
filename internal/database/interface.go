@@ -30,6 +30,9 @@ type DatabaseInterface interface {
 	// ListCheckRunStates returns a filtered page of representative observations.
 	ListCheckRunStates(ctx context.Context, filter models.CheckRunFilter) ([]models.CheckRunState, error)
 
+	// GetCheckRunOptions discovers retained repository and provider identities.
+	GetCheckRunOptions(ctx context.Context) (models.CheckRunOptions, error)
+
 	// Metrics Snapshots
 	InsertMetricsSnapshot(ctx context.Context, running, queued int) error
 	GetMetricsHistory(ctx context.Context, since time.Duration) ([]models.MetricsSnapshot, error)

@@ -132,6 +132,16 @@ Native Actions classification, provider discovery, frontend integration,
 and legacy statuses are still open. All checks are retained separately
 from workflow and runner metrics, with no provider-specific adapter.
 
+## Filter discovery
+
+GET /api/external-checks/options returns repository and app filter
+identities from retained observations, independent of page contents.
+Names are display labels, not keys. Each category is capped at 500
+options and truncation is explicit. Discovery includes historical
+providers, so a filter may return no representative state.
+Native Actions classification is still pending; the check view is
+separate from runner metrics and must not imply every app is external.
+
 ## Boundaries
 
 - Use the existing transport-neutral `WebhookHandler.Ingest` and

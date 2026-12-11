@@ -71,3 +71,16 @@ func (h *APIHandler) ListCheckRunStates() gin.HandlerFunc {
 		c.JSON(http.StatusOK, gin.H{"checks": states, "next_before_id": nextBeforeID})
 	}
 }
+
+// GetCheckRunOptions returns dynamically discovered filter identities.
+func (h *APIHandler) GetCheckRunOptions() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		options, err := h.db.GetCheckRunOptions(c.Request.Context())
+		if err != nil {
+			logger.Logger.Error("Failed to discover check options", zap.Error(err))
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to discover check options"})
+			return
+		}
+		c.JSON(http.StatusOK, options)
+	}
+}
