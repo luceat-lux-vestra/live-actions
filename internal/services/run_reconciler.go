@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	reconciliationBatchSize     = 20
+	reconciliationBatchSize    = 20
 	maxReconciliationRedirects = 3
 )
 
