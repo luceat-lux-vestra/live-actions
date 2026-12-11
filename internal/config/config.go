@@ -74,8 +74,8 @@ func NewConfig() (*Config, error) {
 		LogLevel:               getEnvOrDefault("LOG_LEVEL", "info"),
 		TLSEnabled:             getEnvOrDefault("TLS_ENABLED", "false") == "true",
 		Environment:            getEnvOrDefault("ENVIRONMENT", "development"),
-		DataRetentionDays:      dataRetentionDays,       // Default 1 month
-		CleanupIntervalHours:   cleanupIntervalHours,    // Daily cleanup
+		DataRetentionDays:      dataRetentionDays,      // Default 1 month
+		CleanupIntervalHours:   cleanupIntervalHours,   // Daily cleanup
 		StaleJobThresholdHours: staleJobThresholdHours, // Jobs queued/in_progress longer than this are considered stale
 
 		RunReconciliationToken:           os.Getenv("RUN_RECONCILIATION_TOKEN"),
