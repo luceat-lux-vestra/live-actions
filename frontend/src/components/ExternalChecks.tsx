@@ -17,8 +17,8 @@ function CheckRow({ state }: { state: CheckRunState }) {
   const { repository, check_run: run } = state.observation.event
   const link = safeCheckURL(run.details_url) ?? safeCheckURL(run.html_url)
   const provider = run.app?.name || run.app?.slug || (run.app?.id ? 'App #' + run.app.id : 'Unidentified provider')
-  const nativeStatus = run.status.replaceAll('_', ' ')
-  const nativeConclusion = run.conclusion.replaceAll('_', ' ')
+  const nativeStatus = run.status.replace(/_/g, ' ')
+  const nativeConclusion = run.conclusion.replace(/_/g, ' ')
   return (
     <tr className="border-t border-gray-800 align-top">
       <td className="px-3 py-3">
@@ -170,7 +170,8 @@ export function ExternalChecks({ ready, refreshSignal, connected }: {
             <button type="button" className={buttonClass} disabled={cursors.length === 1} onClick={() => setCursors((previous) => previous.slice(0, -1))}>Previous</button>
             <span>Page {cursors.length}</span>
             <button type="button" className={buttonClass} disabled={!current.data.next_before_id} onClick={() => {
-              if (current.data?.next_before_id) setCursors((previous) => [...previous, String(current.data!.next_before_id)])
+              const next = current.data?.next_before_id
+              if (next) setCursors((previous) => [...previous, String(next)])
             }}>Next</button>
           </div>
         </>
