@@ -234,6 +234,14 @@ fallback poll triggers coalesce while a request batch is active; they
 never abort a same-query batch. Both requests settle before a trailing
 refresh starts. Nonblank commit status context input is preserved verbatim.
 
+## Review hardening: independent refresh outcomes
+
+The optional request cancellation signal also covers CSRF refresh after a
+403. A cancelled generation cannot initiate a retry or update the cached
+token after cancellation. Both source views preserve successful observation
+results even if filter discovery fails; last successful filter choices remain
+available with an explicit warning until discovery succeeds again.
+
 ## Boundaries
 
 - Use the existing transport-neutral `WebhookHandler.Ingest` and

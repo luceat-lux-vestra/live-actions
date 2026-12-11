@@ -26,11 +26,11 @@ export async function initCsrf(): Promise<void> {
 }
 
 // Force-refresh the CSRF token (called on init and after 403 errors)
-async function refreshCsrf(): Promise<void> {
+async function refreshCsrf(signal?: AbortSignal): Promise<void> {
   try {
-    const res = await fetch('/api/csrf', { credentials: 'same-origin' })
+    const res = await fetch('/api/csrf', { credentials: 'same-origin', signal })
     const data = await res.json()
-    if (data.token) csrfToken = data.token
+    if (!signal?.aborted && data.token) csrfToken = data.token
   } catch {
     // Non-fatal: API calls will fail with 403 if CSRF is missing
   }
@@ -51,7 +51,8 @@ async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   })
   if (res.status === 403) {
     // CSRF token may be stale after server restart — refresh and retry once
-    await refreshCsrf()
+    await refreshCsrf(signal)
+    if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
     const retry = await fetch(url, {
       headers: headers(),
       credentials: 'same-origin',

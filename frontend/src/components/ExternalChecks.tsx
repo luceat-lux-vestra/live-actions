@@ -80,6 +80,7 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
   const [cursors, setCursors] = useState(['0'])
   const [retry, setRetry] = useState(0)
   const [options, setOptions] = useState(emptyOptions)
+  const [optionsUnavailable, setOptionsUnavailable] = useState(false)
   const [result, setResult] = useState<{ key: string; data?: CheckRunStatesResponse; error?: string } | null>(null)
   const beforeId = cursors[cursors.length - 1]
   const key = JSON.stringify([repositoryId, appId, status, beforeId, includeNative])
@@ -92,8 +93,9 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
       getCheckRunStates({ repositoryId, appId, status, beforeId, includeNative }, signal),
     ])
     if (signal.aborted) return
-    if (choices.status === 'fulfilled' && data.status === 'fulfilled') {
-      setOptions(choices.value)
+    if (choices.status === 'fulfilled') setOptions(choices.value)
+    setOptionsUnavailable(choices.status === 'rejected')
+    if (data.status === 'fulfilled') {
       setResult({ key, data: data.value })
     } else {
       setResult({ key, error: 'Could not load check observations.' })
@@ -135,6 +137,7 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
           setRepositoryId('0'); setAppId('0'); setStatus(''); setStatusInput(''); setIncludeNative(false); setCursors(['0'])
         }}>Clear filters</button>
       </form>
+      {optionsUnavailable && <p role="status" className="text-xs text-amber-400">Filter choices could not be refreshed. Previously loaded choices remain available.</p>}
       {options.truncated && <p role="status" className="text-xs text-amber-400">Filter choices are limited to 500 per category.</p>}
       {!current && <p role="status" className="text-sm text-gray-400">Loading checks…</p>}
       {current?.error && (
@@ -179,6 +182,7 @@ function CommitStatuses({ ready, refreshSignal, connected }: LiveCheckProps) {
   const [cursors, setCursors] = useState(['0'])
   const [retry, setRetry] = useState(0)
   const [options, setOptions] = useState(emptyOptions)
+  const [optionsUnavailable, setOptionsUnavailable] = useState(false)
   const [result, setResult] = useState<{ key: string; data?: CommitStatusStatesResponse; error?: string } | null>(null)
   const beforeId = cursors[cursors.length - 1]
   const key = JSON.stringify([repositoryId, contextName, stateFilter, beforeId])
@@ -191,8 +195,9 @@ function CommitStatuses({ ready, refreshSignal, connected }: LiveCheckProps) {
       getCommitStatusStates({ repositoryId, context: contextName, state: stateFilter, beforeId }, signal),
     ])
     if (signal.aborted) return
-    if (choices.status === 'fulfilled' && data.status === 'fulfilled') {
-      setOptions(choices.value)
+    if (choices.status === 'fulfilled') setOptions(choices.value)
+    setOptionsUnavailable(choices.status === 'rejected')
+    if (data.status === 'fulfilled') {
       setResult({ key, data: data.value })
     } else {
       setResult({ key, error: 'Could not load commit statuses.' })
@@ -226,6 +231,7 @@ function CommitStatuses({ ready, refreshSignal, connected }: LiveCheckProps) {
           setRepositoryId('0'); setContextInput(''); setContextName(''); setStateInput(''); setStateFilter(''); setCursors(['0'])
         }}>Clear filters</button>
       </form>
+      {optionsUnavailable && <p role="status" className="text-xs text-amber-400">Filter choices could not be refreshed. Previously loaded choices remain available.</p>}
       {options.truncated && <p role="status" className="text-xs text-amber-400">Filter choices are limited to 500 per category.</p>}
       {!current && <p role="status" className="text-sm text-gray-400">Loading commit statuses…</p>}
       {current?.error && <div role="alert" className="text-sm text-gray-300">

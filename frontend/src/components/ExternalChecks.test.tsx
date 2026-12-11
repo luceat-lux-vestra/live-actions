@@ -112,4 +112,30 @@ describe('ExternalChecks', () => {
     await waitFor(() => expect(getCheckRunStates).toHaveBeenCalledTimes(3))
     expect(signal.aborted).toBe(true)
   })
+
+  it.each(['checks', 'statuses'] as const)('keeps %s data available during option discovery failures and recovery', async (source) => {
+    const { rerender } = render(<ExternalChecks ready={false} refreshSignal={0} connected />)
+    if (source === 'statuses') fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    getCheckRunOptions.mockRejectedValueOnce(new Error('discovery failed'))
+    rerender(<ExternalChecks ready refreshSignal={0} connected />)
+    const row = source === 'checks' ? 'Quality Gate' : 'custom/quality'
+    const warning = /Filter choices could not be refreshed/
+    expect(await screen.findByText(row)).toBeInTheDocument()
+    expect(screen.getByText(warning)).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+    rerender(<ExternalChecks ready refreshSignal={1} connected />)
+    expect(await screen.findByRole('option', { name: 'owner/repo (12)' })).toBeInTheDocument()
+    expect(screen.queryByText(warning)).not.toBeInTheDocument()
+
+    getCheckRunOptions.mockRejectedValueOnce(new Error('background discovery failed'))
+    rerender(<ExternalChecks ready refreshSignal={2} connected />)
+    expect(await screen.findByText(warning)).toBeInTheDocument()
+    expect(screen.getByText(row)).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'owner/repo (12)' })).toBeInTheDocument()
+
+    rerender(<ExternalChecks ready refreshSignal={3} connected />)
+    await waitFor(() => expect(screen.queryByText(warning)).not.toBeInTheDocument())
+    expect(screen.getByText(row)).toBeInTheDocument()
+  })
 })
