@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useState } from 'react'
+import { useQueuedRefresh } from '../hooks/useQueuedRefresh'
 import { getCheckRunOptions, getCheckRunStates, getCommitStatusStates } from '../api/client'
 import type { CheckRunOption, CheckRunOptions, CheckRunState, CheckRunStatesResponse, CommitStatusStatesResponse } from '../api/types'
 
@@ -84,36 +85,22 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
   const key = JSON.stringify([repositoryId, appId, status, beforeId, includeNative])
   const current = result?.key === key ? result : null
 
-  useEffect(() => {
-    if (!ready) return
-    const controller = new AbortController()
-    let busy = false
-    async function load() {
-      if (busy || controller.signal.aborted) return
-      busy = true
-      try {
-        const [choices, data] = await Promise.all([
-          getCheckRunOptions(controller.signal),
-          getCheckRunStates({ repositoryId, appId, status, beforeId, includeNative }, controller.signal),
-        ])
-        if (!controller.signal.aborted) {
-          setOptions(choices)
-          setResult({ key, data })
-        }
-      } catch {
-        if (!controller.signal.aborted) setResult({ key, error: 'Could not load check observations.' })
-      } finally {
-        busy = false
-      }
+  const load = useCallback(async (signal: AbortSignal) => {
+    // Wait for both requests to settle before allowing a queued refresh.
+    const [choices, data] = await Promise.allSettled([
+      getCheckRunOptions(signal),
+      getCheckRunStates({ repositoryId, appId, status, beforeId, includeNative }, signal),
+    ])
+    if (signal.aborted) return
+    if (choices.status === 'fulfilled' && data.status === 'fulfilled') {
+      setOptions(choices.value)
+      setResult({ key, data: data.value })
+    } else {
+      setResult({ key, error: 'Could not load check observations.' })
     }
-    void load()
-    // Poll to recover dropped invalidations and retention-driven removals.
-    const timer = setInterval(() => { void load() }, 30_000)
-    return () => {
-      clearInterval(timer)
-      controller.abort()
-    }
-  }, [ready, repositoryId, appId, status, beforeId, includeNative, key, refreshSignal, connected, retry])
+  }, [repositoryId, appId, status, beforeId, includeNative, key])
+
+  useQueuedRefresh(ready, load, refreshSignal, connected, retry)
 
   return (
     <section className="space-y-4">
@@ -197,35 +184,22 @@ function CommitStatuses({ ready, refreshSignal, connected }: LiveCheckProps) {
   const key = JSON.stringify([repositoryId, contextName, stateFilter, beforeId])
   const current = result?.key === key ? result : null
 
-  useEffect(() => {
-    if (!ready) return
-    const controller = new AbortController()
-    let busy = false
-    async function load() {
-      if (busy || controller.signal.aborted) return
-      busy = true
-      try {
-        const [choices, data] = await Promise.all([
-          getCheckRunOptions(controller.signal),
-          getCommitStatusStates({ repositoryId, context: contextName, state: stateFilter, beforeId }, controller.signal),
-        ])
-        if (!controller.signal.aborted) {
-          setOptions(choices)
-          setResult({ key, data })
-        }
-      } catch {
-        if (!controller.signal.aborted) setResult({ key, error: 'Could not load commit statuses.' })
-      } finally {
-        busy = false
-      }
+  const load = useCallback(async (signal: AbortSignal) => {
+    // Wait for both requests to settle before allowing a queued refresh.
+    const [choices, data] = await Promise.allSettled([
+      getCheckRunOptions(signal),
+      getCommitStatusStates({ repositoryId, context: contextName, state: stateFilter, beforeId }, signal),
+    ])
+    if (signal.aborted) return
+    if (choices.status === 'fulfilled' && data.status === 'fulfilled') {
+      setOptions(choices.value)
+      setResult({ key, data: data.value })
+    } else {
+      setResult({ key, error: 'Could not load commit statuses.' })
     }
-    void load()
-    const timer = setInterval(() => { void load() }, 30_000)
-    return () => {
-      clearInterval(timer)
-      controller.abort()
-    }
-  }, [ready, repositoryId, contextName, stateFilter, beforeId, key, refreshSignal, connected, retry])
+  }, [repositoryId, contextName, stateFilter, beforeId, key])
+
+  useQueuedRefresh(ready, load, refreshSignal, connected, retry)
 
   return (
     <section className="space-y-4">
@@ -234,7 +208,7 @@ function CommitStatuses({ ready, refreshSignal, connected }: LiveCheckProps) {
       </p>
       <form className="flex flex-wrap items-end gap-3" onSubmit={(e) => {
         e.preventDefault()
-        setContextName(contextInput.trim()); setStateFilter(stateInput.trim()); setCursors(['0'])
+        setContextName(contextInput.trim() ? contextInput : ''); setStateFilter(stateInput.trim()); setCursors(['0'])
       }}>
         <FilterSelect label="Repository" value={repositoryId} options={options.repositories} onChange={(value) => {
           setRepositoryId(value); setCursors(['0'])

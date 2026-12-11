@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { ExternalChecks } from './ExternalChecks'
 import type { CheckRunState } from '../api/types'
 
@@ -60,10 +60,10 @@ describe('ExternalChecks', () => {
     expect(await screen.findByText('custom/quality')).toBeInTheDocument()
     expect(screen.getByText('service-bot')).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'custom/quality' })).not.toBeInTheDocument()
-    fireEvent.change(screen.getByLabelText('Context'), { target: { value: 'custom/quality' } })
+    fireEvent.change(screen.getByLabelText('Context'), { target: { value: 'custom/quality ' } })
     fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }))
     await waitFor(() => expect(getCommitStatusStates).toHaveBeenLastCalledWith(
-      expect.objectContaining({ context: 'custom/quality', beforeId: '0' }), expect.any(AbortSignal),
+      expect.objectContaining({ context: 'custom/quality ', beforeId: '0' }), expect.any(AbortSignal),
     ))
   })
 
@@ -78,5 +78,38 @@ describe('ExternalChecks', () => {
     await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(
       expect.objectContaining({ appId: '88', beforeId: '0' }), expect.any(AbortSignal),
     ))
+  })
+
+  it.each(['checks', 'statuses'] as const)('queues same-filter refreshes in %s without aborting', async (source) => {
+    const api = source === 'checks' ? getCheckRunStates : getCommitStatusStates
+    let resolve!: (value: unknown) => void
+    const delayed = new Promise((res) => { resolve = res })
+    api.mockReturnValueOnce(delayed)
+    const { rerender } = render(<ExternalChecks ready refreshSignal={0} connected />)
+    if (source === 'statuses') fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    await waitFor(() => expect(api).toHaveBeenCalledTimes(1))
+    const signal = api.mock.calls[0][1] as AbortSignal
+    rerender(<ExternalChecks ready refreshSignal={1} connected />)
+    rerender(<ExternalChecks ready refreshSignal={2} connected />)
+    expect(signal.aborted).toBe(false)
+    expect(api).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      resolve(source === 'checks' ? { checks: [state], next_before_id: 0 } : { statuses: [], next_before_id: 0 })
+      await delayed
+    })
+    await waitFor(() => expect(api).toHaveBeenCalledTimes(2))
+    expect(signal.aborted).toBe(false)
+  })
+
+  it('cancels the previous query when a filter changes', async () => {
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await screen.findByText('Quality Gate')
+    getCheckRunStates.mockReturnValueOnce(new Promise(() => {}))
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: '88' } })
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenCalledTimes(2))
+    const signal = getCheckRunStates.mock.calls[1][1] as AbortSignal
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: '0' } })
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenCalledTimes(3))
+    expect(signal.aborted).toBe(true)
   })
 })

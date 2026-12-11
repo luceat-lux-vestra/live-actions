@@ -226,6 +226,14 @@ production schema versions 1–2 upgrade normally; recreate disposable
 pre-release databases created with the earlier migration 000003.
 Legacy status publication ordering uses the same timestamp format.
 
+## Review hardening: frontend refresh
+
+Both source views use one queued-refresh hook. A filter/page change or
+unmount cancels the previous query generation. SSE, reconnect, retry and
+fallback poll triggers coalesce while a request batch is active; they
+never abort a same-query batch. Both requests settle before a trailing
+refresh starts. Nonblank commit status context input is preserved verbatim.
+
 ## Boundaries
 
 - Use the existing transport-neutral `WebhookHandler.Ingest` and
