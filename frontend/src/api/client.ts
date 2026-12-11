@@ -29,8 +29,9 @@ export async function initCsrf(): Promise<void> {
 async function refreshCsrf(signal?: AbortSignal): Promise<void> {
   try {
     const res = await fetch('/api/csrf', { credentials: 'same-origin', signal })
+    if (!res.ok || signal?.aborted) return
     const data = await res.json()
-    if (!signal?.aborted && data.token) csrfToken = data.token
+    if (!signal?.aborted && typeof data?.token === 'string' && data.token) csrfToken = data.token
   } catch {
     // Non-fatal: API calls will fail with 403 if CSRF is missing
   }

@@ -241,6 +241,9 @@ The optional request cancellation signal also covers CSRF refresh after a
 token after cancellation. Both source views preserve successful observation
 results even if filter discovery fails; last successful filter choices remain
 available with an explicit warning until discovery succeeds again.
+Each response is published as soon as it settles, without waiting for
+its sibling. The refresh scheduler still waits for both requests before
+starting a queued batch.
 
 ## Boundaries
 
@@ -298,7 +301,8 @@ available with an explicit warning until discovery succeeds again.
 
 ## Read-only probe
 
-Run from a GitHub CLI session with repository read access:
+Prerequisites: Bash, GitHub CLI (`gh`), and `jq` on `PATH`, with an
+authenticated GitHub CLI session that has repository read access:
 
 ```sh
 scripts/inspect-external-checks.sh OWNER/REPO PR_NUMBER

@@ -87,19 +87,28 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
   const current = result?.key === key ? result : null
 
   const load = useCallback(async (signal: AbortSignal) => {
-    // Wait for both requests to settle before allowing a queued refresh.
-    const [choices, data] = await Promise.allSettled([
-      getCheckRunOptions(signal),
-      getCheckRunStates({ repositoryId, appId, status, beforeId, includeNative }, signal),
+    // Publish each outcome independently, but wait for the whole batch
+    // before allowing a queued refresh to start.
+    await Promise.allSettled([
+      getCheckRunOptions(signal).then(
+        (choices) => {
+          if (signal.aborted) return
+          setOptions(choices)
+          setOptionsUnavailable(false)
+        },
+        () => {
+          if (!signal.aborted) setOptionsUnavailable(true)
+        },
+      ),
+      getCheckRunStates({ repositoryId, appId, status, beforeId, includeNative }, signal).then(
+        (data) => {
+          if (!signal.aborted) setResult({ key, data })
+        },
+        () => {
+          if (!signal.aborted) setResult({ key, error: 'Could not load check observations.' })
+        },
+      ),
     ])
-    if (signal.aborted) return
-    if (choices.status === 'fulfilled') setOptions(choices.value)
-    setOptionsUnavailable(choices.status === 'rejected')
-    if (data.status === 'fulfilled') {
-      setResult({ key, data: data.value })
-    } else {
-      setResult({ key, error: 'Could not load check observations.' })
-    }
   }, [repositoryId, appId, status, beforeId, includeNative, key])
 
   useQueuedRefresh(ready, load, refreshSignal, connected, retry)
@@ -189,19 +198,28 @@ function CommitStatuses({ ready, refreshSignal, connected }: LiveCheckProps) {
   const current = result?.key === key ? result : null
 
   const load = useCallback(async (signal: AbortSignal) => {
-    // Wait for both requests to settle before allowing a queued refresh.
-    const [choices, data] = await Promise.allSettled([
-      getCheckRunOptions(signal),
-      getCommitStatusStates({ repositoryId, context: contextName, state: stateFilter, beforeId }, signal),
+    // Publish each outcome independently, but wait for the whole batch
+    // before allowing a queued refresh to start.
+    await Promise.allSettled([
+      getCheckRunOptions(signal).then(
+        (choices) => {
+          if (signal.aborted) return
+          setOptions(choices)
+          setOptionsUnavailable(false)
+        },
+        () => {
+          if (!signal.aborted) setOptionsUnavailable(true)
+        },
+      ),
+      getCommitStatusStates({ repositoryId, context: contextName, state: stateFilter, beforeId }, signal).then(
+        (data) => {
+          if (!signal.aborted) setResult({ key, data })
+        },
+        () => {
+          if (!signal.aborted) setResult({ key, error: 'Could not load commit statuses.' })
+        },
+      ),
     ])
-    if (signal.aborted) return
-    if (choices.status === 'fulfilled') setOptions(choices.value)
-    setOptionsUnavailable(choices.status === 'rejected')
-    if (data.status === 'fulfilled') {
-      setResult({ key, data: data.value })
-    } else {
-      setResult({ key, error: 'Could not load commit statuses.' })
-    }
   }, [repositoryId, contextName, stateFilter, beforeId, key])
 
   useQueuedRefresh(ready, load, refreshSignal, connected, retry)

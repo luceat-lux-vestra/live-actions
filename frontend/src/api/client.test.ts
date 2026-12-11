@@ -35,7 +35,7 @@ describe('CSRF refresh cancellation', () => {
   it('still refreshes and retries ordinary requests without a signal', async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce({ status: 403 })
-      .mockResolvedValueOnce({ json: async () => ({ token: 'fresh-token' }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ token: 'fresh-token' }) })
       .mockResolvedValueOnce({ ok: true, json: async () => ({ repositories: [] }) })
     vi.stubGlobal('fetch', fetchMock)
 
@@ -48,5 +48,20 @@ describe('CSRF refresh cancellation', () => {
     expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/repositories', expect.objectContaining({
       headers: expect.objectContaining({ 'X-CSRF-Token': 'fresh-token' }),
     }))
+  })
+
+  it('does not adopt a token from an unsuccessful CSRF response', async () => {
+    const json = vi.fn().mockResolvedValue({ token: 'invalid-token' })
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ status: 403 })
+      .mockResolvedValueOnce({ ok: false, status: 500, json })
+      .mockResolvedValueOnce({ ok: false, status: 403, statusText: 'Forbidden' })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(getRepositories()).rejects.toThrow('403 Forbidden')
+    expect(json).not.toHaveBeenCalled()
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    const initialHeaders = fetchMock.mock.calls[0][1].headers
+    expect(fetchMock.mock.calls[2][1].headers).toEqual(initialHeaders)
   })
 })
