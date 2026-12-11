@@ -115,6 +115,23 @@ exercise signed HTTP intake and the shared Ingest entry point using a
 temporary SQLite database; actual WebSocket relay and provider deliveries
 remain unverified.
 
+## Dashboard list API increment
+
+GET /api/external-checks accepts optional repository_id, app_id (0 for
+all, -1 for unidentified), status, before_id and limit (1–100). It returns
+one representative state per retained check identity and next_before_id
+(0 at the end). Filters operate on the representative observation, not
+any historical state. Detail and list share projection ordering and
+uncertainty predicates. The cursor is the first local observation ID,
+not an execution timestamp, and is stable until that identity expires.
+
+The read path uses a SQLite window query over retained evidence; it has
+a bounded response but not a bounded scan. Benchmark it against realistic
+retention volumes before enabling dashboard refresh in production.
+Native Actions classification, provider discovery, frontend integration,
+and legacy statuses are still open. All checks are retained separately
+from workflow and runner metrics, with no provider-specific adapter.
+
 ## Boundaries
 
 - Use the existing transport-neutral `WebhookHandler.Ingest` and

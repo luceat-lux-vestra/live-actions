@@ -7,7 +7,19 @@ import "time"
 // not a provider heartbeat; OrderingUncertain flags competing observations
 // whose lifecycle order cannot be established from native timestamps.
 type CheckRunState struct {
-	Observation       CheckRunObservation `json:"observation"`
-	LastReceivedAt    time.Time           `json:"last_received_at"`
-	OrderingUncertain bool                `json:"ordering_uncertain"`
+	FirstObservationID int64               `json:"first_observation_id"`
+	Observation        CheckRunObservation `json:"observation"`
+	LastReceivedAt     time.Time           `json:"last_received_at"`
+	OrderingUncertain  bool                `json:"ordering_uncertain"`
+}
+
+// CheckRunFilter filters representative observations by stable repository
+// and app IDs and native status. AppID -1 selects unidentified apps;
+// zero selects all apps. BeforeID is an exclusive first-observation cursor.
+type CheckRunFilter struct {
+	RepositoryID int64
+	AppID        int64
+	Status       string
+	BeforeID     int64
+	Limit        int
 }

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -32,5 +33,41 @@ func (h *APIHandler) GetCheckRunState() gin.HandlerFunc {
 			return
 		}
 		c.JSON(http.StatusOK, state)
+	}
+}
+
+// ListCheckRunStates returns observed checks in descending first-observation
+// order. The exclusive cursor is stable for a retained check identity.
+func (h *APIHandler) ListCheckRunStates() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		repositoryID, repoErr := strconv.ParseInt(c.DefaultQuery("repository_id", "0"), 10, 64)
+		appID, appErr := strconv.ParseInt(c.DefaultQuery("app_id", "0"), 10, 64)
+		beforeID, cursorErr := strconv.ParseInt(c.DefaultQuery("before_id", "0"), 10, 64)
+		limit, limitErr := strconv.Atoi(c.DefaultQuery("limit", "25"))
+		status := c.Query("status")
+		if repoErr != nil || appErr != nil || cursorErr != nil || limitErr != nil ||
+			repositoryID < 0 || appID < -1 || beforeID < 0 || limit < 1 || limit > 100 || len(status) > 128 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid check filters or pagination"})
+			return
+		}
+		filter := models.CheckRunFilter{
+			RepositoryID: repositoryID, AppID: appID, Status: status,
+			BeforeID: beforeID, Limit: limit + 1,
+		}
+		states, err := h.db.ListCheckRunStates(c.Request.Context(), filter)
+		if err != nil {
+			logger.Logger.Error("Failed to list observed checks", zap.Error(err))
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to list observed checks"})
+			return
+		}
+		var nextBeforeID int64
+		if len(states) > limit {
+			states = states[:limit]
+			nextBeforeID = states[len(states)-1].FirstObservationID
+		}
+		if states == nil {
+			states = []models.CheckRunState{}
+		}
+		c.JSON(http.StatusOK, gin.H{"checks": states, "next_before_id": nextBeforeID})
 	}
 }

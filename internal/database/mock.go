@@ -144,3 +144,10 @@ func (m *MockDatabase) GetCheckRunState(ctx context.Context, repositoryID, check
 	args := m.Called(ctx, repositoryID, checkRunID)
 	return args.Get(0).(models.CheckRunState), args.Error(1)
 }
+
+// ListCheckRunStates returns the configured representative observation page.
+func (m *MockDatabase) ListCheckRunStates(ctx context.Context, filter models.CheckRunFilter) ([]models.CheckRunState, error) {
+	args := m.Called(ctx, filter)
+	states, _ := args.Get(0).([]models.CheckRunState)
+	return states, args.Error(1)
+}

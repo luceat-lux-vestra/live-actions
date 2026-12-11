@@ -27,6 +27,9 @@ type DatabaseInterface interface {
 	// GetCheckRunState returns the strongest observed state, not an authoritative live status.
 	GetCheckRunState(ctx context.Context, repositoryID, checkRunID int64) (models.CheckRunState, error)
 
+	// ListCheckRunStates returns a filtered page of representative observations.
+	ListCheckRunStates(ctx context.Context, filter models.CheckRunFilter) ([]models.CheckRunState, error)
+
 	// Metrics Snapshots
 	InsertMetricsSnapshot(ctx context.Context, running, queued int) error
 	GetMetricsHistory(ctx context.Context, since time.Duration) ([]models.MetricsSnapshot, error)
