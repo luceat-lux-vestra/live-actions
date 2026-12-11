@@ -48,17 +48,18 @@ func (db *DBWrapper) ListRunReconciliationCandidates(ctx context.Context, cutoff
 
 // CompleteReconciledRun cannot create rows or overwrite an already completed
 // run. It rejects outdated snapshots and concurrent webhook progress.
-func (db *DBWrapper) CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, conclusion string, updatedAt time.Time) (bool, error) {
+func (db *DBWrapper) CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, conclusion string, updatedAt, runStartedAt time.Time) (bool, error) {
 	if conclusion == "" || updatedAt.IsZero() || candidate.ObservedAt.IsZero() || updatedAt.Before(candidate.ObservedAt) {
 		return false, nil
 	}
 	result, err := db.writeDB.ExecContext(ctx, `
 		UPDATE workflow_runs
-		SET status = 'completed', conclusion = ?, updated_at = ?
+		SET status = 'completed', conclusion = ?, updated_at = ?,
+		    run_started_at = COALESCE(?, run_started_at)
 		WHERE id = ? AND status = ? AND status IN ('requested', 'in_progress')
 		  AND COALESCE(updated_at, '') = ? AND created_at = ?
 		  AND COALESCE(html_url, '') = ?`,
-		conclusion, updatedAt.UTC().Format(time.RFC3339),
+		conclusion, updatedAt.UTC().Format(time.RFC3339), formatNullableTime(runStartedAt.UTC()),
 		candidate.ID, candidate.Status, candidate.UpdatedRaw, candidate.CreatedRaw, candidate.HTMLURL)
 	if err != nil {
 		return false, err

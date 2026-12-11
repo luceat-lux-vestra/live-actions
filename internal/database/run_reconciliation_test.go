@@ -29,7 +29,7 @@ func TestRunReconciliationCompareAndSet(t *testing.T) {
 	require.Len(t, candidates, 1)
 	require.EqualValues(t, 41, candidates[0].ID)
 
-	changed, err := db.CompleteReconciledRun(ctx, candidates[0], "failure", old.Add(-time.Minute))
+	changed, err := db.CompleteReconciledRun(ctx, candidates[0], "failure", old.Add(-time.Minute), time.Time{})
 	require.NoError(t, err)
 	require.False(t, changed)
 
@@ -37,17 +37,17 @@ func TestRunReconciliationCompareAndSet(t *testing.T) {
 	run.UpdatedAt = old.Add(time.Minute)
 	_, err = db.AddOrUpdateRun(ctx, run, run.UpdatedAt)
 	require.NoError(t, err)
-	changed, err = db.CompleteReconciledRun(ctx, candidates[0], "failure", now)
+	changed, err = db.CompleteReconciledRun(ctx, candidates[0], "failure", now, time.Time{})
 	require.NoError(t, err)
 	require.False(t, changed)
 
 	candidates, err = db.ListRunReconciliationCandidates(ctx, now.Add(-time.Hour), 0, 20)
 	require.NoError(t, err)
 	require.Len(t, candidates, 1)
-	changed, err = db.CompleteReconciledRun(ctx, candidates[0], "failure", now)
+	changed, err = db.CompleteReconciledRun(ctx, candidates[0], "failure", now, time.Time{})
 	require.NoError(t, err)
 	require.True(t, changed)
-	changed, err = db.CompleteReconciledRun(ctx, candidates[0], "success", now)
+	changed, err = db.CompleteReconciledRun(ctx, candidates[0], "success", now, time.Time{})
 	require.NoError(t, err)
 	require.False(t, changed)
 
@@ -59,4 +59,44 @@ func TestRunReconciliationCompareAndSet(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	require.Equal(t, "failure", runs[0].Conclusion)
+}
+
+func TestRunReconciliationPersistsAuthoritativeStart(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-2 * time.Hour)
+	for _, tc := range []struct {
+		name      string
+		status    models.JobStatus
+		existing  time.Time
+		confirmed time.Time
+		want      time.Time
+	}{
+		{"missing start webhook", models.JobStatusRequested, time.Time{}, old.Add(time.Minute), old.Add(time.Minute)},
+		{"correct existing start", models.JobStatusInProgress, old, old.Add(time.Minute), old.Add(time.Minute)},
+		{"preserve existing start", models.JobStatusInProgress, old, time.Time{}, old},
+		{"preserve missing start", models.JobStatusRequested, time.Time{}, time.Time{}, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newTestDB(t)
+			ctx := context.Background()
+			run := newRun(41, tc.status)
+			run.CreatedAt, run.UpdatedAt, run.RunStartedAt = old, old, tc.existing
+			run.HtmlUrl = "https://github.com/owner/repo/actions/runs/41"
+			_, err := db.AddOrUpdateRun(ctx, run, old)
+			require.NoError(t, err)
+
+			candidates, err := db.ListRunReconciliationCandidates(ctx, now.Add(-time.Hour), 0, 20)
+			require.NoError(t, err)
+			require.Len(t, candidates, 1)
+			changed, err := db.CompleteReconciledRun(ctx, candidates[0], "success", now, tc.confirmed)
+			require.NoError(t, err)
+			require.True(t, changed)
+
+			runs, _, err := db.GetWorkflowRunsPaginated(ctx, 1, 20, "", "completed")
+			require.NoError(t, err)
+			require.Len(t, runs, 1)
+			require.True(t, tc.want.Equal(runs[0].RunStartedAt), "expected start %v, got %v", tc.want, runs[0].RunStartedAt)
+			require.Equal(t, "success", runs[0].Conclusion)
+		})
+	}
 }

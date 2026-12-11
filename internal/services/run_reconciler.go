@@ -24,7 +24,7 @@ var repositorySegment = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 type runReconciliationStore interface {
 	ListRunReconciliationCandidates(context.Context, time.Time, int64, int) ([]database.RunReconciliationCandidate, error)
-	CompleteReconciledRun(context.Context, database.RunReconciliationCandidate, string, time.Time) (bool, error)
+	CompleteReconciledRun(context.Context, database.RunReconciliationCandidate, string, time.Time, time.Time) (bool, error)
 }
 
 // RunReconciler repairs missing terminal workflow events without changing
@@ -177,7 +177,7 @@ func (r *RunReconciler) reconcile(ctx context.Context, candidate database.RunRec
 	if run.Conclusion == "" || run.UpdatedAt.IsZero() {
 		return fmt.Errorf("completed GitHub run missing conclusion or update timestamp")
 	}
-	changed, err := r.store.CompleteReconciledRun(ctx, candidate, run.Conclusion, run.UpdatedAt)
+	changed, err := r.store.CompleteReconciledRun(ctx, candidate, run.Conclusion, run.UpdatedAt, run.RunStartedAt)
 	if err != nil {
 		return err
 	}

@@ -132,7 +132,7 @@ func (m *MockDatabase) ListRunReconciliationCandidates(ctx context.Context, cuto
 	return args.Get(0).([]RunReconciliationCandidate), args.Error(1)
 }
 
-func (m *MockDatabase) CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, conclusion string, updatedAt time.Time) (bool, error) {
-	args := m.Called(ctx, candidate, conclusion, updatedAt)
+func (m *MockDatabase) CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, conclusion string, updatedAt, runStartedAt time.Time) (bool, error) {
+	args := m.Called(ctx, candidate, conclusion, updatedAt, runStartedAt)
 	return args.Bool(0), args.Error(1)
 }

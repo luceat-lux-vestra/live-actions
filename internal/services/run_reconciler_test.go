@@ -19,6 +19,7 @@ type reconciliationTestStore struct {
 	candidates []database.RunReconciliationCandidate
 	completed  int
 	result     string
+	startedAt  time.Time
 }
 
 func (s *reconciliationTestStore) ListRunReconciliationCandidates(context.Context, time.Time, int64, int) ([]database.RunReconciliationCandidate, error) {
@@ -28,9 +29,10 @@ func (s *reconciliationTestStore) ListRunReconciliationCandidates(context.Contex
 	return []database.RunReconciliationCandidate{s.candidate}, nil
 }
 
-func (s *reconciliationTestStore) CompleteReconciledRun(_ context.Context, _ database.RunReconciliationCandidate, conclusion string, _ time.Time) (bool, error) {
+func (s *reconciliationTestStore) CompleteReconciledRun(_ context.Context, _ database.RunReconciliationCandidate, conclusion string, _ time.Time, startedAt time.Time) (bool, error) {
 	s.completed++
 	s.result = conclusion
+	s.startedAt = startedAt
 	return true, nil
 }
 
@@ -42,7 +44,7 @@ func TestRunReconcilerRepairsOnlyConfirmedCompletion(t *testing.T) {
 		body string
 		want int
 	}{
-		{"completed", 200, `{"id":41,"status":"completed","conclusion":"failure","updated_at":"2026-01-01T01:00:00Z"}`, 1},
+		{"completed", 200, `{"id":41,"status":"completed","conclusion":"failure","updated_at":"2026-01-01T01:00:00Z","run_started_at":"2026-01-01T00:30:00Z"}`, 1},
 		{"active", 200, `{"id":41,"status":"in_progress"}`, 0},
 		{"missing", 404, "", 0},
 		{"rate limited", 429, "", 0},
@@ -75,6 +77,8 @@ func TestRunReconcilerRepairsOnlyConfirmedCompletion(t *testing.T) {
 			require.Len(t, notifications, tc.want)
 			if tc.want > 0 {
 				require.Equal(t, "failure", store.result)
+				require.True(t, store.startedAt.Equal(time.Date(2026, 1, 1, 0, 30, 0, 0, time.UTC)))
+				require.Equal(t, store.startedAt, notifications[0].WorkflowRun.RunStartedAt)
 				require.EqualValues(t, 41, notifications[0].WorkflowRun.ID)
 				require.Equal(t, models.JobStatusCompleted, notifications[0].WorkflowRun.Status)
 				require.Equal(t, "failure", notifications[0].WorkflowRun.Conclusion)
