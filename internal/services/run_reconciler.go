@@ -23,7 +23,8 @@ const reconciliationBatchSize = 20
 var repositorySegment = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 type runReconciliationStore interface {
-	ListRunReconciliationCandidates(context.Context, time.Time, int64, int) ([]database.RunReconciliationCandidate, error)
+	RunReconciliationUpperID(context.Context) (int64, error)
+	ListRunReconciliationCandidates(context.Context, time.Time, int64, int64, int) ([]database.RunReconciliationCandidate, error)
 	CompleteReconciledRun(context.Context, database.RunReconciliationCandidate, string, time.Time, time.Time) (bool, error)
 }
 
@@ -39,6 +40,7 @@ type RunReconciler struct {
 	minAge   time.Duration
 	notify   func(models.WorkflowUpdateEvent)
 	cursor   int64
+	upperID  int64
 	retryAt  time.Time
 }
 
@@ -115,7 +117,18 @@ func (r *RunReconciler) sweep(ctx context.Context) {
 	if ctx.Err() != nil || time.Now().Before(r.retryAt) {
 		return
 	}
-	candidates, err := r.store.ListRunReconciliationCandidates(ctx, time.Now().Add(-r.minAge), r.cursor, reconciliationBatchSize)
+	if r.upperID == 0 {
+		upperID, err := r.store.RunReconciliationUpperID(ctx)
+		if err != nil {
+			logger.Logger.Warn("Failed to capture workflow reconciliation scan bound", zap.Error(err))
+			return
+		}
+		if upperID == 0 {
+			return
+		}
+		r.upperID = upperID
+	}
+	candidates, err := r.store.ListRunReconciliationCandidates(ctx, time.Now().Add(-r.minAge), r.cursor, r.upperID, reconciliationBatchSize)
 	if err != nil {
 		logger.Logger.Warn("Failed to select workflow runs for reconciliation", zap.Error(err))
 		return
@@ -132,8 +145,8 @@ func (r *RunReconciler) sweep(ctx context.Context) {
 			return
 		}
 	}
-	if len(candidates) < reconciliationBatchSize {
-		r.cursor = 0
+	if len(candidates) < reconciliationBatchSize || r.cursor >= r.upperID {
+		r.cursor, r.upperID = 0, 0
 	}
 }
 

@@ -127,8 +127,13 @@ func (m *MockDatabase) CleanupStaleJobs(ctx context.Context, threshold time.Dura
 	return args.Get(0).(int64), args.Error(1)
 }
 
-func (m *MockDatabase) ListRunReconciliationCandidates(ctx context.Context, cutoff time.Time, afterID int64, limit int) ([]RunReconciliationCandidate, error) {
-	args := m.Called(ctx, cutoff, afterID, limit)
+func (m *MockDatabase) RunReconciliationUpperID(ctx context.Context) (int64, error) {
+	args := m.Called(ctx)
+	return args.Get(0).(int64), args.Error(1)
+}
+
+func (m *MockDatabase) ListRunReconciliationCandidates(ctx context.Context, cutoff time.Time, afterID, throughID int64, limit int) ([]RunReconciliationCandidate, error) {
+	args := m.Called(ctx, cutoff, afterID, throughID, limit)
 	return args.Get(0).([]RunReconciliationCandidate), args.Error(1)
 }
 

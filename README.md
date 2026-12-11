@@ -118,6 +118,8 @@ To repair such runs using GitHub's authoritative state, configure:
 | `RUN_RECONCILIATION_MIN_AGE_MINUTES` | `60` | Minimum age of the stored GitHub `updated_at` (or `created_at` if missing) before querying GitHub |
 
 The service checks up to 20 eligible runs per sweep, starting at startup.
+Each scan captures a maximum run ID, so continuous new arrivals cannot
+indefinitely postpone revisiting older runs.
 It uses the configured `GITHUB_HOST` and validates stored run URLs against
 that host. Nonterminal responses, missing records, and API failures do not
 invent a completed status. A confirmed completion updates a local row only if

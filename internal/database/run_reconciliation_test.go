@@ -24,7 +24,7 @@ func TestRunReconciliationCompareAndSet(t *testing.T) {
 	_, err = db.AddOrUpdateRun(ctx, fresh, now)
 	require.NoError(t, err)
 
-	candidates, err := db.ListRunReconciliationCandidates(ctx, now.Add(-time.Hour), 0, 20)
+	candidates, err := db.ListRunReconciliationCandidates(ctx, now.Add(-time.Hour), 0, 42, 20)
 	require.NoError(t, err)
 	require.Len(t, candidates, 1)
 	require.EqualValues(t, 41, candidates[0].ID)
@@ -41,7 +41,7 @@ func TestRunReconciliationCompareAndSet(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, changed)
 
-	candidates, err = db.ListRunReconciliationCandidates(ctx, now.Add(-time.Hour), 0, 20)
+	candidates, err = db.ListRunReconciliationCandidates(ctx, now.Add(-time.Hour), 0, 42, 20)
 	require.NoError(t, err)
 	require.Len(t, candidates, 1)
 	changed, err = db.CompleteReconciledRun(ctx, candidates[0], "failure", now, time.Time{})
@@ -85,7 +85,7 @@ func TestRunReconciliationPersistsAuthoritativeStart(t *testing.T) {
 			_, err := db.AddOrUpdateRun(ctx, run, old)
 			require.NoError(t, err)
 
-			candidates, err := db.ListRunReconciliationCandidates(ctx, now.Add(-time.Hour), 0, 20)
+			candidates, err := db.ListRunReconciliationCandidates(ctx, now.Add(-time.Hour), 0, 42, 20)
 			require.NoError(t, err)
 			require.Len(t, candidates, 1)
 			changed, err := db.CompleteReconciledRun(ctx, candidates[0], "success", now, tc.confirmed)
@@ -99,4 +99,47 @@ func TestRunReconciliationPersistsAuthoritativeStart(t *testing.T) {
 			require.Equal(t, "success", runs[0].Conclusion)
 		})
 	}
+}
+
+func TestRunReconciliationScanBound(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-2 * time.Hour)
+	add := func(id int64) {
+		run := newRun(id, models.JobStatusInProgress)
+		run.CreatedAt, run.UpdatedAt = old, old
+		_, err := db.AddOrUpdateRun(ctx, run, old)
+		require.NoError(t, err)
+	}
+
+	upperID, err := db.RunReconciliationUpperID(ctx)
+	require.NoError(t, err)
+	require.Zero(t, upperID)
+	add(41)
+	add(42)
+	upperID, err = db.RunReconciliationUpperID(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 42, upperID)
+	add(43)
+
+	candidates, err := db.ListRunReconciliationCandidates(ctx, now.Add(-time.Hour), 0, upperID, 1)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	require.EqualValues(t, 41, candidates[0].ID)
+	candidates, err = db.ListRunReconciliationCandidates(ctx, now.Add(-time.Hour), 41, upperID, 20)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	require.EqualValues(t, 42, candidates[0].ID)
+	candidates, err = db.ListRunReconciliationCandidates(ctx, now.Add(-time.Hour), 42, upperID, 20)
+	require.NoError(t, err)
+	require.Empty(t, candidates)
+
+	upperID, err = db.RunReconciliationUpperID(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 43, upperID)
+	candidates, err = db.ListRunReconciliationCandidates(ctx, now.Add(-time.Hour), 42, upperID, 20)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	require.EqualValues(t, 43, candidates[0].ID)
 }

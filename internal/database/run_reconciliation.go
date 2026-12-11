@@ -18,13 +18,20 @@ type RunReconciliationCandidate struct {
 	ObservedAt time.Time
 }
 
-func (db *DBWrapper) ListRunReconciliationCandidates(ctx context.Context, cutoff time.Time, afterID int64, limit int) ([]RunReconciliationCandidate, error) {
+// RunReconciliationUpperID captures the finite upper bound for a scan.
+func (db *DBWrapper) RunReconciliationUpperID(ctx context.Context) (int64, error) {
+	var id int64
+	err := db.readDB.QueryRowContext(ctx, "SELECT COALESCE(MAX(id), 0) FROM workflow_runs").Scan(&id)
+	return id, err
+}
+
+func (db *DBWrapper) ListRunReconciliationCandidates(ctx context.Context, cutoff time.Time, afterID, throughID int64, limit int) ([]RunReconciliationCandidate, error) {
 	rows, err := db.readDB.QueryContext(ctx, `
 		SELECT id, COALESCE(html_url, ''), status, COALESCE(updated_at, ''), created_at
 		FROM workflow_runs
-		WHERE id > ? AND status IN ('requested', 'in_progress')
+		WHERE id > ? AND id <= ? AND status IN ('requested', 'in_progress')
 		  AND julianday(COALESCE(NULLIF(updated_at, ''), created_at)) <= julianday(?)
-		ORDER BY id LIMIT ?`, afterID, cutoff.UTC().Format(time.RFC3339), limit)
+		ORDER BY id LIMIT ?`, afterID, throughID, cutoff.UTC().Format(time.RFC3339), limit)
 	if err != nil {
 		return nil, err
 	}

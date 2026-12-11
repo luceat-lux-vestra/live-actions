@@ -22,11 +22,32 @@ type reconciliationTestStore struct {
 	startedAt  time.Time
 }
 
-func (s *reconciliationTestStore) ListRunReconciliationCandidates(context.Context, time.Time, int64, int) ([]database.RunReconciliationCandidate, error) {
+func (s *reconciliationTestStore) allCandidates() []database.RunReconciliationCandidate {
 	if s.candidates != nil {
-		return s.candidates, nil
+		return s.candidates
 	}
-	return []database.RunReconciliationCandidate{s.candidate}, nil
+	return []database.RunReconciliationCandidate{s.candidate}
+}
+
+func (s *reconciliationTestStore) RunReconciliationUpperID(context.Context) (int64, error) {
+	var upperID int64
+	for _, candidate := range s.allCandidates() {
+		upperID = max(upperID, candidate.ID)
+	}
+	return upperID, nil
+}
+
+func (s *reconciliationTestStore) ListRunReconciliationCandidates(_ context.Context, _ time.Time, afterID, throughID int64, limit int) ([]database.RunReconciliationCandidate, error) {
+	var page []database.RunReconciliationCandidate
+	for _, candidate := range s.allCandidates() {
+		if candidate.ID > afterID && candidate.ID <= throughID {
+			page = append(page, candidate)
+			if len(page) == limit {
+				break
+			}
+		}
+	}
+	return page, nil
 }
 
 func (s *reconciliationTestStore) CompleteReconciledRun(_ context.Context, _ database.RunReconciliationCandidate, conclusion string, _ time.Time, startedAt time.Time) (bool, error) {
@@ -186,4 +207,61 @@ func TestRunReconcilerNormalizesHTTPSHost(t *testing.T) {
 			require.Equal(t, tc.apiBase+"/repos/owner/repo/actions/runs/41", endpoint)
 		})
 	}
+}
+
+func TestRunReconcilerRevisitsOldRunsDespiteNewArrivals(t *testing.T) {
+	logger.InitLogger("error")
+	store := &reconciliationTestStore{candidates: []database.RunReconciliationCandidate{}}
+	appendRuns := func(first, last int64) {
+		for id := first; id <= last; id++ {
+			store.candidates = append(store.candidates, database.RunReconciliationCandidate{
+				ID: id, HTMLURL: fmt.Sprintf("https://github.com/owner/repo/actions/runs/%d", id),
+			})
+		}
+	}
+	appendRuns(1, 40)
+	var requested []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		requested = append(requested, req.URL.Path)
+		// Keep every run nonterminal so each must be revisited.
+		_, _ = fmt.Fprintf(w, `{"id":%s,"status":"in_progress"}`, req.URL.Path[len("/repos/owner/repo/actions/runs/"):])
+	}))
+	defer srv.Close()
+	r, err := NewRunReconciler(store, "github.com", "test-token", time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	r.apiBase = srv.URL
+
+	r.sweep(context.Background())
+	require.Len(t, requested, 20)
+	require.EqualValues(t, 20, r.cursor)
+	require.EqualValues(t, 40, r.upperID)
+	appendRuns(41, 80)
+	r.sweep(context.Background())
+	require.Len(t, requested, 40)
+	require.Zero(t, r.cursor)
+	require.Zero(t, r.upperID)
+	appendRuns(81, 120)
+	r.sweep(context.Background())
+	require.Len(t, requested, 60)
+	require.Equal(t, requested[0], requested[40])
+	require.EqualValues(t, 120, r.upperID)
+}
+
+func TestRunReconcilerResetsAtQuietTail(t *testing.T) {
+	logger.InitLogger("error")
+	store := &reconciliationTestStore{candidate: database.RunReconciliationCandidate{
+		ID: 41, HTMLURL: "https://github.com/owner/repo/actions/runs/41",
+	}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = fmt.Fprint(w, `{"id":41,"status":"in_progress"}`)
+	}))
+	defer srv.Close()
+	r, err := NewRunReconciler(store, "github.com", "test-token", time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	r.apiBase = srv.URL
+	// A bound may outlive the row that originally established it.
+	r.upperID = 100
+	r.sweep(context.Background())
+	require.Zero(t, r.cursor)
+	require.Zero(t, r.upperID)
 }

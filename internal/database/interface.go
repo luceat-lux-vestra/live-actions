@@ -21,7 +21,8 @@ type DatabaseInterface interface {
 	GetWorkflowRunsPaginated(ctx context.Context, page int, limit int, repo string, status string) ([]models.WorkflowRun, int, error)
 
 	// Optional workflow run reconciliation
-	ListRunReconciliationCandidates(ctx context.Context, cutoff time.Time, afterID int64, limit int) ([]RunReconciliationCandidate, error)
+	RunReconciliationUpperID(ctx context.Context) (int64, error)
+	ListRunReconciliationCandidates(ctx context.Context, cutoff time.Time, afterID, throughID int64, limit int) ([]RunReconciliationCandidate, error)
 	CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, conclusion string, updatedAt, runStartedAt time.Time) (bool, error)
 
 	// Metrics Snapshots
