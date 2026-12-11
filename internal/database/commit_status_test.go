@@ -78,7 +78,7 @@ func TestCommitStatusKeysetUsesStreamAnchorAndLatestPublication(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	event := models.CommitStatusEvent{
 		Repository: models.CheckRepository{ID: 12, FullName: "owner/status"},
-		SHA: "0123456789012345678901234567890123456789", CreatedAt: now,
+		SHA:        "0123456789012345678901234567890123456789", CreatedAt: now,
 		State: "pending", Context: "CI/first", ID: 41,
 	}
 	_, err := db.StoreCommitStatusObservation(ctx, event, "first", now)
