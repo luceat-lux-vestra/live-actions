@@ -71,13 +71,14 @@ export function ExternalChecks({ ready, refreshSignal, connected }: {
   const [repositoryId, setRepositoryId] = useState('0')
   const [appId, setAppId] = useState('0')
   const [status, setStatus] = useState('')
+  const [includeNative, setIncludeNative] = useState(false)
   const [statusInput, setStatusInput] = useState('')
   const [cursors, setCursors] = useState(['0'])
   const [retry, setRetry] = useState(0)
   const [options, setOptions] = useState(emptyOptions)
   const [result, setResult] = useState<{ key: string; data?: CheckRunStatesResponse; error?: string } | null>(null)
   const beforeId = cursors[cursors.length - 1]
-  const key = JSON.stringify([repositoryId, appId, status, beforeId])
+  const key = JSON.stringify([repositoryId, appId, status, beforeId, includeNative])
   const current = result?.key === key ? result : null
 
   useEffect(() => {
@@ -90,7 +91,7 @@ export function ExternalChecks({ ready, refreshSignal, connected }: {
       try {
         const [choices, data] = await Promise.all([
           getCheckRunOptions(controller.signal),
-          getCheckRunStates({ repositoryId, appId, status, beforeId }, controller.signal),
+          getCheckRunStates({ repositoryId, appId, status, beforeId, includeNative }, controller.signal),
         ])
         if (!controller.signal.aborted) {
           setOptions(choices)
@@ -109,12 +110,12 @@ export function ExternalChecks({ ready, refreshSignal, connected }: {
       clearInterval(timer)
       controller.abort()
     }
-  }, [ready, repositoryId, appId, status, beforeId, key, refreshSignal, connected, retry])
+  }, [ready, repositoryId, appId, status, beforeId, includeNative, key, refreshSignal, connected, retry])
 
   return (
     <section className="space-y-4">
       <p className="text-sm text-gray-400">
-        Observed GitHub checks from any provider. Native Actions checks may also appear; these observations do not contribute to runner metrics.
+        Observed GitHub checks from any provider. Recognized native Actions checks are excluded by default on github.com; unclassified checks remain visible. These observations do not contribute to runner metrics.
         Status reflects webhook evidence, not a verified live provider state.
       </p>
       <form className="flex flex-wrap items-end gap-3" onSubmit={(e) => {
@@ -135,8 +136,13 @@ export function ExternalChecks({ ready, refreshSignal, connected }: {
           <input value={statusInput} onChange={(e) => setStatusInput(e.target.value)} maxLength={128} placeholder="All statuses" className={filterClass} />
         </label>
         <button type="submit" className={buttonClass}>Apply status</button>
+        <label className="flex items-center gap-2 text-sm text-gray-400">
+          <input type="checkbox" checked={includeNative} onChange={(e) => {
+            setIncludeNative(e.target.checked); setCursors(['0'])
+          }} /> Include native Actions
+        </label>
         <button type="button" className={buttonClass} onClick={() => {
-          setRepositoryId('0'); setAppId('0'); setStatus(''); setStatusInput(''); setCursors(['0'])
+          setRepositoryId('0'); setAppId('0'); setStatus(''); setStatusInput(''); setIncludeNative(false); setCursors(['0'])
         }}>Clear filters</button>
       </form>
       {options.truncated && <p role="status" className="text-xs text-amber-400">Filter choices are limited to 500 per category.</p>}

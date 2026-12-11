@@ -60,3 +60,41 @@ func TestListCheckRunStatesFiltersAfterProjection(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, states)
 }
+
+func TestListCheckRunStatesExcludesOnlyNativeActionsMetadata(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		id    int64
+		slug  string
+		owner string
+	}{
+		{41, "github-actions", "github"},
+		{42, "github-actions", "other-owner"},
+		{43, "arbitrary-app", "github"},
+		{44, "", ""},
+	} {
+		event := checkObservationEvent(12, tc.id, "created", "queued")
+		event.CheckRun.Name = "Same check name"
+		if tc.slug != "" {
+			event.CheckRun.App = &models.CheckApp{ID: tc.id, Slug: tc.slug}
+			event.CheckRun.App.Owner = &struct {
+				Login string `json:"login"`
+			}{Login: tc.owner}
+		}
+		_, err := db.StoreCheckRunObservation(ctx, event, "created", now)
+		require.NoError(t, err)
+	}
+	filter := models.CheckRunFilter{Limit: 10, ExcludeNativeActions: true}
+	states, err := db.ListCheckRunStates(ctx, filter)
+	require.NoError(t, err)
+	require.Len(t, states, 3)
+	for _, state := range states {
+		require.NotEqual(t, int64(41), state.Observation.Event.CheckRun.ID)
+	}
+	filter.ExcludeNativeActions = false
+	states, err = db.ListCheckRunStates(ctx, filter)
+	require.NoError(t, err)
+	require.Len(t, states, 4)
+}

@@ -31,9 +31,34 @@ func TestListCheckRunStatesAPI(t *testing.T) {
 	require.Equal(t, int64(8), response.NextBeforeID)
 	db.AssertExpectations(t)
 
-	for _, query := range []string{"limit=0", "limit=101", "app_id=-2", "repository_id=-1", "before_id=-1", "limit=abc"} {
+	for _, query := range []string{"limit=0", "limit=101", "app_id=-2", "repository_id=-1", "before_id=-1", "limit=abc", "include_native=bad"} {
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/external-checks?"+query, nil))
 		require.Equal(t, http.StatusBadRequest, w.Code)
 	}
+}
+
+// Public GitHub uses trusted app metadata to exclude native Actions by
+// default; explicit opt-in and non-public hosts must retain all observations.
+func TestListCheckRunStatesAPINativeScope(t *testing.T) {
+	router, db, cfg := setupAPITest()
+	cfg.Vars.GitHubHost = "github.com"
+	router.GET("/api/external-checks", NewAPIHandler(cfg, db).ListCheckRunStates())
+	for _, tc := range []struct {
+		host, query string
+		exclude     bool
+	}{
+		{"github.com", "", true},
+		{"github.com", "?include_native=true", false},
+		{"ghe.example.org", "", false},
+	} {
+		cfg.Vars.GitHubHost = tc.host
+		db.On("ListCheckRunStates", mock.Anything, models.CheckRunFilter{
+			Limit: 26, ExcludeNativeActions: tc.exclude,
+		}).Return([]models.CheckRunState{}, nil).Once()
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/external-checks"+tc.query, nil))
+		require.Equal(t, http.StatusOK, w.Code)
+	}
+	db.AssertExpectations(t)
 }

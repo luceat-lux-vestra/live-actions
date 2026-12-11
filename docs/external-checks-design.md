@@ -154,6 +154,17 @@ poll. Requests are cancelled when filter/page context changes. The
 view currently includes native Actions checks with an explicit notice;
 automatic native classification and legacy statuses are still pending.
 
+## Native Actions visibility
+
+For the configured github.com host only, the list defaults to excluding
+representative observations with a positive App ID, app slug github-actions
+and app owner github. This identifies the native GitHub integration using
+the supplied App metadata, not a check name or an external-provider allowlist.
+include_native=true restores all checks; evidence is never discarded.
+Enterprise/unknown hosts and incomplete identity metadata remain visible.
+The filter assumes a single configured GitHub host. Options include all
+retained identities, including native ones. Runner metrics remain unchanged.
+
 ## Boundaries
 
 - Use the existing transport-neutral `WebhookHandler.Ingest` and

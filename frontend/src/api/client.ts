@@ -114,6 +114,7 @@ export function getCheckRunStates(query: CheckRunQuery, signal?: AbortSignal): P
     app_id: query.appId,
     status: query.status,
     before_id: query.beforeId,
+    include_native: String(query.includeNative),
     limit: '25',
   })
   return fetchJson('/api/external-checks?' + params.toString(), signal)

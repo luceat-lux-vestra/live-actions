@@ -94,6 +94,10 @@ func (db *DBWrapper) ListCheckRunStates(ctx context.Context, filter models.Check
 			WHERE rank = 1
 				AND (? = 0 OR first_id < ?)
 				AND (? = '' OR native_status = ?)
+				AND (NOT ? OR NOT (
+					COALESCE(json_extract(snapshot, '$.check_run.app.slug'), '') = 'github-actions'
+					AND COALESCE(json_extract(snapshot, '$.check_run.app.owner.login'), '') = 'github'
+					AND COALESCE(json_extract(snapshot, '$.check_run.app.id'), 0) > 0))
 				AND (? = 0 OR
 					CASE WHEN COALESCE(json_extract(snapshot, '$.check_run.app.id'), 0) > 0
 						THEN json_extract(snapshot, '$.check_run.app.id') ELSE -1 END = ?)
@@ -108,7 +112,7 @@ func (db *DBWrapper) ListCheckRunStates(ctx context.Context, filter models.Check
 			), chosen.first_id
 		FROM page chosen ORDER BY chosen.first_id DESC`,
 		filter.RepositoryID, filter.RepositoryID, filter.BeforeID, filter.BeforeID,
-		filter.Status, filter.Status, filter.AppID, filter.AppID, filter.Limit)
+		filter.Status, filter.Status, filter.ExcludeNativeActions, filter.AppID, filter.AppID, filter.Limit)
 	if err != nil {
 		return nil, fmt.Errorf("list check states: %w", err)
 	}

@@ -17,11 +17,12 @@ type CheckRunState struct {
 // and app IDs and native status. AppID -1 selects unidentified apps;
 // zero selects all apps. BeforeID is an exclusive first-observation cursor.
 type CheckRunFilter struct {
-	RepositoryID int64
-	AppID        int64
-	Status       string
-	BeforeID     int64
-	Limit        int
+	RepositoryID         int64
+	AppID                int64
+	Status               string
+	BeforeID             int64
+	Limit                int
+	ExcludeNativeActions bool
 }
 
 // CheckRunOption is a stable filter identity and its last observed display label.

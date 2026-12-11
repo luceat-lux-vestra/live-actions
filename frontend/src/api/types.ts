@@ -156,6 +156,7 @@ export interface CheckRunQuery {
   appId: string
   status: string
   beforeId: string
+  includeNative: boolean
 }
 
 export interface CheckRunState {

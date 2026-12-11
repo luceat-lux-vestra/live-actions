@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
@@ -45,14 +46,19 @@ func (h *APIHandler) ListCheckRunStates() gin.HandlerFunc {
 		beforeID, cursorErr := strconv.ParseInt(c.DefaultQuery("before_id", "0"), 10, 64)
 		limit, limitErr := strconv.Atoi(c.DefaultQuery("limit", "25"))
 		status := c.Query("status")
-		if repoErr != nil || appErr != nil || cursorErr != nil || limitErr != nil ||
+		includeNative, nativeErr := strconv.ParseBool(c.DefaultQuery("include_native", "false"))
+		if repoErr != nil || appErr != nil || cursorErr != nil || limitErr != nil || nativeErr != nil ||
 			repositoryID < 0 || appID < -1 || beforeID < 0 || limit < 1 || limit > 100 || len(status) > 128 {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid check filters or pagination"})
 			return
 		}
+		// Only classify GitHub-owned Actions metadata for the configured public
+		// GitHub host. Unknown/Enterprise sources remain visible by default.
+		publicGitHub := h.config != nil && strings.EqualFold(h.config.Vars.GitHubHost, "github.com")
 		filter := models.CheckRunFilter{
 			RepositoryID: repositoryID, AppID: appID, Status: status,
 			BeforeID: beforeID, Limit: limit + 1,
+			ExcludeNativeActions: publicGitHub && !includeNative,
 		}
 		states, err := h.db.ListCheckRunStates(c.Request.Context(), filter)
 		if err != nil {
