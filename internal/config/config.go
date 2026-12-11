@@ -19,6 +19,9 @@ type Vars struct {
 	CleanupIntervalHours   int
 	StaleJobThresholdHours int
 
+	// RunReconciliationToken authorizes read-only Actions API requests; empty disables reconciliation.
+	// RunReconciliationIntervalMinutes sets the sweep interval.
+	// RunReconciliationMinAgeMinutes sets the minimum age for eligible runs.
 	RunReconciliationToken           string
 	RunReconciliationIntervalMinutes int
 	RunReconciliationMinAgeMinutes   int

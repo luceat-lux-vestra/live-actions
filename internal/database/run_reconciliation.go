@@ -25,6 +25,10 @@ func (db *DBWrapper) RunReconciliationUpperID(ctx context.Context) (int64, error
 	return id, err
 }
 
+// ListRunReconciliationCandidates returns at most limit aged nonterminal runs
+// in ascending ID order, within the interval (afterID, throughID]. The age
+// cutoff uses the stored update timestamp or falls back to the creation time.
+// Each candidate retains the snapshot needed for a guarded completion write.
 func (db *DBWrapper) ListRunReconciliationCandidates(ctx context.Context, cutoff time.Time, afterID, throughID int64, limit int) ([]RunReconciliationCandidate, error) {
 	rows, err := db.readDB.QueryContext(ctx, `
 		SELECT id, COALESCE(html_url, ''), status, COALESCE(updated_at, ''), created_at

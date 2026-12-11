@@ -47,6 +47,9 @@ type RunReconciler struct {
 	retryAt  time.Time
 }
 
+// NewRunReconciler constructs a reconciler after validating the GitHub host,
+// nonempty token, and positive sweep interval and minimum run age.
+// It does not start background work; the caller owns the Run lifecycle.
 func NewRunReconciler(store runReconciliationStore, host, token string, interval, minAge time.Duration, notify func(models.WorkflowUpdateEvent)) (*RunReconciler, error) {
 	u, err := url.Parse("https://" + host)
 	if err != nil || u.Host == "" || u.Host != host || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
@@ -73,6 +76,9 @@ func NewRunReconciler(store runReconciliationStore, host, token string, interval
 	}, nil
 }
 
+// Run performs an initial sweep immediately and then sweeps at the configured
+// interval until ctx is canceled. Only one goroutine may call Run on a given
+// reconciler at a time because it owns the mutable scan and backoff state.
 func (r *RunReconciler) Run(ctx context.Context) {
 	ticker := time.NewTicker(r.interval)
 	defer ticker.Stop()
