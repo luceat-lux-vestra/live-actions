@@ -18,6 +18,38 @@ and completed actions, not every intermediate transition. See
 A dashboard must distinguish observed nonterminal status from a
 confirmed running state. An empty PR association is valid.
 
+## Additional REST observations (2026-12-11)
+
+The fork's Live Actions PR #1 returned separate CodeRabbit check IDs for
+a skipped automatic check and a subsequent successful manual full review
+on each unchanged commit SHA:
+
+| Head SHA | Skipped check ID | Successful full review check ID |
+| --- | ---: | ---: |
+| f860ca5 | 149983771043 | 149987606966 |
+| 2f59646 | 150000584030 | 150028432085 |
+| a7d7d70 | 150039179040 | 150077457699 |
+
+The observed app identity was ID 347564, slug and owner coderabbitai.
+MarkFlow #666 also returned native GitHub Actions metadata (app ID
+15368, slug github-actions, owner github), including jobs whose names
+refer to a quality provider. Check names alone do not classify origin.
+The observed app IDs are examples from github.com, not portable
+enterprise-host constants.
+
+These observations support keying checks by repository and check ID
+rather than by name or commit SHA. They do not establish how every
+provider handles reruns or which intermediate webhook states arrive.
+No legacy statuses were returned for these sampled heads. Repository
+hook delivery inspection was unavailable through the connected API,
+so actual delivery capture and same-ID lifecycle ordering remain open.
+
+The first implementation increment introduces a typed webhook decoder
+in models/check_run.go. Synthetic contract tests cover nullable metadata,
+native values, identity validation and completion-first payloads. It is
+not registered with the ingest pipeline yet. No persistence, API, UI
+or runtime behavior changes are included in this increment.
+
 ## Boundaries
 
 - Use the existing transport-neutral `WebhookHandler.Ingest` and
