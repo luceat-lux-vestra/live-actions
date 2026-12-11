@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -220,9 +221,17 @@ func TestRunReconcilerRevisitsOldRunsDespiteNewArrivals(t *testing.T) {
 		}
 	}
 	appendRuns(1, 40)
+	var mu sync.Mutex
 	var requested []string
+	requests := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), requested...)
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		mu.Lock()
 		requested = append(requested, req.URL.Path)
+		mu.Unlock()
 		// Keep every run nonterminal so each must be revisited.
 		_, _ = fmt.Fprintf(w, `{"id":%s,"status":"in_progress"}`, req.URL.Path[len("/repos/owner/repo/actions/runs/"):])
 	}))
@@ -232,18 +241,19 @@ func TestRunReconcilerRevisitsOldRunsDespiteNewArrivals(t *testing.T) {
 	r.apiBase = srv.URL
 
 	r.sweep(context.Background())
-	require.Len(t, requested, 20)
+	require.Len(t, requests(), 20)
 	require.EqualValues(t, 20, r.cursor)
 	require.EqualValues(t, 40, r.upperID)
 	appendRuns(41, 80)
 	r.sweep(context.Background())
-	require.Len(t, requested, 40)
+	require.Len(t, requests(), 40)
 	require.Zero(t, r.cursor)
 	require.Zero(t, r.upperID)
 	appendRuns(81, 120)
 	r.sweep(context.Background())
-	require.Len(t, requested, 60)
-	require.Equal(t, requested[0], requested[40])
+	require.Len(t, requests(), 60)
+	paths := requests()
+	require.Equal(t, paths[0], paths[40])
 	require.EqualValues(t, 120, r.upperID)
 }
 
