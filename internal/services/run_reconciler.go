@@ -144,9 +144,9 @@ func (r *RunReconciler) reconcile(ctx context.Context, candidate database.RunRec
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden {
+		if isReconciliationRateLimited(resp) {
 			now := time.Now()
-			r.retryAt = now.Add(r.interval)
+			r.retryAt = now.Add(max(r.interval, time.Minute))
 			if seconds, err := strconv.ParseInt(resp.Header.Get("Retry-After"), 10, 32); err == nil && seconds > 0 {
 				if until := now.Add(time.Duration(seconds) * time.Second); until.After(r.retryAt) {
 					r.retryAt = until
@@ -162,10 +162,8 @@ func (r *RunReconciler) reconcile(ctx context.Context, candidate database.RunRec
 	}
 
 	var run struct {
-		ID         int64     `json:"id"`
-		Status     string    `json:"status"`
-		Conclusion string    `json:"conclusion"`
-		UpdatedAt  time.Time `json:"updated_at"`
+		models.WorkflowRun
+		Repository models.Repository `json:"repository"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&run); err != nil {
 		return fmt.Errorf("invalid GitHub workflow run response: %w", err)
@@ -186,11 +184,37 @@ func (r *RunReconciler) reconcile(ctx context.Context, candidate database.RunRec
 	if changed {
 		logger.Logger.Info("Reconciled missing workflow completion", zap.Int64("run_id", candidate.ID))
 		if r.notify != nil {
+			run.RepositoryName = run.Repository.Name
+			if run.HtmlUrl == "" {
+				run.HtmlUrl = candidate.HTMLURL
+			}
 			r.notify(models.WorkflowUpdateEvent{
 				Type: "run", Action: "completed", ID: candidate.ID,
 				Status: "completed", Timestamp: time.Now().UTC().Format(time.RFC3339),
+				WorkflowRun: run.WorkflowRun,
 			})
 		}
 	}
 	return nil
+}
+
+// isReconciliationRateLimited distinguishes GitHub's rate-limit responses
+// from repository-specific authorization failures such as SSO denials.
+func isReconciliationRateLimited(resp *http.Response) bool {
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return true
+	}
+	if resp.StatusCode != http.StatusForbidden {
+		return false
+	}
+	if resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.Header.Get("Retry-After") != "" {
+		return true
+	}
+	var failure struct {
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&failure); err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(failure.Message), "rate limit")
 }

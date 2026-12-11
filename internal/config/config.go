@@ -19,9 +19,9 @@ type Vars struct {
 	CleanupIntervalHours   int
 	StaleJobThresholdHours int
 
-	RunReconciliationToken string
+	RunReconciliationToken           string
 	RunReconciliationIntervalMinutes int
-	RunReconciliationMinAgeMinutes int
+	RunReconciliationMinAgeMinutes   int
 
 	// WebhookTransport selects how GitHub deliveries reach this server.
 	// "http"      (default): the server only listens on POST /webhook and
@@ -78,9 +78,9 @@ func NewConfig() (*Config, error) {
 		CleanupIntervalHours:   cleanupIntervalHours,    // Daily cleanup
 		StaleJobThresholdHours: staleJobThresholdHours, // Jobs queued/in_progress longer than this are considered stale
 
-		RunReconciliationToken: os.Getenv("RUN_RECONCILIATION_TOKEN"),
+		RunReconciliationToken:           os.Getenv("RUN_RECONCILIATION_TOKEN"),
 		RunReconciliationIntervalMinutes: runReconciliationInterval,
-		RunReconciliationMinAgeMinutes: runReconciliationMinAge,
+		RunReconciliationMinAgeMinutes:   runReconciliationMinAge,
 
 		WebhookTransport: getEnvOrDefault("WEBHOOK_TRANSPORT", "http"),
 		GitHubToken:      os.Getenv("GITHUB_TOKEN"),

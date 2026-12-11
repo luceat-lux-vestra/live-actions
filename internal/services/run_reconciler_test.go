@@ -15,12 +15,16 @@ import (
 )
 
 type reconciliationTestStore struct {
-	candidate database.RunReconciliationCandidate
-	completed int
-	result    string
+	candidate  database.RunReconciliationCandidate
+	candidates []database.RunReconciliationCandidate
+	completed  int
+	result     string
 }
 
 func (s *reconciliationTestStore) ListRunReconciliationCandidates(context.Context, time.Time, int64, int) ([]database.RunReconciliationCandidate, error) {
+	if s.candidates != nil {
+		return s.candidates, nil
+	}
 	return []database.RunReconciliationCandidate{s.candidate}, nil
 }
 
@@ -60,17 +64,21 @@ func TestRunReconcilerRepairsOnlyConfirmedCompletion(t *testing.T) {
 				_, _ = fmt.Fprint(w, tc.body)
 			}))
 			defer srv.Close()
-			notifications := 0
-			r, err := NewRunReconciler(store, "github.com", "test-token", time.Minute, time.Hour, func(models.WorkflowUpdateEvent) {
-				notifications++
+			var notifications []models.WorkflowUpdateEvent
+			r, err := NewRunReconciler(store, "github.com", "test-token", time.Minute, time.Hour, func(event models.WorkflowUpdateEvent) {
+				notifications = append(notifications, event)
 			})
 			require.NoError(t, err)
 			r.apiBase = srv.URL
 			r.sweep(context.Background())
 			require.Equal(t, tc.want, store.completed)
-			require.Equal(t, tc.want, notifications)
+			require.Len(t, notifications, tc.want)
 			if tc.want > 0 {
 				require.Equal(t, "failure", store.result)
+				require.EqualValues(t, 41, notifications[0].WorkflowRun.ID)
+				require.Equal(t, models.JobStatusCompleted, notifications[0].WorkflowRun.Status)
+				require.Equal(t, "failure", notifications[0].WorkflowRun.Conclusion)
+				require.Equal(t, store.candidate.HTMLURL, notifications[0].WorkflowRun.HtmlUrl)
 			}
 		})
 	}
@@ -88,5 +96,58 @@ func TestRunReconcilerRejectsUntrustedURL(t *testing.T) {
 	} {
 		_, err := r.endpoint(database.RunReconciliationCandidate{ID: 41, HTMLURL: raw})
 		require.Error(t, err)
+	}
+}
+
+func TestRunReconcilerOnlyBacksOffForRateLimits(t *testing.T) {
+	logger.InitLogger("error")
+	for _, tc := range []struct {
+		name      string
+		code      int
+		headers   map[string]string
+		body      string
+		rateLimit bool
+	}{
+		{"permission denied", 403, nil, `{"message":"Resource not accessible by integration"}`, false},
+		{"SSO required", 403, map[string]string{"X-GitHub-SSO": "required"}, `{"message":"SSO authorization required"}`, false},
+		{"primary limit", 403, map[string]string{"X-RateLimit-Remaining": "0"}, "", true},
+		{"secondary limit header", 403, map[string]string{"Retry-After": "120"}, "", true},
+		{"secondary limit message", 403, nil, `{"message":"You have exceeded a secondary rate limit."}`, true},
+		{"too many requests", 429, nil, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &reconciliationTestStore{candidates: []database.RunReconciliationCandidate{
+				{ID: 41, HTMLURL: "https://github.com/owner/private/actions/runs/41"},
+				{ID: 42, HTMLURL: "https://github.com/owner/public/actions/runs/42"},
+			}}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == "/repos/owner/private/actions/runs/41" {
+					for key, value := range tc.headers {
+						w.Header().Set(key, value)
+					}
+					w.WriteHeader(tc.code)
+					_, _ = fmt.Fprint(w, tc.body)
+					return
+				}
+				_, _ = fmt.Fprint(w, `{"id":42,"status":"completed","conclusion":"success","updated_at":"2026-01-01T01:00:00Z"}`)
+			}))
+			defer srv.Close()
+			r, err := NewRunReconciler(store, "github.com", "test-token", time.Minute, time.Hour, nil)
+			require.NoError(t, err)
+			r.apiBase = srv.URL
+			r.sweep(context.Background())
+			if tc.rateLimit {
+				require.Zero(t, store.completed)
+				require.True(t, r.retryAt.After(time.Now()))
+				require.EqualValues(t, 41, r.cursor)
+				if tc.headers["Retry-After"] == "120" {
+					require.True(t, time.Until(r.retryAt) > time.Minute)
+				}
+			} else {
+				require.Equal(t, 1, store.completed)
+				require.Equal(t, "success", store.result)
+				require.True(t, r.retryAt.IsZero())
+			}
+		})
 	}
 }
