@@ -50,6 +50,27 @@ native values, identity validation and completion-first payloads. It is
 not registered with the ingest pipeline yet. No persistence, API, UI
 or runtime behavior changes are included in this increment.
 
+## Persistence increment
+
+Migration 000003 stores immutable typed observations, indexed by repository
+ID, check run ID and local insertion cursor. The delivery ID is unique within
+that check identity. A replay of the same delivery is a no-op; different
+deliveries remain separate evidence even if their snapshots match. Local
+insertion/receipt order is not authoritative lifecycle order.
+
+This deliberately does not implement a lossy last-write-wins projection.
+Completion-first delivery retains both completion and creation evidence;
+a subsequent same-ID reopen or conflicting timestamp can be evaluated
+without having destroyed the earlier observation. Missing timestamps remain
+unknown. Only typed fields are persisted, not webhook headers or the raw
+payload. The observation reader is bounded and uses keyset pagination.
+
+The store and database tests are implemented. The webhook handler remains
+unregistered until retention and current-state projection are implemented.
+Existing runner metrics and workflow storage remain unchanged. The migration
+creates an empty table for existing installations. Actual webhook capture
+and full repository test execution remain pending.
+
 ## Boundaries
 
 - Use the existing transport-neutral `WebhookHandler.Ingest` and
