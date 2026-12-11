@@ -123,6 +123,7 @@ func SetupAndRun(staticFS embed.FS) {
 	r.POST("/webhook", handlers.ValidateGitHubWebhook(cfg), webhookHandler.Handle())
 	r.GET("/api/csrf", apiHandler.GetCSRFToken())
 	r.GET("/api/workflow-runs", handlers.ValidateOrigin(), apiHandler.GetWorkflowRuns())
+	r.GET("/api/external-checks/:repository_id/:check_run_id", handlers.ValidateOrigin(), apiHandler.GetCheckRunState())
 	r.GET("/api/workflow-jobs/:run_id", handlers.ValidateOrigin(), apiHandler.GetWorkflowJobsByRunID())
 	r.GET("/api/metrics/query_range", handlers.ValidateOrigin(), apiHandler.GetCurrentMetrics())
 	r.GET("/api/analytics/failures", handlers.ValidateOrigin(), apiHandler.GetFailureAnalytics())

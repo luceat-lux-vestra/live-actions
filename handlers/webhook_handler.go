@@ -177,6 +177,10 @@ func (h *WebhookHandler) Ingest(eventType, deliveryID string, body []byte) Inges
 	}
 
 	extractedTime, err := handler.ExtractEventTimestamp(jsonData)
+	if errors.Is(err, errIgnoredCheckAction) {
+		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "ignored").Inc()
+		return IngestResult{Status: http.StatusOK, Message: "Event action not supported"}
+	}
 	if err != nil {
 		logger.Logger.Error("Failed to extract event timestamp",
 			zap.Error(err),

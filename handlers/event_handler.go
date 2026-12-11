@@ -34,6 +34,7 @@ func NewWebhookHandler(config *config.Config, db database.DatabaseInterface) *We
 
 	wh.RegisterHandler(NewWorkflowJobHandler(config, db))
 	wh.RegisterHandler(NewWorkflowRunHandler(db))
+	wh.RegisterHandler(NewCheckRunHandler(db))
 
 	return wh
 }

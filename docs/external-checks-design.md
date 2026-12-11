@@ -95,6 +95,26 @@ The lookup is scoped to one indexed identity; cross-check pagination
 and filtering will be designed separately for dashboard workloads.
 The webhook handler is not registered yet. No external API is called.
 
+## Ingest and single-check API increment
+
+The check_run handler is now registered with the existing transport-neutral
+ingest pipeline. Repository and organization webhook subscriptions can
+include check_run; WebSocket users may add check_run to GITHUB_EVENTS.
+Defaults are unchanged. Unsupported actions are acknowledged as ignored,
+invalid created/completed payloads are rejected, and the queue timestamp
+remains zero when GitHub supplies no native lifecycle time. A successful
+nonduplicate observation emits the coalesced external_checks_update
+invalidation, separate from workflow and metric updates.
+
+GET /api/external-checks/:repository_id/:check_run_id returns the observed
+state under the existing origin/CSRF middleware. It is not an authoritative
+live query. The dashboard list, provider/source classification, frontend
+subscription and legacy status events remain to be implemented. No
+external provider credentials or network calls are required. The tests
+exercise signed HTTP intake and the shared Ingest entry point using a
+temporary SQLite database; actual WebSocket relay and provider deliveries
+remain unverified.
+
 ## Boundaries
 
 - Use the existing transport-neutral `WebhookHandler.Ingest` and
