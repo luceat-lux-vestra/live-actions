@@ -113,7 +113,7 @@ func TestCheckRunWebhookAndStateAPI(t *testing.T) {
 	require.Equal(t, "success", state.Observation.Event.CheckRun.Conclusion)
 	require.True(t, state.OrderingUncertain)
 	for path, expected := range map[string]int{
-		"/api/external-checks/12/0": http.StatusBadRequest,
+		"/api/external-checks/12/0":   http.StatusBadRequest,
 		"/api/external-checks/12/999": http.StatusNotFound,
 	} {
 		w := httptest.NewRecorder()

@@ -18,7 +18,7 @@ func checkObservationEvent(repositoryID, checkID int64, action, status string) m
 		CheckRun: models.CheckRun{
 			ID: checkID, Name: "Quality Gate",
 			HeadSHA: "0123456789012345678901234567890123456789",
-			Status: status,
+			Status:  status,
 		},
 	}
 }
