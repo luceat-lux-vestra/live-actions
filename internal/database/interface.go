@@ -33,6 +33,10 @@ type DatabaseInterface interface {
 	// GetCheckRunOptions discovers retained repository and provider identities.
 	GetCheckRunOptions(ctx context.Context) (models.CheckRunOptions, error)
 
+	// Legacy commit status observations
+	StoreCommitStatusObservation(ctx context.Context, event models.CommitStatusEvent, deliveryID string, receivedAt time.Time) (bool, error)
+	ListCommitStatusStates(ctx context.Context, filter models.CommitStatusFilter) ([]models.CommitStatusState, error)
+
 	// Metrics Snapshots
 	InsertMetricsSnapshot(ctx context.Context, running, queued int) error
 	GetMetricsHistory(ctx context.Context, since time.Duration) ([]models.MetricsSnapshot, error)

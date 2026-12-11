@@ -165,6 +165,23 @@ Enterprise/unknown hosts and incomplete identity metadata remain visible.
 The filter assumes a single configured GitHub host. Options include all
 retained identities, including native ones. Runner metrics remain unchanged.
 
+## Legacy commit statuses
+
+The status webhook is decoded independently of check_run using the
+[GitHub status payload](https://docs.github.com/en/webhooks/webhook-events-and-payloads#status).
+Migration 000004 retains immutable status publications by repository/status
+ID. The latest view groups by repository, normalized SHA and case-insensitive
+context; it uses native creation time and status ID as a deterministic
+tie-breaker. Later pending publications can supersede success. The sender
+is an observed actor, not a verified app/provider. Status IDs and check IDs
+are not merged or deduplicated across sources. Retention expires whole
+streams. GET /api/commit-statuses supports repository_id, context, state,
+before_id and limit. Both transports reuse the external_checks_update
+invalidation. Repository discovery includes status-only repositories.
+Enable status deliveries on the webhook or add status to GITHUB_EVENTS;
+existing subscription defaults remain unchanged. No provider API or
+provider-specific credentials are needed.
+
 ## Boundaries
 
 - Use the existing transport-neutral `WebhookHandler.Ingest` and

@@ -20,18 +20,22 @@ func (db *DBWrapper) GetCheckRunOptions(ctx context.Context) (models.CheckRunOpt
 	rows, err := db.readDB.QueryContext(ctx, `
 		WITH candidates AS (
 			SELECT 'repo' AS kind, repository_id AS identity,
-				json_extract(snapshot, '$.repository.full_name') AS label, id
+				json_extract(snapshot, '$.repository.full_name') AS label, received_at_ms, id, 'check' AS source
 			FROM check_run_observations
+			UNION ALL
+			SELECT 'repo', repository_id,
+				json_extract(snapshot, '$.repository.full_name'), received_at_ms, id, 'status'
+			FROM commit_status_observations
 			UNION ALL
 			SELECT 'app',
 				CASE WHEN COALESCE(json_extract(snapshot, '$.check_run.app.id'), 0) > 0
 					THEN json_extract(snapshot, '$.check_run.app.id') ELSE -1 END,
 				COALESCE(NULLIF(json_extract(snapshot, '$.check_run.app.name'), ''),
-					NULLIF(json_extract(snapshot, '$.check_run.app.slug'), ''), ''), id
+					NULLIF(json_extract(snapshot, '$.check_run.app.slug'), ''), ''), received_at_ms, id, 'check'
 			FROM check_run_observations
 		), ranked AS (
 			SELECT *, ROW_NUMBER() OVER (
-				PARTITION BY kind, identity ORDER BY (label <> '') DESC, id DESC
+				PARTITION BY kind, identity ORDER BY (label <> '') DESC, received_at_ms DESC, id DESC, source DESC
 			) AS rank FROM candidates
 		), ordered AS (
 			SELECT *, ROW_NUMBER() OVER (PARTITION BY kind ORDER BY label COLLATE NOCASE, identity) AS position

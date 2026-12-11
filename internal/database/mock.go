@@ -157,3 +157,16 @@ func (m *MockDatabase) GetCheckRunOptions(ctx context.Context) (models.CheckRunO
 	args := m.Called(ctx)
 	return args.Get(0).(models.CheckRunOptions), args.Error(1)
 }
+
+// StoreCommitStatusObservation returns the configured insert result.
+func (m *MockDatabase) StoreCommitStatusObservation(ctx context.Context, event models.CommitStatusEvent, deliveryID string, receivedAt time.Time) (bool, error) {
+	args := m.Called(ctx, event, deliveryID, receivedAt)
+	return args.Bool(0), args.Error(1)
+}
+
+// ListCommitStatusStates returns the configured page and error.
+func (m *MockDatabase) ListCommitStatusStates(ctx context.Context, filter models.CommitStatusFilter) ([]models.CommitStatusState, error) {
+	args := m.Called(ctx, filter)
+	states, _ := args.Get(0).([]models.CommitStatusState)
+	return states, args.Error(1)
+}

@@ -412,6 +412,18 @@ func (db *DBWrapper) CleanupOldData(ctx context.Context, retentionPeriod time.Du
 		return 0, 0, 0, fmt.Errorf("failed to delete old check observations: %w", err)
 	}
 
+	// Expire complete commit/context streams, preserving the selected latest
+	// publication whenever any observation in the stream is still retained.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM commit_status_observations
+		WHERE (repository_id, commit_sha, context_key) IN (
+			SELECT repository_id, commit_sha, context_key FROM commit_status_observations
+			GROUP BY repository_id, commit_sha, context_key
+			HAVING MAX(received_at_ms) < ?
+		)`, cutoff.UnixMilli()); err != nil {
+		return 0, 0, 0, fmt.Errorf("failed to delete old commit statuses: %w", err)
+	}
+
 	// Clean up old metrics snapshots
 	if _, err := tx.Exec("DELETE FROM metrics_snapshots WHERE timestamp < ?", cutoffTime); err != nil {
 		return 0, 0, 0, fmt.Errorf("failed to delete old metrics snapshots: %w", err)
