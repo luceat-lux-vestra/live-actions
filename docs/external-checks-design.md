@@ -80,6 +80,8 @@ undated evidence. Equal or absent timestamps favor completed observations
 and use delivery ID as a deterministic, non-chronological tie-breaker.
 The projection returns an explicit ordering-uncertain flag whenever
 conflicting status/conclusion evidence has equal or incomparable timestamps.
+The flag considers all retained evidence within the identity, including
+conflicts between older observations after a newer representative arrives.
 An undated queued creation followed by a completion may therefore be
 flagged uncertain, even if it was an ordinary lifecycle. A dated later
 start can supersede an earlier completion; this is observed evidence,
@@ -205,12 +207,37 @@ median of three executions (milliseconds, old -> new):
 all 592.7 -> 0.3; repository 35.5 -> 0.5; provider/status 585.1 -> 2.7;
 cursor 549.2 -> 3.6; empty 546.4 -> 264.6. These are not S10 or
 modernc driver production benchmarks. Sparse/empty filters, discovery,
-legacy status lists and cleanup can still scan retained history.
+and cleanup can still scan retained history. Legacy status lists now use
+indexed stream anchors and publication selection (see below).
 No materialized state table was introduced.
 
 Replay workers now start after the handler registry is populated.
 Actual provider webhook capture and full repository build/test remain
 required. The README documents opt-in subscriptions and freshness limits.
+
+## Review hardening: retained conflicts and status pagination
+
+Both check-run projections group the selected identity's evidence by native
+timestamp. Equal-time differences or differences involving undated evidence
+remain visible as uncertainty until the identity expires. Representative
+selection is unchanged. This avoids a quadratic pairwise join.
+
+Commit status pagination walks the earliest local ID of each stream, using
+an anchor index on repository, SHA, context and ID and the existing native
+publication index. The latest publication is selected before the state
+filter; receipt aggregation runs only for selected page rows. The added
+index belongs to unreleased migration 000004. Existing released databases
+upgrade normally; recreate disposable pre-release databases if needed.
+
+Synthetic in-memory SQLite 3.46.1 verification used 10k and 100k shuffled
+publications, two per stream, 20 repositories and 26-row pages. At 100k
+rows, median of three executions (milliseconds, previous -> indexed):
+all 308.27 -> 1.76; repository 21.32 -> 0.83; context/state 57.62 -> 2.03;
+cursor 309.40 -> 3.39; empty 325.61 -> 190.43. Both queries returned equal
+results for all tested filters/cursors. A separate randomized comparison
+of the grouped uncertainty rule against a pairwise oracle passed 2,000
+histories. These are synthetic results, not S10 or modernc driver results.
+Sparse filters can still require a retained-history scan.
 
 ## Review hardening: replay and timestamp precision
 
@@ -316,3 +343,8 @@ Hook inspection requires permission to read repository webhook deliveries.
 The probe does not modify hooks, request reviews, or print full payloads,
 headers, or tokens. Record multiple snapshots and compare IDs and status.
 REST snapshots alone are not evidence of which webhook actions were emitted.
+The Git-reference check-runs endpoint is limited to the latest 1000 check
+suites, even with pagination and filter=all. The probe explicitly reports
+this coverage limit; missing runs are not evidence of absence. For an
+exhaustive available-run investigation, enumerate suites and paginate
+runs per suite instead.

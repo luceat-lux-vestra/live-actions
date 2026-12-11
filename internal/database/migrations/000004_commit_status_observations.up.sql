@@ -13,3 +13,6 @@ CREATE TABLE commit_status_observations (
 
 CREATE INDEX idx_commit_status_stream ON commit_status_observations
     (repository_id, commit_sha, context_key, created_at DESC, status_id DESC);
+
+CREATE INDEX idx_commit_status_anchor ON commit_status_observations
+    (repository_id, commit_sha, context_key, id);

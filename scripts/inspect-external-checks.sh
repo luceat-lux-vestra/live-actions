@@ -30,7 +30,9 @@ fi
 
 printf '=== SNAPSHOT %s ===\n' "$(date -u +%FT%TZ)"
 printf 'REPOSITORY=%s\nPR=%s\nHEAD=%s\n' "$repo" "$pr" "$head"
-echo "=== CHECK RUNS (all attempts) ==="
+echo "=== CHECK RUNS (filter=all within API coverage) ==="
+echo "CHECK_RUN_COVERAGE=LATEST_1000_CHECK_SUITES_MAX"
+echo "Check runs outside the latest 1000 suites may be omitted; pagination does not remove this API limit."
 gh api --paginate "repos/$repo/commits/$head/check-runs?filter=all&per_page=100" |
   jq -s '[.[].check_runs[] | {id,name,status,conclusion,head_sha,
     app:{id:.app.id,slug:.app.slug},started_at,completed_at,
@@ -64,4 +66,4 @@ if [[ "$current" != "$head" ]]; then
   echo "PR head changed during snapshot; repeat with the current head" >&2
   exit 1
 fi
-echo "=== SNAPSHOT COMPLETE ==="
+echo "=== SNAPSHOT FINISHED (API coverage limits apply) ==="

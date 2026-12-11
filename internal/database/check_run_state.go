@@ -21,9 +21,24 @@ const checkEvidenceColumns = `
 
 const checkEvidenceOrder = "event_time DESC, (native_status = 'completed') DESC, delivery_id DESC"
 
-const checkUncertainPredicate = `
-	(other.native_status <> chosen.native_status OR other.conclusion <> chosen.conclusion)
-	AND (other.event_time IS NULL OR chosen.event_time IS NULL OR other.event_time = chosen.event_time)`
+// Aggregate all retained evidence, not just comparisons to the representative.
+// Conflicting values within one timestamp are ambiguous. If any observation
+// lacks a timestamp, any differing status/conclusion is incomparable.
+// Grouping avoids a quadratic self-join for identities with long histories.
+const checkUncertaintyQuery = `
+	SELECT COALESCE(
+		MAX(min_status <> max_status OR min_conclusion <> max_conclusion)
+		OR (MAX(event_time IS NULL) AND
+			(MIN(min_status) <> MAX(max_status) OR MIN(min_conclusion) <> MAX(max_conclusion))),
+		0)
+	FROM (
+		SELECT event_time,
+			MIN(native_status) AS min_status, MAX(native_status) AS max_status,
+			MIN(conclusion) AS min_conclusion, MAX(conclusion) AS max_conclusion
+		FROM evidence
+		WHERE repository_id = chosen.repository_id AND check_run_id = chosen.check_run_id
+		GROUP BY event_time
+	)`
 
 type checkStateScanner interface {
 	Scan(...any) error
@@ -64,7 +79,7 @@ func (db *DBWrapper) GetCheckRunState(ctx context.Context, repositoryID, checkRu
 		)
 		SELECT chosen.id, chosen.delivery_id, chosen.received_at_ms, chosen.snapshot,
 			(SELECT MAX(received_at_ms) FROM evidence),
-			EXISTS (SELECT 1 FROM evidence other WHERE `+checkUncertainPredicate+`),
+			(`+checkUncertaintyQuery+`),
 			(SELECT MIN(id) FROM evidence)
 		FROM chosen`, repositoryID, checkRunID))
 }
@@ -112,11 +127,7 @@ func (db *DBWrapper) ListCheckRunStates(ctx context.Context, filter models.Check
 		SELECT chosen.id, chosen.delivery_id, chosen.received_at_ms, chosen.snapshot,
 			(SELECT MAX(received_at_ms) FROM check_run_observations other
 				WHERE other.repository_id = chosen.repository_id AND other.check_run_id = chosen.check_run_id),
-			EXISTS (
-				SELECT 1 FROM evidence other
-				WHERE other.repository_id = chosen.repository_id AND other.check_run_id = chosen.check_run_id
-					AND `+checkUncertainPredicate+`
-			), chosen.first_id
+			(`+checkUncertaintyQuery+`), chosen.first_id
 		FROM page chosen ORDER BY chosen.first_id DESC`,
 		filter.RepositoryID, filter.RepositoryID, filter.BeforeID, filter.BeforeID,
 		filter.Status, filter.Status, filter.ExcludeNativeActions, filter.AppID, filter.AppID, filter.Limit)

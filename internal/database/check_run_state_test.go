@@ -154,3 +154,45 @@ func TestCheckRunStatePreciseTimestampOrdering(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckRunStateRetainsHistoricalConflicts(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	later := now.Add(time.Minute)
+	for _, tc := range []struct {
+		id        int64
+		firstTime *time.Time
+		conflict  bool
+	}{
+		{41, &now, true},
+		{42, nil, true},
+		{43, &now, false},
+	} {
+		event := checkObservationEvent(12, tc.id, "completed", "completed")
+		event.CheckRun.CompletedAt = tc.firstTime
+		event.CheckRun.Conclusion = "success"
+		_, err := db.StoreCheckRunObservation(ctx, event, "a", now)
+		require.NoError(t, err)
+
+		event.CheckRun.CompletedAt = &now
+		if tc.conflict {
+			event.CheckRun.Conclusion = "failure"
+		}
+		_, err = db.StoreCheckRunObservation(ctx, event, "b", now)
+		require.NoError(t, err)
+
+		event.CheckRun.CompletedAt = &later
+		event.CheckRun.Conclusion = "success"
+		_, err = db.StoreCheckRunObservation(ctx, event, "c", later)
+		require.NoError(t, err)
+
+		state, err := db.GetCheckRunState(ctx, 12, tc.id)
+		require.NoError(t, err)
+		require.Equal(t, "c", state.Observation.DeliveryID)
+		require.Equal(t, tc.conflict, state.OrderingUncertain)
+		states, err := db.ListCheckRunStates(ctx, models.CheckRunFilter{RepositoryID: 12, Limit: 10})
+		require.NoError(t, err)
+		require.Contains(t, states, state)
+	}
+}

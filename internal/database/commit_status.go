@@ -54,22 +54,37 @@ func (db *DBWrapper) ListCommitStatusStates(ctx context.Context, filter models.C
 		len(filter.Context) > 512 || len(filter.State) > 128 {
 		return nil, fmt.Errorf("invalid status filters or pagination")
 	}
+	// Walk stream anchors in cursor order and use the publication index to
+	// find each stream's latest state. Only selected page rows need receipt
+	// aggregation; sparse filters may still scan retained observations.
 	rows, err := db.readDB.QueryContext(ctx, `
-		WITH ranked AS (
-			SELECT snapshot,
-				ROW_NUMBER() OVER (PARTITION BY repository_id, commit_sha, context_key ORDER BY created_at DESC, status_id DESC) AS rank,
-				MIN(id) OVER (PARTITION BY repository_id, commit_sha, context_key) AS first_id,
-				MAX(received_at_ms) OVER (PARTITION BY repository_id, commit_sha, context_key) AS last_received,
-				context_key
-			FROM commit_status_observations
-			WHERE (? = 0 OR repository_id = ?)
+		WITH page AS MATERIALIZED (
+			SELECT first.id AS first_id, chosen.*
+			FROM commit_status_observations first
+			JOIN commit_status_observations chosen ON chosen.id = (
+				SELECT candidate.id FROM commit_status_observations candidate
+				WHERE candidate.repository_id = first.repository_id
+					AND candidate.commit_sha = first.commit_sha AND candidate.context_key = first.context_key
+				ORDER BY candidate.created_at DESC, candidate.status_id DESC LIMIT 1
+			)
+			WHERE (? = 0 OR first.repository_id = ?)
+				AND (? = 0 OR first.id < ?)
+				AND (? = '' OR first.context_key = ?)
+				AND NOT EXISTS (
+					SELECT 1 FROM commit_status_observations earlier
+					WHERE earlier.repository_id = first.repository_id
+						AND earlier.commit_sha = first.commit_sha AND earlier.context_key = first.context_key
+						AND earlier.id < first.id
+				)
+				AND (? = '' OR json_extract(chosen.snapshot, '$.state') = ?)
+			ORDER BY first.id DESC LIMIT ?
 		)
-		SELECT first_id, last_received, snapshot FROM ranked
-		WHERE rank = 1
-			AND (? = 0 OR first_id < ?)
-			AND (? = '' OR context_key = ?)
-			AND (? = '' OR json_extract(snapshot, '$.state') = ?)
-		ORDER BY first_id DESC LIMIT ?`, filter.RepositoryID, filter.RepositoryID,
+		SELECT chosen.first_id,
+			(SELECT MAX(received_at_ms) FROM commit_status_observations other
+				WHERE other.repository_id = chosen.repository_id
+					AND other.commit_sha = chosen.commit_sha AND other.context_key = chosen.context_key),
+			chosen.snapshot
+		FROM page chosen ORDER BY chosen.first_id DESC`, filter.RepositoryID, filter.RepositoryID,
 		filter.BeforeID, filter.BeforeID, filter.Context, strings.ToLower(filter.Context),
 		filter.State, filter.State, filter.Limit)
 	if err != nil {
