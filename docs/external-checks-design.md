@@ -182,6 +182,15 @@ Enable status deliveries on the webhook or add status to GITHUB_EVENTS;
 existing subscription defaults remain unchanged. No provider API or
 provider-specific credentials are needed.
 
+## Commit status frontend
+
+The External Checks page has separate Check runs and Commit statuses
+views. The latter exposes the context stream, sender, native state and
+publication/receipt timestamps with repository/context/state filters
+and keyset pagination. Both use the same SSE invalidation, cancellation,
+fallback polling, and safe external-link handling. Only the selected
+view is mounted and polls. No cross-source equivalence is inferred.
+
 ## Boundaries
 
 - Use the existing transport-neutral `WebhookHandler.Ingest` and

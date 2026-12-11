@@ -3,11 +3,12 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { ExternalChecks } from './ExternalChecks'
 import type { CheckRunState } from '../api/types'
 
-const { getCheckRunOptions, getCheckRunStates } = vi.hoisted(() => ({
+const { getCheckRunOptions, getCheckRunStates, getCommitStatusStates } = vi.hoisted(() => ({
   getCheckRunOptions: vi.fn(),
   getCheckRunStates: vi.fn(),
+  getCommitStatusStates: vi.fn(),
 }))
-vi.mock('../api/client', () => ({ getCheckRunOptions, getCheckRunStates }))
+vi.mock('../api/client', () => ({ getCheckRunOptions, getCheckRunStates, getCommitStatusStates }))
 
 const state: CheckRunState = {
   first_observation_id: 1,
@@ -32,6 +33,12 @@ describe('ExternalChecks', () => {
       truncated: false,
     })
     getCheckRunStates.mockResolvedValue({ checks: [state], next_before_id: 1 })
+    getCommitStatusStates.mockResolvedValue({ statuses: [{
+      first_observation_id: 4, last_received_at: '2026-12-11T12:01:00Z',
+      event: { id: 44, repository: { id: 12, full_name: 'owner/repo' }, sha: '0123456789',
+        context: 'custom/quality', state: 'success', description: 'Passed', target_url: 'javascript:alert(1)',
+        created_at: '2026-12-11T12:00:00Z', updated_at: null, sender: { id: 77, login: 'service-bot' } },
+    }], next_before_id: 0 })
   })
   afterEach(() => {
     cleanup()
@@ -44,6 +51,20 @@ describe('ExternalChecks', () => {
     expect(screen.getByText('neutral')).toBeInTheDocument()
     expect(screen.getByText('Ordering uncertain')).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Quality Gate' })).not.toBeInTheDocument()
+  })
+
+  it('shows legacy statuses without identifying the sender as an app', async () => {
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await screen.findByText('Quality Gate')
+    fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    expect(await screen.findByText('custom/quality')).toBeInTheDocument()
+    expect(screen.getByText('service-bot')).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'custom/quality' })).not.toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Context'), { target: { value: 'custom/quality' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }))
+    await waitFor(() => expect(getCommitStatusStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ context: 'custom/quality', beforeId: '0' }), expect.any(AbortSignal),
+    ))
   })
 
   it('uses stable provider identity and resets pagination on filter changes', async () => {

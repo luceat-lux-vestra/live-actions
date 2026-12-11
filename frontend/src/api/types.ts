@@ -187,3 +187,32 @@ export interface CheckRunStatesResponse {
   checks: CheckRunState[]
   next_before_id: number
 }
+
+export interface CommitStatusQuery {
+  repositoryId: string
+  context: string
+  state: string
+  beforeId: string
+}
+
+export interface CommitStatusState {
+  first_observation_id: number
+  last_received_at: string
+  event: {
+    id: number
+    repository: { id: number; full_name: string }
+    sha: string
+    context: string
+    state: string
+    description: string
+    target_url: string
+    created_at: string
+    updated_at: string | null
+    sender: { id: number; login: string } | null
+  }
+}
+
+export interface CommitStatusStatesResponse {
+  statuses: CommitStatusState[]
+  next_before_id: number
+}

@@ -9,6 +9,8 @@ import type {
   CheckRunOptions,
   CheckRunStatesResponse,
   CheckRunQuery,
+  CommitStatusQuery,
+  CommitStatusStatesResponse,
 } from './types'
 
 let csrfToken: string | null = null
@@ -118,4 +120,15 @@ export function getCheckRunStates(query: CheckRunQuery, signal?: AbortSignal): P
     limit: '25',
   })
   return fetchJson('/api/external-checks?' + params.toString(), signal)
+}
+
+export function getCommitStatusStates(query: CommitStatusQuery, signal?: AbortSignal): Promise<CommitStatusStatesResponse> {
+  const params = new URLSearchParams({
+    repository_id: query.repositoryId,
+    context: query.context,
+    state: query.state,
+    before_id: query.beforeId,
+    limit: '25',
+  })
+  return fetchJson('/api/commit-statuses?' + params.toString(), signal)
 }
