@@ -269,3 +269,29 @@ func TestCleanupPreservesRecentRerunActivity(t *testing.T) {
 		require.EqualValues(t, 2, run.RunAttempt)
 	}
 }
+
+func TestCleanupPreservesRecentlyFinishedJobs(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-48 * time.Hour)
+	run := newRun(41, models.JobStatusCompleted)
+	run.CreatedAt, run.UpdatedAt, run.RunStartedAt = old, now, old
+	_, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	for _, id := range []int64{1, 2} {
+		job := newJob(id, models.JobStatusCompleted)
+		job.RunID, job.CreatedAt, job.StartedAt, job.CompletedAt = 41, old, old, old.Add(time.Minute)
+		if id == 1 {
+			job.CompletedAt = now
+		}
+		_, err := db.AddOrUpdateJob(ctx, job, now)
+		require.NoError(t, err)
+	}
+	_, _, _, err = db.CleanupOldData(ctx, 24*time.Hour)
+	require.NoError(t, err)
+	jobs, err := db.GetWorkflowJobsByRunID(ctx, 41)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	require.EqualValues(t, 1, jobs[0].ID)
+}

@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"github.com/gateixeira/live-actions/models"
+	"github.com/gateixeira/live-actions/pkg/logger"
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 )
 
 func (h *APIHandler) GetCommitStatusSummary() gin.HandlerFunc {
@@ -22,6 +24,7 @@ func (h *APIHandler) GetCommitStatusSummary() gin.HandlerFunc {
 		defer cancel()
 		summary, err := h.db.SummarizeCommitStatuses(ctx, repositoryID, contextName, time.Now().Add(-h.config.GetExternalCheckStaleThreshold()))
 		if err != nil {
+			logger.Logger.Error("Failed to summarize commit statuses", zap.Error(err))
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to summarize commit statuses"})
 			return
 		}
@@ -36,6 +39,7 @@ func (h *APIHandler) GetReviewActivitySummary() gin.HandlerFunc {
 		defer cancel()
 		summary, err := h.db.SummarizeReviewActivity(ctx, until.Add(-24*time.Hour), until)
 		if err != nil {
+			logger.Logger.Error("Failed to summarize review activity", zap.Error(err))
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to summarize review activity"})
 			return
 		}

@@ -78,3 +78,26 @@ func TestExternalCheckHistory(t *testing.T) {
 	_, err = db.GetExternalCheckHistory(ctx, 0, 0, true, from, until, time.Second)
 	require.Error(t, err)
 }
+
+func TestExternalCheckHistoryScopeUsesChosenRepresentative(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	until := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	from := until.Add(-time.Hour)
+	earlier, later := from.Add(time.Minute), from.Add(2*time.Minute)
+	event := checkObservationEvent(12, 1, "completed", "completed")
+	event.CheckRun.CompletedAt = &earlier
+	event.CheckRun.App = &models.CheckApp{ID: 88}
+	_, err := db.StoreCheckRunObservation(ctx, event, "earlier", until)
+	require.NoError(t, err)
+	event.CheckRun.CompletedAt = &later
+	event.CheckRun.App = &models.CheckApp{ID: 99}
+	_, err = db.StoreCheckRunObservation(ctx, event, "later", until)
+	require.NoError(t, err)
+	got, err := db.GetExternalCheckHistory(ctx, 12, 88, false, from, until, 5*time.Minute)
+	require.NoError(t, err)
+	require.Zero(t, got.Completed)
+	got, err = db.GetExternalCheckHistory(ctx, 12, 99, false, from, until, 5*time.Minute)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, got.Completed)
+}

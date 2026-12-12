@@ -2,10 +2,9 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"time"
-
-	"github.com/gateixeira/live-actions/models"
 )
 
 const maxExternalHistoryBuckets = 120
@@ -56,8 +55,14 @@ func (db *DBWrapper) GetExternalCheckHistory(ctx context.Context, repositoryID, 
 			WHERE json_extract(snapshot, '$.check_run.status') = 'completed'
 				AND event_time >= ? AND event_time < ?
 				AND (? = 0 OR repository_id = ?)
+				AND (NOT ? OR NOT (
+					COALESCE(json_extract(snapshot, '$.check_run.app.slug'), '') = 'github-actions'
+					AND COALESCE(json_extract(snapshot, '$.check_run.app.owner.login'), '') = 'github'
+					AND COALESCE(json_extract(snapshot, '$.check_run.app.id'), 0) > 0))
+				AND (? = 0 OR CASE WHEN COALESCE(json_extract(snapshot, '$.check_run.app.id'), 0) > 0
+					THEN json_extract(snapshot, '$.check_run.app.id') ELSE -1 END = ?)
 		)
-		SELECT chosen.snapshot
+		SELECT chosen.event_time, chosen.conclusion, json_extract(chosen.snapshot, '$.check_run.started_at')
 		FROM candidates first
 		JOIN evidence chosen ON chosen.id = (
 			SELECT candidate.id FROM evidence candidate
@@ -71,7 +76,7 @@ func (db *DBWrapper) GetExternalCheckHistory(ctx context.Context, repositoryID, 
 				AND COALESCE(json_extract(chosen.snapshot, '$.check_run.app.id'), 0) > 0))
 			AND (? = 0 OR CASE WHEN COALESCE(json_extract(chosen.snapshot, '$.check_run.app.id'), 0) > 0
 				THEN json_extract(chosen.snapshot, '$.check_run.app.id') ELSE -1 END = ?)`,
-		from.Format(nativeTimeLayout), until.Format(nativeTimeLayout), repositoryID, repositoryID,
+		from.Format(nativeTimeLayout), until.Format(nativeTimeLayout), repositoryID, repositoryID, excludeNative, appID, appID,
 		from.Format(nativeTimeLayout), until.Format(nativeTimeLayout), excludeNative, appID, appID)
 	if err != nil {
 		return ExternalCheckHistory{}, fmt.Errorf("query external check history: %w", err)
@@ -80,28 +85,34 @@ func (db *DBWrapper) GetExternalCheckHistory(ctx context.Context, repositoryID, 
 
 	var durationTotal float64
 	for rows.Next() {
-		var snapshot string
-		if err := rows.Scan(&snapshot); err != nil {
+		var completionKey, conclusion string
+		var startValue sql.NullString
+		if err := rows.Scan(&completionKey, &conclusion, &startValue); err != nil {
 			return ExternalCheckHistory{}, err
 		}
-		event, err := models.DecodeCheckRunEvent([]byte(snapshot))
+		completed, err := time.Parse(nativeTimeLayout, completionKey)
 		if err != nil {
-			return ExternalCheckHistory{}, fmt.Errorf("decode check history: %w", err)
+			return ExternalCheckHistory{}, fmt.Errorf("decode check completion time: %w", err)
 		}
-		run := event.CheckRun
-		if run.CompletedAt == nil || run.CompletedAt.Before(from) || !run.CompletedAt.Before(until) {
+		if completed.Before(from) || !completed.Before(until) {
 			continue
 		}
-		point := &history.Points[int(run.CompletedAt.Sub(from)/bucket)]
+		point := &history.Points[int(completed.Sub(from)/bucket)]
 		point.Completed++
 		history.Completed++
-		if run.Conclusion == "failure" {
+		if conclusion == "failure" {
 			point.Failed++
 			history.Failed++
 		}
-		if run.Conclusion != "skipped" && run.StartedAt != nil && !run.StartedAt.IsZero() && !run.CompletedAt.Before(*run.StartedAt) {
-			durationTotal += run.CompletedAt.Sub(*run.StartedAt).Seconds()
-			history.DurationSamples++
+		if conclusion != "skipped" && startValue.Valid {
+			started, err := time.Parse(time.RFC3339Nano, startValue.String)
+			if err != nil {
+				return ExternalCheckHistory{}, fmt.Errorf("decode check start time: %w", err)
+			}
+			if !started.IsZero() && !completed.Before(started) {
+				durationTotal += completed.Sub(started).Seconds()
+				history.DurationSamples++
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {

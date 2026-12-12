@@ -385,7 +385,14 @@ func (db *DBWrapper) CleanupOldData(ctx context.Context, retentionPeriod time.Du
 		}
 	}()
 
-	jobResult, err := tx.Exec("DELETE FROM workflow_jobs WHERE created_at < ?", cutoffTime)
+	// Preserve jobs that started or finished recently even if their original
+	// creation time predates the retention cutoff.
+	jobResult, err := tx.ExecContext(ctx, `
+		DELETE FROM workflow_jobs
+		WHERE julianday(created_at) < julianday(?)
+		  AND (started_at IS NULL OR started_at = '' OR julianday(started_at) < julianday(?))
+		  AND (completed_at IS NULL OR completed_at = '' OR julianday(completed_at) < julianday(?))`,
+		cutoffTime, cutoffTime, cutoffTime)
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("failed to delete old workflow jobs: %w", err)
 	}
