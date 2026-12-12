@@ -45,8 +45,9 @@ type Ingester interface {
 
 // IngestResult mirrors handlers.IngestResult to avoid an import cycle.
 type IngestResult struct {
-	Status  int
-	Message string
+	Status    int
+	Message   string
+	QueueFull bool
 }
 
 // Config describes a single relay subscription. Either Repo or Org must be
@@ -256,7 +257,7 @@ func (s *Subscriber) runOnce(ctx context.Context) error {
 		result := s.ingester.Ingest(ctx, eventType, deliveryID, frame.Body)
 
 		metrics.GetRegistry().WebhookEventsTotal.
-			WithLabelValues(eventType, "ws_"+wsOutcome(result.Status)).Inc()
+			WithLabelValues(eventType, "ws_"+wsOutcome(result)).Inc()
 
 		ack := wsAck{
 			Status: result.Status,
@@ -283,12 +284,15 @@ type wsAck struct {
 	Body   []byte              `json:"Body,omitempty"`
 }
 
-func wsOutcome(status int) string {
+func wsOutcome(result IngestResult) string {
+	status := result.Status
 	switch {
 	case status >= 200 && status < 300:
 		return "accepted"
-	case status == http.StatusServiceUnavailable:
+	case status == http.StatusServiceUnavailable && result.QueueFull:
 		return "queue_full"
+	case status == http.StatusServiceUnavailable:
+		return "unavailable"
 	default:
 		return "rejected"
 	}

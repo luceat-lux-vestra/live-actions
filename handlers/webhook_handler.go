@@ -121,12 +121,13 @@ func ValidateGitHubWebhook(config *config.Config) gin.HandlerFunc {
 //   - 202: accepted (queued or synchronously persisted)
 //   - 200: ignored (no handler registered for this event type)
 //   - 400: payload rejected (bad JSON, missing fields, unknown status)
-//   - 503: ingest queue saturated; the caller should retry the delivery
+//   - 503: ingest unavailable (queue saturation or persistence failure); redelivery required
 //   - 500: internal failure not classified above
 type IngestResult struct {
 	Status    int
 	Message   string
 	Persisted bool // The accepted delivery was persisted synchronously.
+	QueueFull bool // The delivery was rejected because the ingest queue is saturated.
 }
 
 // Ingest performs the transport-agnostic part of accepting a webhook
@@ -236,7 +237,7 @@ func (h *WebhookHandler) Ingest(ctx context.Context, eventType, deliveryID strin
 				zap.String("delivery_id", deliveryID),
 				zap.String("event_type", eventType))
 			metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "rejected_queue_full").Inc()
-			return IngestResult{Status: http.StatusServiceUnavailable, Message: "Server overloaded; manual redelivery required"}
+			return IngestResult{Status: http.StatusServiceUnavailable, Message: "Server overloaded; manual redelivery required", QueueFull: true}
 		}
 		logger.Logger.Error("Failed to add event to ordering service", zap.Error(err))
 		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "rejected_invalid").Inc()

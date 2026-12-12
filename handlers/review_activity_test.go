@@ -86,5 +86,6 @@ func TestSignedReviewActivityDelivery(t *testing.T) {
 	before := reviewCounterValue(t, counter)
 	result := h.Ingest(context.Background(), "issue_comment", "delivery-e", []byte(reviewRequestPayload))
 	require.Equal(t, http.StatusServiceUnavailable, result.Status)
+	require.False(t, result.QueueFull)
 	require.Equal(t, before+1, reviewCounterValue(t, counter))
 }
