@@ -132,9 +132,15 @@ func DecodeReviewActivity(eventType string, data []byte) (ReviewActivity, bool, 
 // Recognize the standalone envelope marker, independent of the configured heading.
 // Require it before review content, rather than accepting a quoted example later.
 func hasReviewMarker(body, marker string) bool {
-	lines := strings.SplitN(body, "\n", 5)
-	for _, line := range lines[:min(4, len(lines))] {
-		if strings.TrimSpace(line) == marker {
+	const reviewHeaderLines = 10
+	lines := strings.SplitN(body, "\n", reviewHeaderLines+1)
+	for _, line := range lines[:min(reviewHeaderLines, len(lines))] {
+		line = strings.TrimSpace(line)
+		// A fenced example is review content, not an envelope.
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			return false
+		}
+		if line == marker {
 			return true
 		}
 	}

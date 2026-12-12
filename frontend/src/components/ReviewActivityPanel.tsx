@@ -16,7 +16,7 @@ export function ReviewActivityPanel({ ready, refreshSignal, connected }: { ready
       const data = await getReviewActivity(cursor, signal)
       if (!signal.aborted) setResult({ cursor, data })
     } catch {
-      if (!signal.aborted) setResult({ cursor, error: true })
+      if (!signal.aborted) setResult(previous => ({ cursor, data: previous?.cursor === cursor ? previous.data : undefined, error: true }))
     }
   }, [cursor])
   useQueuedRefresh(ready, load, refreshSignal, connected, retry)
@@ -24,7 +24,7 @@ export function ReviewActivityPanel({ ready, refreshSignal, connected }: { ready
     <section className="space-y-4">
       <p className="text-sm text-gray-400">Observed review requests and bot responses, most recently stored first. A response is not matched to an individual request; publication does not imply code approval. Missing events remain unknown.</p>
       {!current && <p role="status">Loading review activity…</p>}
-      {current?.error && <p role="alert">Could not load review activity. <button type="button" className={buttonClass} onClick={() => setRetry(n => n + 1)}>Retry</button></p>}
+      {current?.error && <p role="alert">{current.data ? 'Could not refresh review activity. Showing previously loaded data.' : 'Could not load review activity.'} <button type="button" className={buttonClass} onClick={() => setRetry(n => n + 1)}>Retry</button></p>}
       {current?.data && <>
         {current.data.activity.length === 0 ? <p className="text-sm text-gray-400">No review activity observed. Enable issue_comment and pull_request_review deliveries.</p> :
           <div className="overflow-x-auto rounded-lg border border-gray-800">

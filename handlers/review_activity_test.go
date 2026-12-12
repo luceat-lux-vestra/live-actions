@@ -65,11 +65,26 @@ func TestSignedReviewActivityDelivery(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Equal(t, "requested", rows[0].Kind)
 
+	// A canceled HTTP request must not persist new observations.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	newPayload := strings.Replace(reviewRequestPayload, `"id":41`, `"id":42`, 1)
+	req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(newPayload)).WithContext(ctx)
+	req.Header.Set(GitHubSignatureHeader, signPayload(cfg.Vars.WebhookSecret, []byte(newPayload)))
+	req.Header.Set(GitHubEventHeader, "issue_comment")
+	req.Header.Set(GitHubDeliveryHeader, "delivery-canceled")
+	res := httptest.NewRecorder()
+	router.ServeHTTP(res, req)
+	require.Equal(t, http.StatusServiceUnavailable, res.Code)
+	rows, err = db.ListReviewActivity(context.Background(), 0, 10)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+
 	// Persistence errors must not be counted as accepted or ignored.
 	require.NoError(t, w.Close())
 	counter := metrics.GetRegistry().WebhookEventsTotal.WithLabelValues("issue_comment", "rejected_persistence")
 	before := reviewCounterValue(t, counter)
-	result := h.Ingest("issue_comment", "delivery-e", []byte(reviewRequestPayload))
+	result := h.Ingest(context.Background(), "issue_comment", "delivery-e", []byte(reviewRequestPayload))
 	require.Equal(t, http.StatusServiceUnavailable, result.Status)
 	require.Equal(t, before+1, reviewCounterValue(t, counter))
 }
