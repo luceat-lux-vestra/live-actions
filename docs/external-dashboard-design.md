@@ -1,0 +1,47 @@
+# External Dashboard expansion
+
+Status: implementation in progress. Production baseline: 416b9f5c.
+
+## Scope
+Keep the existing Dashboard, runner demand, Failures and Runner Labels semantics unchanged.
+Rename External Checks to External Dashboard and add an overview above the existing
+Check runs, Commit statuses and Review activity tabs. The core is provider-neutral:
+external CI/CD, security, quality, review and custom GitHub checks all use the same
+identity and state rules. No external provider credentials are required by default.
+
+## Evidence and counters
+* Check runs: one representative per repository ID and check ID, using the existing
+  native timestamp ordering and native Actions exclusion rules. A nonterminal
+  representative with conflicting evidence is unknown, not running. Aged observations
+  are stale, not completed. Use the older of the chosen observation receipt and native
+  start (when present) for freshness; a late delivery must not reset an old start.
+  Missing native start for an in-progress observation is unknown. Queued/requested/
+  pending/waiting observations may lack a start. Unknown native states remain unknown.
+* Commit statuses: one latest publication per repository, SHA and context; pending
+  does not distinguish queued from running. Context is not an authenticated provider.
+* Review activity: requests, progress, publication, rate-limit and failure are evidence,
+  not execution IDs. Do not infer active execution from an unmatched request or generic
+  bot comment. Correlate only when a stable execution identity is available.
+* Never add counts across those sources unless identity equivalence is proven. Show
+  source-specific metrics and coverage limitations. No provider-name allowlist.
+* Terminal conclusions remain native. A successful check is not proof of review quality.
+
+## Implementation increments
+1. Check-run summary projection and regression tests, independent of workflow metrics.
+2. Expose bounded read-only summary API, add External Dashboard heading, cards and
+   filters, reuse SSE invalidation and polling; test errors and empty states.
+3. Active check list, observed history and duration/volume metrics (no invented queue
+   or runtime measurements); add separately labelled legacy status/review evidence.
+4. Validate real provider deliveries, determine whether optional GitHub reconciliation
+   can improve stale state, benchmark retained-history scans on S10, and verify existing
+   Actions behavior. Do not rewrite deployed migrations 3–5; new migrations must be additive.
+5. Review on fork, redeploy, verify actual usage, then submit upstream focused changes.
+   No upstream PR or deployment of intermediate commits.
+
+## Acceptance
+Counters reflect the full selected scope, not one paginated UI result. Source filters
+use stable identities. Stale and ambiguous observations do not count as running.
+Repeated check IDs across repositories are distinct; duplicate deliveries do not
+increase counts. Native GitHub Actions checks do not double-count. Missing evidence
+is distinguishable from a confirmed zero. Preserve existing raw views and security
+boundaries. No regression in workflow metrics, SSE, retention or restart behavior.
