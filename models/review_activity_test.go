@@ -15,6 +15,8 @@ func TestDecodeReviewActivity(t *testing.T) {
 		{"edited request", "edited", "owner", "User", "/review", ""},
 		{"incremental result", "created", "custom[bot]", "Bot", "## Incremental PR Reviewer Guide 🔍\n\n<!-- pr-agent:review:incremental -->\n\nNo major issues detected", "review_published"},
 		{"incremental heading without marker", "created", "custom[bot]", "Bot", "## Incremental PR Reviewer Guide", ""},
+		{"custom full heading", "created", "custom[bot]", "Bot", "## Custom review\n\n<!-- pr-agent:review:full -->", "review_published"},
+		{"custom incremental heading", "edited", "custom[bot]", "Bot", "## Custom review\n\n<!-- pr-agent:review:incremental -->", "review_published"},
 		{"persistent", "edited", "custom[bot]", "Bot", "## PR Reviewer Guide\n\n<!-- pr-agent:review:full -->", "review_published"},
 		{"failure", "created", "custom[bot]", "Bot", "Failed to review PR\n\n<!-- pr-agent:review:failure -->", "failure_reported"},
 		{"spoofed human", "created", "owner", "User", "## PR Reviewer Guide\n\n<!-- pr-agent:review:full -->", ""},

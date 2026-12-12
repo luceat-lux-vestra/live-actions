@@ -40,15 +40,15 @@ export function ReviewActivityPanel({ ready, refreshSignal, connected }: { ready
               </tr>)}</tbody>
             </table>
           </div>}
-        <div className="flex items-center justify-end gap-3">
+      </>}
+      <div className="flex items-center justify-end gap-3">
           <button type="button" className={buttonClass} disabled={cursors.length === 1} onClick={() => setCursors(p => p.slice(0, -1))}>Previous</button>
           <span>Page {cursors.length}</span>
-          <button type="button" className={buttonClass} disabled={!current.data.next_before_id} onClick={() => {
-            const next = current.data?.next_before_id
+          <button type="button" className={buttonClass} disabled={!current?.data?.next_before_id} onClick={() => {
+            const next = current?.data?.next_before_id
             if (next) setCursors(p => [...p, String(next)])
           }}>Next</button>
-        </div>
-      </>}
+      </div>
     </section>
   )
 }
