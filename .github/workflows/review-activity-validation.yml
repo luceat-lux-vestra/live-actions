@@ -1,0 +1,44 @@
+name: Review activity candidate validation
+on:
+  push:
+    branches:
+      - ci/review-activity-validation
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7ed7b54a8cd8fdf262b9f854ab45bd59dcf63e09
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Verify candidate
+        run: test "$(git rev-parse HEAD)" = "7ed7b54a8cd8fdf262b9f854ab45bd59dcf63e09"
+      - name: Frontend lint tests and build
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run lint
+          npm test
+          npm run build
+      - name: Go formatting
+        run: |
+          git diff --name-only 82cbbef6ba0a1fccae362cdaecc57f43341c3d02 HEAD -- '*.go' | xargs -r gofmt -l > /tmp/gofmt-result
+          cat /tmp/gofmt-result
+          test ! -s /tmp/gofmt-result
+      - name: Go vet and tests
+        if: ${{ !cancelled() }}
+        run: |
+          go vet ./...
+          go test ./...
+          go test -race ./...
