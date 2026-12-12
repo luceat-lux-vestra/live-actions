@@ -118,14 +118,15 @@ func ValidateGitHubWebhook(config *config.Config) gin.HandlerFunc {
 // independent of the transport (HTTP POST or WebSocket relay frame).
 // `Status` mirrors the HTTP status code semantics so a transport can map
 // it directly into its own response (HTTP status code, WS ack frame, etc.).
-//   - 202: accepted and enqueued for processing
+//   - 202: accepted (queued or synchronously persisted)
 //   - 200: ignored (no handler registered for this event type)
 //   - 400: payload rejected (bad JSON, missing fields, unknown status)
 //   - 503: ingest queue saturated; the caller should retry the delivery
 //   - 500: internal failure not classified above
 type IngestResult struct {
-	Status  int
-	Message string
+	Status    int
+	Message   string
+	Persisted bool // The accepted delivery was persisted synchronously.
 }
 
 // Ingest performs the transport-agnostic part of accepting a webhook
@@ -161,6 +162,8 @@ func (h *WebhookHandler) Ingest(eventType, deliveryID string, body []byte) Inges
 		jsonData = []byte(decodedBody[len(prefix):])
 	}
 
+	// These event types are reserved for synchronous, metadata-only ingest.
+	// Do not enqueue their raw comment/review bodies for spill or replay.
 	if eventType == "issue_comment" || eventType == "pull_request_review" {
 		return h.ingestReviewActivity(eventType, deliveryID, jsonData)
 	}
@@ -279,6 +282,8 @@ func (h *WebhookHandler) Handle() gin.HandlerFunc {
 
 		result := h.Ingest(eventTypeStr, deliveryID, body)
 		switch {
+		case result.Status == http.StatusAccepted && result.Persisted:
+			c.JSON(result.Status, gin.H{"status": "persisted", "message": result.Message})
 		case result.Status == http.StatusAccepted:
 			c.JSON(result.Status, gin.H{"status": "queued", "message": result.Message})
 		case result.Status == http.StatusOK:

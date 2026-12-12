@@ -17,6 +17,10 @@ func TestDecodeReviewActivity(t *testing.T) {
 		{"failure", "created", "custom[bot]", "Bot", "Failed to review PR\n\n<!-- pr-agent:review:failure -->", "failure_reported"},
 		{"spoofed human", "created", "owner", "User", "## PR Reviewer Guide\n\n<!-- pr-agent:review:full -->", ""},
 		{"bot request", "created", "custom[bot]", "Bot", "/review", ""},
+		{"generic preparation", "created", "custom[bot]", "Bot", "Preparing review...", "progress_observed"},
+		{"rate limited summary", "edited", "coderabbitai[bot]", "Bot", "<!-- coderabbit-ai-generated:v1 -->\n<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->", "rate_limit_observed"},
+		{"rate limited reply", "created", "coderabbitai[bot]", "Bot", "<!-- coderabbit-ai-generated:v1 -->\n<!-- This is an auto-generated reply by CodeRabbit -->\nYour included review limit is currently reached", "rate_limit_observed"},
+		{"quota reply", "created", "coderabbitai[bot]", "Bot", "<!-- coderabbit-ai-generated:v1 -->\n<!-- This is an auto-generated reply by CodeRabbit -->\nMore reviews will be available in 25 minutes.", ""},
 		{"progress", "edited", "coderabbitai[bot]", "Bot", "<!-- coderabbit-ai-generated:v1 -->\n<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->", "progress_observed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

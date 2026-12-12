@@ -97,6 +97,10 @@ func DecodeReviewActivity(eventType string, data []byte) (ReviewActivity, bool, 
 			a.Provider = "CodeRabbit"
 			if eventType == "pull_request_review" {
 				a.Kind = "review_published"
+			} else if strings.Contains(body, "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->") ||
+				(strings.Contains(body, "<!-- This is an auto-generated reply by CodeRabbit -->") &&
+					strings.Contains(body, "Your included review limit is currently reached")) {
+				a.Kind = "rate_limit_observed"
 			} else if strings.Contains(body, "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->") {
 				a.Kind = "progress_observed"
 			}
@@ -104,6 +108,9 @@ func DecodeReviewActivity(eventType string, data []byte) (ReviewActivity, bool, 
 			// Self-hosted installations may use different bot identities.
 			// The marker is evidence, not authentication of a provider.
 			switch {
+			case body == "Preparing review...":
+				// A generic progress phrase alone does not identify a provider.
+				a.Provider, a.Kind = "Unclassified", "progress_observed"
 			case body == "Failed to review PR\n\n<!-- pr-agent:review:failure -->":
 				a.Provider, a.Kind = "PR-Agent", "failure_reported"
 			case strings.HasPrefix(body, "## PR Reviewer Guide") && strings.Contains(body, "<!-- pr-agent:review:full -->"):
