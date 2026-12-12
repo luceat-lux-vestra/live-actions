@@ -29,7 +29,7 @@ var repositorySegment = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 type runReconciliationStore interface {
 	RunReconciliationUpperID(context.Context) (int64, error)
 	ListRunReconciliationCandidates(context.Context, time.Time, int64, int64, int) ([]database.RunReconciliationCandidate, error)
-	CompleteReconciledRun(context.Context, database.RunReconciliationCandidate, string, time.Time, time.Time) (bool, error)
+	CompleteReconciledRun(context.Context, database.RunReconciliationCandidate, models.WorkflowRun) (bool, error)
 }
 
 // RunReconciler repairs missing terminal workflow events without changing
@@ -231,14 +231,24 @@ func (r *RunReconciler) reconcile(ctx context.Context, candidate database.RunRec
 	if run.Conclusion == "" || run.UpdatedAt.IsZero() {
 		return fmt.Errorf("completed GitHub run missing conclusion or update timestamp")
 	}
-	changed, err := r.store.CompleteReconciledRun(ctx, candidate, run.Conclusion, run.UpdatedAt, run.RunStartedAt)
+	run.RepositoryName = run.Repository.Name
+	// Persist only run URLs that pass the same configured-host and run-ID
+	// checks used when constructing requests.
+	if run.HtmlUrl != "" {
+		if _, err := r.endpoint(database.RunReconciliationCandidate{ID: candidate.ID, HTMLURL: run.HtmlUrl}); err != nil {
+			return fmt.Errorf("invalid GitHub response run URL: %w", err)
+		}
+	}
+	changed, err := r.store.CompleteReconciledRun(ctx, candidate, run.WorkflowRun)
 	if err != nil {
 		return err
 	}
 	if changed {
 		logger.Logger.Info("Reconciled missing workflow completion", zap.Int64("run_id", candidate.ID))
 		if r.notify != nil {
-			run.RepositoryName = run.Repository.Name
+			if run.RepositoryName == "" {
+				run.RepositoryName = candidate.Repository
+			}
 			if run.HtmlUrl == "" {
 				run.HtmlUrl = candidate.HTMLURL
 			}

@@ -214,3 +214,57 @@ func TestJobStatusPriority_OrdersLifecycleMonotonically(t *testing.T) {
 	_, ok := models.JobStatusPriority(models.JobStatus("xxx"))
 	assert.False(t, ok)
 }
+
+func TestAddOrUpdateRunAttempts(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	run := newRun(1, models.JobStatusCompleted)
+	run.RunAttempt, run.UpdatedAt, run.Conclusion = 1, now, "failure"
+	changed, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+	run.RunAttempt, run.Status, run.Conclusion = 2, models.JobStatusInProgress, ""
+	run.UpdatedAt = now.Add(time.Minute)
+	changed, err = db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+	for _, attempt := range []int64{0, 1} {
+		late := run
+		late.RunAttempt, late.Status, late.Conclusion = attempt, models.JobStatusCompleted, "failure"
+		changed, err := db.AddOrUpdateRun(ctx, late, now)
+		require.NoError(t, err)
+		require.False(t, changed)
+	}
+	run.Status, run.Conclusion = models.JobStatusCompleted, "success"
+	changed, err = db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+	run.Status = models.JobStatusInProgress
+	changed, err = db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	require.False(t, changed)
+	runs, _, err := db.GetWorkflowRunsPaginated(ctx, 1, 10, "", "")
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.EqualValues(t, 2, runs[0].RunAttempt)
+	require.Equal(t, "success", runs[0].Conclusion)
+}
+
+func TestLegacyTerminalRunRequiresNewerRerunEvidence(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	run := newRun(1, models.JobStatusCompleted)
+	run.UpdatedAt, run.Conclusion = now, "failure"
+	_, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	run.RunAttempt, run.Status = 2, models.JobStatusInProgress
+	changed, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	require.False(t, changed)
+	run.UpdatedAt = now.Add(time.Minute)
+	changed, err = db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+}

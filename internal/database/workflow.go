@@ -130,11 +130,11 @@ func (db *DBWrapper) AddOrUpdateJob(ctx context.Context, workflowJob models.Work
 }
 
 // AddOrUpdateRun adds or updates a workflow run, enforcing the same
-// lifecycle/terminal transition rules as AddOrUpdateJob (see that function's
-// doc comment). The run priority map is shorter (no waiting/queued).
+// lifecycle rules within one attempt. A higher known attempt supersedes an
+// earlier attempt; missing attempt metadata must not overwrite a known attempt.
 func (db *DBWrapper) AddOrUpdateRun(ctx context.Context, workflowRun models.WorkflowRun, eventTimestamp time.Time) (bool, error) {
 	incomingPrio, ok := models.RunStatusPriority(workflowRun.Status)
-	if !ok {
+	if !ok || workflowRun.RunAttempt < 0 {
 		return false, nil
 	}
 
@@ -144,8 +144,10 @@ func (db *DBWrapper) AddOrUpdateRun(ctx context.Context, workflowRun models.Work
 	}
 
 	var existingStatus string
-	err = tx.QueryRow(`SELECT status FROM workflow_runs WHERE id = ?`, workflowRun.ID).
-		Scan(&existingStatus)
+	var existingAttempt int64
+	var existingUpdated, existingCreated sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT status, run_attempt, updated_at, created_at FROM workflow_runs WHERE id = ?`, workflowRun.ID).
+		Scan(&existingStatus, &existingAttempt, &existingUpdated, &existingCreated)
 	if err != nil && err != sql.ErrNoRows {
 		_ = tx.Rollback()
 		return false, fmt.Errorf("failed to load existing run status: %w", err)
@@ -154,14 +156,26 @@ func (db *DBWrapper) AddOrUpdateRun(ctx context.Context, workflowRun models.Work
 	if err == nil {
 		existing := models.JobStatus(existingStatus)
 		existingPrio, existingKnown := models.RunStatusPriority(existing)
-		switch {
-		case models.IsTerminalRunStatus(existing) && existing == workflowRun.Status:
+		if workflowRun.RunAttempt < existingAttempt {
 			_ = tx.Rollback()
 			return false, nil
-		case models.IsTerminalRunStatus(existing):
-			_ = tx.Rollback()
-			return false, nil
-		case existingKnown && incomingPrio < existingPrio:
+		}
+		newAttempt := existingAttempt > 0 && workflowRun.RunAttempt > existingAttempt
+		if existingAttempt == 0 && workflowRun.RunAttempt > 0 {
+			// Legacy rows have no attempt evidence. An explicit older event cannot
+			// establish the latest attempt; reopening requires a strictly newer
+			// native timestamp and an explicit rerun number.
+			observed := parseTime(existingUpdated.String)
+			if observed.IsZero() {
+				observed = parseTime(existingCreated.String)
+			}
+			if !observed.IsZero() && (workflowRun.UpdatedAt.IsZero() || workflowRun.UpdatedAt.Before(observed)) {
+				_ = tx.Rollback()
+				return false, nil
+			}
+			newAttempt = workflowRun.RunAttempt > 1 && !observed.IsZero() && workflowRun.UpdatedAt.After(observed)
+		}
+		if !newAttempt && (models.IsTerminalRunStatus(existing) || (existingKnown && incomingPrio < existingPrio)) {
 			_ = tx.Rollback()
 			return false, nil
 		}
@@ -169,8 +183,8 @@ func (db *DBWrapper) AddOrUpdateRun(ctx context.Context, workflowRun models.Work
 
 	_, err = tx.Exec(
 		`INSERT INTO workflow_runs (id, name, status, repository,
-		html_url, display_title, conclusion, created_at, run_started_at, updated_at) 
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		html_url, display_title, conclusion, created_at, run_started_at, updated_at, run_attempt)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (id) DO UPDATE SET
 			name = excluded.name,
 			status = excluded.status,
@@ -180,10 +194,11 @@ func (db *DBWrapper) AddOrUpdateRun(ctx context.Context, workflowRun models.Work
 			conclusion = excluded.conclusion,
 			created_at = excluded.created_at,
 			run_started_at = excluded.run_started_at,
-			updated_at = excluded.updated_at`,
+			updated_at = excluded.updated_at,
+			run_attempt = excluded.run_attempt`,
 		workflowRun.ID, string(workflowRun.Name), string(workflowRun.Status), string(workflowRun.RepositoryName),
 		string(workflowRun.HtmlUrl), string(workflowRun.DisplayTitle), string(workflowRun.Conclusion),
-		workflowRun.CreatedAt.Format(time.RFC3339), formatNullableTime(workflowRun.RunStartedAt), formatNullableTime(workflowRun.UpdatedAt),
+		workflowRun.CreatedAt.Format(time.RFC3339), formatNullableTime(workflowRun.RunStartedAt), formatNullableTime(workflowRun.UpdatedAt), workflowRun.RunAttempt,
 	)
 
 	if err != nil {
@@ -236,7 +251,7 @@ func (db *DBWrapper) GetWorkflowRunsPaginated(ctx context.Context, page int, lim
 
 	queryArgs := append(args, limit, offset)
 	rows, err := db.readDB.QueryContext(ctx,
-		"SELECT id, name, status, repository, html_url, display_title, conclusion, created_at, run_started_at, updated_at FROM workflow_runs "+where+" ORDER BY created_at DESC LIMIT ? OFFSET ?",
+		"SELECT id, name, status, repository, html_url, display_title, conclusion, created_at, run_started_at, updated_at, run_attempt FROM workflow_runs "+where+" ORDER BY created_at DESC LIMIT ? OFFSET ?",
 		queryArgs...)
 	if err != nil {
 		return nil, 0, err
@@ -247,7 +262,7 @@ func (db *DBWrapper) GetWorkflowRunsPaginated(ctx context.Context, page int, lim
 	for rows.Next() {
 		var run models.WorkflowRun
 		var createdAt, startedAt, updatedAt sql.NullString
-		if err := rows.Scan(&run.ID, &run.Name, &run.Status, &run.RepositoryName, &run.HtmlUrl, &run.DisplayTitle, &run.Conclusion, &createdAt, &startedAt, &updatedAt); err != nil {
+		if err := rows.Scan(&run.ID, &run.Name, &run.Status, &run.RepositoryName, &run.HtmlUrl, &run.DisplayTitle, &run.Conclusion, &createdAt, &startedAt, &updatedAt, &run.RunAttempt); err != nil {
 			return nil, 0, err
 		}
 		run.CreatedAt = parseTime(createdAt.String)

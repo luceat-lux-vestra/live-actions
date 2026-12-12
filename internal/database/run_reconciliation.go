@@ -11,6 +11,8 @@ import (
 // timestamp is retained for a compare-and-set write after network I/O.
 type RunReconciliationCandidate struct {
 	ID         int64
+	RunAttempt int64
+	Repository string
 	HTMLURL    string
 	Status     models.JobStatus
 	UpdatedRaw string
@@ -31,7 +33,7 @@ func (db *DBWrapper) RunReconciliationUpperID(ctx context.Context) (int64, error
 // Each candidate retains the snapshot needed for a guarded completion write.
 func (db *DBWrapper) ListRunReconciliationCandidates(ctx context.Context, cutoff time.Time, afterID, throughID int64, limit int) ([]RunReconciliationCandidate, error) {
 	rows, err := db.readDB.QueryContext(ctx, `
-		SELECT id, COALESCE(html_url, ''), status, COALESCE(updated_at, ''), created_at
+		SELECT id, COALESCE(html_url, ''), status, COALESCE(updated_at, ''), created_at, run_attempt, COALESCE(repository, '')
 		FROM workflow_runs
 		WHERE id > ? AND id <= ? AND status IN ('requested', 'in_progress')
 		  AND julianday(COALESCE(NULLIF(updated_at, ''), created_at)) <= julianday(?)
@@ -44,7 +46,7 @@ func (db *DBWrapper) ListRunReconciliationCandidates(ctx context.Context, cutoff
 	var candidates []RunReconciliationCandidate
 	for rows.Next() {
 		var candidate RunReconciliationCandidate
-		if err := rows.Scan(&candidate.ID, &candidate.HTMLURL, &candidate.Status, &candidate.UpdatedRaw, &candidate.CreatedRaw); err != nil {
+		if err := rows.Scan(&candidate.ID, &candidate.HTMLURL, &candidate.Status, &candidate.UpdatedRaw, &candidate.CreatedRaw, &candidate.RunAttempt, &candidate.Repository); err != nil {
 			return nil, err
 		}
 		raw := candidate.UpdatedRaw
@@ -57,21 +59,30 @@ func (db *DBWrapper) ListRunReconciliationCandidates(ctx context.Context, cutoff
 	return candidates, rows.Err()
 }
 
-// CompleteReconciledRun cannot create rows or overwrite an already completed
-// run. It rejects outdated snapshots and concurrent webhook progress.
-func (db *DBWrapper) CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, conclusion string, updatedAt, runStartedAt time.Time) (bool, error) {
-	if conclusion == "" || updatedAt.IsZero() || candidate.ObservedAt.IsZero() || updatedAt.Before(candidate.ObservedAt) {
+// CompleteReconciledRun applies an authoritative completion only to the
+// selected, unchanged nonterminal snapshot. Older attempts cannot overwrite
+// newer ones; an unknown response cannot overwrite a known attempt.
+func (db *DBWrapper) CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, run models.WorkflowRun) (bool, error) {
+	if run.ID != candidate.ID || run.Status != models.JobStatusCompleted ||
+		run.RunAttempt < candidate.RunAttempt || run.Conclusion == "" ||
+		run.UpdatedAt.IsZero() || candidate.ObservedAt.IsZero() || run.UpdatedAt.Before(candidate.ObservedAt) {
 		return false, nil
 	}
 	result, err := db.writeDB.ExecContext(ctx, `
 		UPDATE workflow_runs
 		SET status = 'completed', conclusion = ?, updated_at = ?,
-		    run_started_at = COALESCE(?, run_started_at)
+		    run_started_at = CASE WHEN run_attempt > 0 AND ? > run_attempt THEN ? ELSE COALESCE(?, run_started_at) END,
+		    run_attempt = ?, repository = COALESCE(NULLIF(?, ''), repository),
+		    html_url = COALESCE(NULLIF(?, ''), html_url)
 		WHERE id = ? AND status = ? AND status IN ('requested', 'in_progress')
 		  AND COALESCE(updated_at, '') = ? AND created_at = ?
-		  AND COALESCE(html_url, '') = ?`,
-		conclusion, updatedAt.UTC().Format(time.RFC3339), formatNullableTime(runStartedAt.UTC()),
-		candidate.ID, candidate.Status, candidate.UpdatedRaw, candidate.CreatedRaw, candidate.HTMLURL)
+		  AND COALESCE(html_url, '') = ? AND run_attempt = ?
+		  AND COALESCE(repository, '') = ?`,
+		run.Conclusion, run.UpdatedAt.UTC().Format(time.RFC3339),
+		run.RunAttempt, formatNullableTime(run.RunStartedAt.UTC()), formatNullableTime(run.RunStartedAt.UTC()),
+		run.RunAttempt, run.RepositoryName, run.HtmlUrl,
+		candidate.ID, candidate.Status, candidate.UpdatedRaw, candidate.CreatedRaw, candidate.HTMLURL,
+		candidate.RunAttempt, candidate.Repository)
 	if err != nil {
 		return false, err
 	}

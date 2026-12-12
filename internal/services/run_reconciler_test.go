@@ -52,10 +52,10 @@ func (s *reconciliationTestStore) ListRunReconciliationCandidates(_ context.Cont
 	return page, nil
 }
 
-func (s *reconciliationTestStore) CompleteReconciledRun(_ context.Context, _ database.RunReconciliationCandidate, conclusion string, _ time.Time, startedAt time.Time) (bool, error) {
+func (s *reconciliationTestStore) CompleteReconciledRun(_ context.Context, _ database.RunReconciliationCandidate, run models.WorkflowRun) (bool, error) {
 	s.completed++
-	s.result = conclusion
-	s.startedAt = startedAt
+	s.result = run.Conclusion
+	s.startedAt = run.RunStartedAt
 	return true, nil
 }
 

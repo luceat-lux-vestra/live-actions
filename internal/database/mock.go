@@ -142,8 +142,8 @@ func (m *MockDatabase) ListRunReconciliationCandidates(ctx context.Context, cuto
 
 // CompleteReconciledRun returns the configured mock guarded-write result and
 // error for the supplied candidate and authoritative completion data.
-func (m *MockDatabase) CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, conclusion string, updatedAt, runStartedAt time.Time) (bool, error) {
-	args := m.Called(ctx, candidate, conclusion, updatedAt, runStartedAt)
+func (m *MockDatabase) CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, run models.WorkflowRun) (bool, error) {
+	args := m.Called(ctx, candidate, run)
 	return args.Bool(0), args.Error(1)
 }
 

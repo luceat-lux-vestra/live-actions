@@ -26,7 +26,7 @@ type DatabaseInterface interface {
 	// ListRunReconciliationCandidates selects aged nonterminal snapshots in ID order.
 	ListRunReconciliationCandidates(ctx context.Context, cutoff time.Time, afterID, throughID int64, limit int) ([]RunReconciliationCandidate, error)
 	// CompleteReconciledRun applies a confirmed completion only to an unchanged snapshot.
-	CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, conclusion string, updatedAt, runStartedAt time.Time) (bool, error)
+	CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, run models.WorkflowRun) (bool, error)
 
 	// External check observations
 	StoreCheckRunObservation(ctx context.Context, event models.CheckRunEvent, deliveryID string, receivedAt time.Time) (bool, error)

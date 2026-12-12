@@ -29,7 +29,7 @@ func TestRunReconciliationCompareAndSet(t *testing.T) {
 	require.Len(t, candidates, 1)
 	require.EqualValues(t, 41, candidates[0].ID)
 
-	changed, err := db.CompleteReconciledRun(ctx, candidates[0], "failure", old.Add(-time.Minute), time.Time{})
+	changed, err := db.CompleteReconciledRun(ctx, candidates[0], models.WorkflowRun{ID: 41, Status: models.JobStatusCompleted, Conclusion: "failure", UpdatedAt: old.Add(-time.Minute), RunStartedAt: time.Time{}})
 	require.NoError(t, err)
 	require.False(t, changed)
 
@@ -37,17 +37,17 @@ func TestRunReconciliationCompareAndSet(t *testing.T) {
 	run.UpdatedAt = old.Add(time.Minute)
 	_, err = db.AddOrUpdateRun(ctx, run, run.UpdatedAt)
 	require.NoError(t, err)
-	changed, err = db.CompleteReconciledRun(ctx, candidates[0], "failure", now, time.Time{})
+	changed, err = db.CompleteReconciledRun(ctx, candidates[0], models.WorkflowRun{ID: 41, Status: models.JobStatusCompleted, Conclusion: "failure", UpdatedAt: now, RunStartedAt: time.Time{}})
 	require.NoError(t, err)
 	require.False(t, changed)
 
 	candidates, err = db.ListRunReconciliationCandidates(ctx, now.Add(-time.Hour), 0, 42, 20)
 	require.NoError(t, err)
 	require.Len(t, candidates, 1)
-	changed, err = db.CompleteReconciledRun(ctx, candidates[0], "failure", now, time.Time{})
+	changed, err = db.CompleteReconciledRun(ctx, candidates[0], models.WorkflowRun{ID: 41, Status: models.JobStatusCompleted, Conclusion: "failure", UpdatedAt: now, RunStartedAt: time.Time{}})
 	require.NoError(t, err)
 	require.True(t, changed)
-	changed, err = db.CompleteReconciledRun(ctx, candidates[0], "success", now, time.Time{})
+	changed, err = db.CompleteReconciledRun(ctx, candidates[0], models.WorkflowRun{ID: 41, Status: models.JobStatusCompleted, Conclusion: "success", UpdatedAt: now, RunStartedAt: time.Time{}})
 	require.NoError(t, err)
 	require.False(t, changed)
 
@@ -88,7 +88,7 @@ func TestRunReconciliationPersistsAuthoritativeStart(t *testing.T) {
 			candidates, err := db.ListRunReconciliationCandidates(ctx, now.Add(-time.Hour), 0, 42, 20)
 			require.NoError(t, err)
 			require.Len(t, candidates, 1)
-			changed, err := db.CompleteReconciledRun(ctx, candidates[0], "success", now, tc.confirmed)
+			changed, err := db.CompleteReconciledRun(ctx, candidates[0], models.WorkflowRun{ID: 41, Status: models.JobStatusCompleted, Conclusion: "success", UpdatedAt: now, RunStartedAt: tc.confirmed})
 			require.NoError(t, err)
 			require.True(t, changed)
 
@@ -142,4 +142,74 @@ func TestRunReconciliationScanBound(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, candidates, 1)
 	require.EqualValues(t, 43, candidates[0].ID)
+}
+
+func TestReconciliationAttemptGuardAndRepositoryRename(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-2 * time.Hour)
+	run := newRun(41, models.JobStatusInProgress)
+	run.RunAttempt, run.CreatedAt, run.UpdatedAt, run.RunStartedAt = 1, old, old, old
+	run.HtmlUrl = "https://github.com/owner/old/actions/runs/41"
+	run.RepositoryName = "old"
+	changed, err := db.AddOrUpdateRun(ctx, run, old)
+	require.NoError(t, err)
+	require.True(t, changed)
+	candidates, err := db.ListRunReconciliationCandidates(ctx, now, 0, 41, 20)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	done := run
+	done.Status, done.Conclusion, done.UpdatedAt = models.JobStatusCompleted, "failure", now
+	done.RepositoryName, done.HtmlUrl = "new", "https://github.com/owner/new/actions/runs/41"
+	done.RunAttempt = 0
+	changed, err = db.CompleteReconciledRun(ctx, candidates[0], done)
+	require.NoError(t, err)
+	require.False(t, changed)
+	done.RunAttempt = 1
+	changed, err = db.CompleteReconciledRun(ctx, candidates[0], done)
+	require.NoError(t, err)
+	require.True(t, changed)
+	runs, _, err := db.GetWorkflowRunsPaginated(ctx, 1, 10, "new", "completed")
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.Equal(t, done.HtmlUrl, runs[0].HtmlUrl)
+	require.EqualValues(t, 1, runs[0].RunAttempt)
+
+	// A rerun can finish even if its intermediate events are lost.
+	done.RunAttempt, done.Conclusion = 2, "success"
+	done.UpdatedAt = now.Add(time.Minute)
+	changed, err = db.AddOrUpdateRun(ctx, done, done.UpdatedAt)
+	require.NoError(t, err)
+	require.True(t, changed)
+	done.RunAttempt, done.Conclusion = 1, "failure"
+	changed, err = db.AddOrUpdateRun(ctx, done, now)
+	require.NoError(t, err)
+	require.False(t, changed)
+	runs, _, err = db.GetWorkflowRunsPaginated(ctx, 1, 10, "new", "completed")
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.EqualValues(t, 2, runs[0].RunAttempt)
+	require.Equal(t, "success", runs[0].Conclusion)
+}
+
+func TestReconciliationCannotOverwriteNewAttemptWithIdenticalTimestamps(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	run := newRun(41, models.JobStatusInProgress)
+	run.CreatedAt, run.UpdatedAt, run.RunAttempt = now, now, 1
+	_, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	candidates, err := db.ListRunReconciliationCandidates(ctx, now, 0, 41, 20)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	run.RunAttempt = 2
+	changed, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+	run.Status, run.Conclusion = models.JobStatusCompleted, "success"
+	changed, err = db.CompleteReconciledRun(ctx, candidates[0], run)
+	require.NoError(t, err)
+	require.False(t, changed)
 }
