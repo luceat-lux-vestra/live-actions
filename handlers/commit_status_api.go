@@ -19,7 +19,7 @@ func (h *APIHandler) ListCommitStatusStates() gin.HandlerFunc {
 		limit, limitErr := strconv.Atoi(c.DefaultQuery("limit", "25"))
 		contextName, state := c.Query("context"), c.Query("state")
 		if repoErr != nil || cursorErr != nil || limitErr != nil || repoID < 0 || beforeID < 0 ||
-			limit < 1 || limit > 100 || len(contextName) > 512 || len(state) > 128 {
+			limit < 1 || limit > 100 || !models.ValidCommitStatusContextFilter(contextName) || len(state) > 128 {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid status filters or pagination"})
 			return
 		}

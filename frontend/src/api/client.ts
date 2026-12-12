@@ -13,6 +13,10 @@ import type {
   CommitStatusStatesResponse,
 } from './types'
 
+// End-to-end budget for a JSON request, including CSRF recovery and body
+// consumption. The shared CSRF flight also has its own independent budget.
+const requestTimeoutMs = 15_000
+
 let csrfToken: string | null = null
 
 interface CsrfRefresh {
@@ -25,6 +29,38 @@ let activeRefresh: CsrfRefresh | null = null
 
 function abortError(): DOMException {
   return new DOMException('Request aborted', 'AbortError')
+}
+
+// Race cancellation against the entire operation, even if a transport or
+// body reader fails to settle after abort. Late results are never published.
+async function withRequestDeadline<T>(
+  parent: AbortSignal | undefined,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  if (parent?.aborted) throw abortError()
+  const controller = new AbortController()
+  const signal = controller.signal
+  const cancel = () => controller.abort(abortError())
+  parent?.addEventListener('abort', cancel, { once: true })
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('Request deadline exceeded', 'TimeoutError'))
+  }, requestTimeoutMs)
+  let onAbort: (() => void) | undefined
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      onAbort = () => reject(signal.reason)
+      signal.addEventListener('abort', onAbort, { once: true })
+      if (parent?.aborted) {
+        cancel()
+        return
+      }
+      run(signal).then(resolve, reject)
+    })
+  } finally {
+    clearTimeout(timer)
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+    parent?.removeEventListener('abort', cancel)
+  }
 }
 
 function getCsrfToken(): string | null {
@@ -86,7 +122,9 @@ async function refreshCsrf(signal?: AbortSignal, rejectedToken?: string | null):
     const refresh: CsrfRefresh = {
       controller,
       waiters: 0,
-      promise: fetchCsrfToken(controller.signal).finally(() => {
+      promise: withRequestDeadline(controller.signal, fetchCsrfToken).catch(() => {
+        // Failed or cancelled refreshes must not prevent a later flight.
+      }).finally(() => {
         if (activeRefresh === refresh) activeRefresh = null
       }),
     }
@@ -103,21 +141,27 @@ function headers(): Record<string, string> {
 }
 
 async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+  return withRequestDeadline(signal, (requestSignal) => fetchJsonWithinDeadline<T>(url, requestSignal))
+}
+
+async function fetchJsonWithinDeadline<T>(url: string, signal: AbortSignal): Promise<T> {
   const requestToken = getCsrfToken()
   const res = await fetch(url, {
     headers: headers(),
     credentials: 'same-origin',
     signal,
   })
+  if (signal.aborted) throw signal.reason
   if (res.status === 403) {
     // CSRF token may be stale after server restart — refresh and retry once
     await refreshCsrf(signal, requestToken)
-    if (signal?.aborted) throw abortError()
+    if (signal.aborted) throw signal.reason
     const retry = await fetch(url, {
       headers: headers(),
       credentials: 'same-origin',
       signal,
     })
+    if (signal.aborted) throw signal.reason
     if (!retry.ok) throw new Error(`${retry.status} ${retry.statusText}`)
     return retry.json()
   }

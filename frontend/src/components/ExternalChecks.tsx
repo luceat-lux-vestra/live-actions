@@ -3,6 +3,9 @@ import { useQueuedRefresh } from '../hooks/useQueuedRefresh'
 import { getCheckRunOptions, getCheckRunStates, getCommitStatusStates } from '../api/client'
 import type { CheckRunOption, CheckRunOptions, CheckRunState, CheckRunStatesResponse, CommitStatusStatesResponse } from '../api/types'
 
+// Match the API's Unicode code-point limit (HTML maxLength counts UTF-16).
+const contextCharacterLimit = 512
+
 const emptyOptions: CheckRunOptions = { repositories: [], providers: [], truncated: false }
 const filterClass = 'rounded-lg border border-gray-700 bg-gray-800 px-3 py-2 text-sm text-gray-200'
 const buttonClass = 'rounded-lg border border-gray-700 px-3 py-2 text-sm text-gray-200 disabled:opacity-40'
@@ -238,7 +241,7 @@ function CommitStatuses({ ready, refreshSignal, connected }: LiveCheckProps) {
         }} />
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Context
-          <input value={contextInput} onChange={(e) => setContextInput(e.target.value)} maxLength={512} placeholder="All contexts (exact match)" className={filterClass} />
+          <input value={contextInput} onChange={(e) => setContextInput(Array.from(e.target.value).slice(0, contextCharacterLimit).join(''))} maxLength={contextCharacterLimit * 2} placeholder="All contexts (exact match)" className={filterClass} />
         </label>
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Native state

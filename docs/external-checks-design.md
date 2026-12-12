@@ -44,11 +44,9 @@ No legacy statuses were returned for these sampled heads. Repository
 hook delivery inspection was unavailable through the connected API,
 so actual delivery capture and same-ID lifecycle ordering remain open.
 
-The first implementation increment introduces a typed webhook decoder
-in models/check_run.go. Synthetic contract tests cover nullable metadata,
-native values, identity validation and completion-first payloads. It is
-not registered with the ingest pipeline yet. No persistence, API, UI
-or runtime behavior changes are included in this increment.
+The typed webhook decoder in models/check_run.go is registered with
+the ingest pipeline. Synthetic contract tests cover nullable metadata,
+native values, identity validation and completion-first payloads.
 
 ## Persistence increment
 
@@ -65,11 +63,10 @@ without having destroyed the earlier observation. Missing timestamps remain
 unknown. Only typed fields are persisted, not webhook headers or the raw
 payload. The observation reader is bounded and uses keyset pagination.
 
-The store and database tests are implemented. The webhook handler remains
-unregistered until retention and current-state projection are implemented.
-Existing runner metrics and workflow storage remain unchanged. The migration
-creates an empty table for existing installations. Actual webhook capture
-and full repository test execution remain pending.
+The store, retention, current-state projection and webhook handler are
+implemented. Existing runner metrics and workflow storage remain unchanged.
+The migration creates an empty table for existing installations. Actual
+provider webhook capture remains pending.
 
 ## Observed-state projection and retention
 
@@ -93,9 +90,9 @@ whose newest receipt precedes the cutoff. It retains older completion
 evidence for identities with newer observations, so cleanup alone cannot
 regress their displayed state. Deduplication is scoped to retained history.
 The unreleased migration uses AUTOINCREMENT for non-reused local cursors.
-The lookup is scoped to one indexed identity; cross-check pagination
-and filtering will be designed separately for dashboard workloads.
-The webhook handler is not registered yet. No external API is called.
+Detail lookup is scoped to one indexed identity; dashboard pagination and
+filtering use the indexed list projection described below. No external API
+is called.
 
 ## Ingest and single-check API increment
 
@@ -110,9 +107,9 @@ invalidation, separate from workflow and metric updates.
 
 GET /api/external-checks/:repository_id/:check_run_id returns the observed
 state under the existing origin/CSRF middleware. It is not an authoritative
-live query. The dashboard list, provider/source classification, frontend
-subscription and legacy status events remain to be implemented. No
-external provider credentials or network calls are required. The tests
+live query. The dashboard list, source classification, frontend
+subscription and legacy status events are implemented. No external
+provider credentials or network calls are required. The tests
 exercise signed HTTP intake and the shared Ingest entry point using a
 temporary SQLite database; actual WebSocket relay and provider deliveries
 remain unverified.
@@ -127,12 +124,11 @@ any historical state. Detail and list share projection ordering and
 uncertainty predicates. The cursor is the first local observation ID,
 not an execution timestamp, and is stable until that identity expires.
 
-The read path uses a SQLite window query over retained evidence; it has
-a bounded response but not a bounded scan. Benchmark it against realistic
-retention volumes before enabling dashboard refresh in production.
-Native Actions classification, provider discovery, frontend integration,
-and legacy statuses are still open. All checks are retained separately
-from workflow and runner metrics, with no provider-specific adapter.
+The list read path uses indexed identity lookups and keyset pagination.
+Sparse filters can still scan retained evidence. Benchmark against
+realistic retention volumes before enabling dashboard refresh in production.
+All checks are retained separately from workflow and runner metrics,
+with no provider-specific adapter.
 
 ## Filter discovery
 
@@ -141,8 +137,13 @@ identities from retained observations, independent of page contents.
 Names are display labels, not keys. Each category is capped at 500
 options and truncation is explicit. Discovery includes historical
 providers, so a filter may return no representative state.
-Native Actions classification is still pending; the check view is
-separate from runner metrics and must not imply every app is external.
+Native Actions classification is applied to the list, not to discovery.
+The check view is separate from runner metrics and must not imply every app
+is external. Discovery results are cached per database wrapper for 30
+seconds after a successful query. Concurrent callers share a bounded
+10-second query and cancel their own waits independently; failures are
+not cached. New options and retention removals become visible after cache
+expiry and the next discovery request.
 
 ## Frontend increment
 
@@ -153,8 +154,8 @@ Links are rendered only for absolute HTTP(S) URLs without credentials.
 The existing SSE connection receives external_checks_update; the view
 uses throttled invalidations, reconnect refresh and a 30-second fallback
 poll. Requests are cancelled when filter/page context changes. The
-view currently includes native Actions checks with an explicit notice;
-automatic native classification and legacy statuses are still pending.
+check-run view excludes recognized native Actions by default on github.com;
+legacy statuses appear in a separate view.
 
 ## Native Actions visibility
 
@@ -212,8 +213,8 @@ indexed stream anchors and publication selection (see below).
 No materialized state table was introduced.
 
 Replay workers now start after the handler registry is populated.
-Actual provider webhook capture and full repository build/test remain
-required. The README documents opt-in subscriptions and freshness limits.
+Actual provider webhook capture and production performance validation remain
+required. Repository test results are tracked against the reviewed commit. The README documents opt-in subscriptions and freshness limits.
 
 ## Review hardening: retained conflicts and status pagination
 
@@ -276,7 +277,15 @@ results even if filter discovery fails; last successful filter choices remain
 available with an explicit warning until discovery succeeds again.
 Each response is published as soon as it settles, without waiting for
 its sibling. The refresh scheduler still waits for both requests before
-starting a queued batch.
+starting a queued batch. Each JSON request has a 15-second end-to-end
+deadline, including CSRF recovery and response-body parsing. Timed-out
+requests settle so the queued batch or Retry can proceed. The shared CSRF
+flight has its own 15-second deadline.
+
+Commit-status context filters accept up to 512 Unicode code points, with
+valid UTF-8 required on the server. The frontend counts code points rather
+than UTF-16 code units; nonblank context whitespace is preserved. This
+bounds filtering without imposing a new ingestion restriction.
 
 ## Boundaries
 

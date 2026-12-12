@@ -23,6 +23,7 @@ describe('CSRF refresh coordination', () => {
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     vi.unstubAllGlobals()
   })
 
@@ -172,5 +173,43 @@ describe('CSRF refresh coordination', () => {
     await Promise.all([first, second])
     await client.initCsrf()
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['headers', 'body'] as const)('bounds a stalled %s and permits a later request', async (stage) => {
+    vi.useFakeTimers()
+    const stalled = deferred<unknown>()
+    const fetchMock = vi.fn().mockReturnValueOnce(stage === 'headers'
+      ? stalled.promise
+      : Promise.resolve({ ok: true, json: () => stalled.promise }))
+      .mockResolvedValueOnce(dataResponse())
+    vi.stubGlobal('fetch', fetchMock)
+
+    const request = client.getCheckRunOptions()
+    const rejected = expect(request).rejects.toMatchObject({ name: 'TimeoutError' })
+    await vi.advanceTimersByTimeAsync(15_000)
+    await rejected
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true)
+    await expect(client.getRepositories()).resolves.toEqual({ repositories: [] })
+    stalled.resolve(dataResponse())
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('bounds initialization even when CSRF body parsing never settles', async () => {
+    vi.useFakeTimers()
+    const stalled = deferred<unknown>()
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: () => stalled.promise })
+      .mockResolvedValueOnce(csrfResponse('recovered'))
+    vi.stubGlobal('fetch', fetchMock)
+    const init = client.initCsrf()
+    await vi.advanceTimersByTimeAsync(15_000)
+    await init
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true)
+    await client.initCsrf()
+    stalled.resolve({ token: 'obsolete' })
+    await Promise.resolve()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(vi.getTimerCount()).toBe(0)
   })
 })

@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -117,4 +118,27 @@ func TestCommitStatusKeysetUsesStreamAnchorAndLatestPublication(t *testing.T) {
 	success, err := db.ListCommitStatusStates(ctx, filter)
 	require.NoError(t, err)
 	require.Equal(t, secondPage, success)
+}
+
+func TestCommitStatusUnicodeContextFilter(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for i, name := range []string{strings.Repeat("界", 200), strings.Repeat("😀", models.CommitStatusContextFilterLimit)} {
+		event := models.CommitStatusEvent{
+			ID: int64(i + 1), Repository: models.CheckRepository{ID: 12, FullName: "owner/repo"},
+			SHA: "0123456789012345678901234567890123456789", Context: name,
+			State: "success", CreatedAt: now,
+		}
+		_, err := db.StoreCommitStatusObservation(ctx, event, "unicode", now)
+		require.NoError(t, err)
+		states, err := db.ListCommitStatusStates(ctx, models.CommitStatusFilter{Context: name, Limit: 10})
+		require.NoError(t, err)
+		require.Len(t, states, 1)
+		require.Equal(t, name, states[0].Event.Context)
+	}
+	_, err := db.ListCommitStatusStates(ctx, models.CommitStatusFilter{
+		Context: strings.Repeat("界", models.CommitStatusContextFilterLimit+1), Limit: 10,
+	})
+	require.Error(t, err)
 }

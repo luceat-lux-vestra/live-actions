@@ -74,6 +74,7 @@ type DatabaseInterface interface {
 type DBWrapper struct {
 	writeDB *sql.DB
 	readDB  *sql.DB
+	checkOptions checkOptionsCache
 }
 
 // NewDBWrapper creates a new DBWrapper instance backed by separate write and

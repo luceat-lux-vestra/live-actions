@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // CommitStatusEvent is a typed GitHub status webhook. Context is a
@@ -66,4 +67,13 @@ type CommitStatusFilter struct {
 	State        string
 	BeforeID     int64
 	Limit        int
+}
+
+// CommitStatusContextFilterLimit bounds the exact-context query in Unicode
+// code points, not UTF-8 bytes. The filter does not normalize whitespace.
+const CommitStatusContextFilterLimit = 512
+
+func ValidCommitStatusContextFilter(value string) bool {
+	return len(value) <= CommitStatusContextFilterLimit*utf8.UTFMax &&
+		utf8.ValidString(value) && utf8.RuneCountInString(value) <= CommitStatusContextFilterLimit
 }

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/gateixeira/live-actions/models"
@@ -59,6 +61,25 @@ func TestListCheckRunStatesAPINativeScope(t *testing.T) {
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/external-checks"+tc.query, nil))
 		require.Equal(t, http.StatusOK, w.Code)
+	}
+	db.AssertExpectations(t)
+}
+
+func TestCommitStatusContextFilterAPIUnicode(t *testing.T) {
+	router, db, cfg := setupAPITest()
+	router.GET("/api/commit-statuses", NewAPIHandler(cfg, db).ListCommitStatusStates())
+	for _, name := range []string{strings.Repeat("界", 200), strings.Repeat("😀", models.CommitStatusContextFilterLimit)} {
+		db.On("ListCommitStatusStates", mock.Anything, models.CommitStatusFilter{
+			Context: name, Limit: 26,
+		}).Return([]models.CommitStatusState{}, nil).Once()
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/commit-statuses?context="+url.QueryEscape(name), nil))
+		require.Equal(t, http.StatusOK, w.Code)
+	}
+	for _, name := range []string{strings.Repeat("界", models.CommitStatusContextFilterLimit+1), string([]byte{0xff})} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/commit-statuses?context="+url.QueryEscape(name), nil))
+		require.Equal(t, http.StatusBadRequest, w.Code)
 	}
 	db.AssertExpectations(t)
 }
