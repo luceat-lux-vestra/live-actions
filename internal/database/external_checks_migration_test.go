@@ -129,3 +129,45 @@ func TestSharedReviewCommandMigration(t *testing.T) {
 		require.Equal(t, 20, received)
 	}
 }
+
+func TestSharedReviewCommandsRepairAfterBinaryRollback(t *testing.T) {
+	logger.InitLogger("error")
+	filename := filepath.Join(t.TempDir(), "rollback-review.db")
+	w, r, err := InitDB(filename)
+	require.NoError(t, err)
+	for _, row := range []struct {
+		id, source int
+		provider string
+	}{
+		{1, 1, "PR-Agent"},
+		{2, 1, "Unclassified"},
+		{3, 2, "Unclassified"},
+		{4, 2, "PR-Agent"},
+		{5, 3, "PR-Agent"},
+	} {
+		_, err := w.Exec(`INSERT INTO review_activity
+			(id, repository_id, repository_name, pr_number, provider, actor, kind, mode,
+			 event_type, source_id, occurred_at_ms, received_at_ms, delivery_id)
+			VALUES (?, 1, 'owner/repo', 2, ?, 'actor', 'requested', 'incremental', 'issue_comment', ?, 10, ?, ?)`,
+			row.id, row.provider, row.source, row.id+20, row.id)
+		require.NoError(t, err)
+	}
+	require.NoError(t, r.Close())
+	require.NoError(t, w.Close())
+	w, r, err = InitDB(filename)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Close(); _ = w.Close() })
+	db := NewDBWrapper(w, r)
+	rows, err := db.ListReviewActivity(context.Background(), 0, 10)
+	require.NoError(t, err)
+	require.Len(t, rows, 3)
+	for i, id := range []int64{5, 3, 1} {
+		require.Equal(t, id, rows[i].ID)
+		require.Equal(t, "Unclassified", rows[i].Provider)
+		require.Equal(t, id+20, rows[i].ReceivedAt.UnixMilli())
+	}
+	require.NoError(t, repairSharedReviewCommands(w))
+	rowsAgain, err := db.ListReviewActivity(context.Background(), 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, rows, rowsAgain)
+}

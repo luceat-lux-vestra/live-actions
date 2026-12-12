@@ -88,6 +88,14 @@ func InitDB(dsn string) (writeDB, readDB *sql.DB, err error) {
 		return nil, nil, err
 	}
 
+	// A binary rollback can write legacy labels into an already-migrated
+	// volume. Reapply the narrow, idempotent data correction before ingestion.
+	if err = repairSharedReviewCommands(writeDB); err != nil {
+		_ = writeDB.Close()
+		_ = readDB.Close()
+		return nil, nil, err
+	}
+
 	logger.Logger.Info("Database initialized successfully",
 		zap.Int("read_pool_size", readPoolSize),
 	)
@@ -196,4 +204,22 @@ func RunMigrations(db *sql.DB) error {
 	}
 
 	return nil
+}
+
+// repairSharedReviewCommands is safe on both new and previously migrated
+// volumes. Use the same correction as migration 11, including deduplication.
+func repairSharedReviewCommands(db *sql.DB) error {
+	data, err := migrationsFS.ReadFile("migrations/000011_shared_review_commands.up.sql")
+	if err != nil {
+		return fmt.Errorf("read shared review correction: %w", err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin shared review correction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(string(data)); err != nil {
+		return fmt.Errorf("repair shared review commands: %w", err)
+	}
+	return tx.Commit()
 }
