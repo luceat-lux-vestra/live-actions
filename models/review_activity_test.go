@@ -13,6 +13,8 @@ func TestDecodeReviewActivity(t *testing.T) {
 		{"ordinary mention", "created", "owner", "User", "Use @coderabbitai full review later", ""},
 		{"quota", "created", "owner", "User", "@coderabbitai rate limit", ""},
 		{"edited request", "edited", "owner", "User", "/review", ""},
+		{"incremental result", "created", "custom[bot]", "Bot", "## Incremental PR Reviewer Guide 🔍\n\n<!-- pr-agent:review:incremental -->\n\nNo major issues detected", "review_published"},
+		{"incremental heading without marker", "created", "custom[bot]", "Bot", "## Incremental PR Reviewer Guide", ""},
 		{"persistent", "edited", "custom[bot]", "Bot", "## PR Reviewer Guide\n\n<!-- pr-agent:review:full -->", "review_published"},
 		{"failure", "created", "custom[bot]", "Bot", "Failed to review PR\n\n<!-- pr-agent:review:failure -->", "failure_reported"},
 		{"spoofed human", "created", "owner", "User", "## PR Reviewer Guide\n\n<!-- pr-agent:review:full -->", ""},
@@ -37,6 +39,9 @@ func TestDecodeReviewActivity(t *testing.T) {
 			a, recognized, err := DecodeReviewActivity("issue_comment", payload)
 			if err != nil || recognized != (tc.kind != "") || a.Kind != tc.kind {
 				t.Fatalf("got %+v recognized=%v err=%v", a, recognized, err)
+			}
+			if tc.name == "incremental result" && (a.Provider != "PR-Agent" || a.Mode != "incremental") {
+				t.Fatalf("unexpected incremental classification: %+v", a)
 			}
 		})
 	}
