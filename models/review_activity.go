@@ -113,9 +113,9 @@ func DecodeReviewActivity(eventType string, data []byte) (ReviewActivity, bool, 
 				a.Provider, a.Kind = "Unclassified", "progress_observed"
 			case body == "Failed to review PR\n\n<!-- pr-agent:review:failure -->":
 				a.Provider, a.Kind = "PR-Agent", "failure_reported"
-			case strings.HasPrefix(body, "## PR Reviewer Guide") && strings.Contains(body, "<!-- pr-agent:review:full -->"):
+			case hasReviewMarker(body, "<!-- pr-agent:review:full -->"):
 				a.Provider, a.Kind, a.Mode = "PR-Agent", "review_published", "full"
-			case strings.HasPrefix(body, "## Incremental PR Reviewer Guide") && strings.Contains(body, "<!-- pr-agent:review:incremental -->"):
+			case hasReviewMarker(body, "<!-- pr-agent:review:incremental -->"):
 				a.Provider, a.Kind, a.Mode = "PR-Agent", "review_published", "incremental"
 			}
 		}
@@ -127,4 +127,16 @@ func DecodeReviewActivity(eventType string, data []byte) (ReviewActivity, bool, 
 		return ReviewActivity{}, false, errors.New("missing review activity identity or timestamp")
 	}
 	return a, true, nil
+}
+
+// Recognize the standalone envelope marker, independent of the configured heading.
+// Require it before review content, rather than accepting a quoted example later.
+func hasReviewMarker(body, marker string) bool {
+	lines := strings.SplitN(body, "\n", 5)
+	for _, line := range lines[:min(4, len(lines))] {
+		if strings.TrimSpace(line) == marker {
+			return true
+		}
+	}
+	return false
 }
