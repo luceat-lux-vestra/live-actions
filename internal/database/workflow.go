@@ -501,6 +501,7 @@ func (db *DBWrapper) CleanupOldData(ctx context.Context, retentionPeriod time.Du
 		return 0, 0, 0, fmt.Errorf("failed to commit cleanup transaction: %w", err)
 	}
 	committed = true
+	db.checkSummary.invalidate()
 
 	return deletedRuns, deletedJobs, deletedEvents, nil
 }

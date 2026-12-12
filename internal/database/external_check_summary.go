@@ -42,6 +42,23 @@ func (db *DBWrapper) SummarizeExternalChecks(ctx context.Context, repositoryID, 
 	if repositoryID < 0 || appID < -1 || cutoff.IsZero() {
 		return summary, fmt.Errorf("invalid external check summary filters")
 	}
+	return db.queryExternalCheckSummary(ctx, repositoryID, appID, excludeNative, cutoff)
+}
+
+// CachedExternalCheckSummary is the live-dashboard read path. Explicit historical
+// cutoff queries retain exact semantics via SummarizeExternalChecks.
+func (db *DBWrapper) CachedExternalCheckSummary(ctx context.Context, repositoryID, appID int64, excludeNative bool, maxAge time.Duration) (ExternalCheckSummary, error) {
+	if repositoryID < 0 || appID < -1 || maxAge <= 0 {
+		return ExternalCheckSummary{}, fmt.Errorf("invalid external check summary filters")
+	}
+	key := externalSummaryKey{repositoryID: repositoryID, appID: appID, excludeNative: excludeNative, maxAge: maxAge}
+	return db.checkSummary.get(ctx, key, func(ctx context.Context) (ExternalCheckSummary, error) {
+		return db.queryExternalCheckSummary(ctx, repositoryID, appID, excludeNative, time.Now().Add(-maxAge))
+	})
+}
+
+func (db *DBWrapper) queryExternalCheckSummary(ctx context.Context, repositoryID, appID int64, excludeNative bool, cutoff time.Time) (ExternalCheckSummary, error) {
+	var summary ExternalCheckSummary
 	var activeJSON string
 	err := db.readDB.QueryRowContext(ctx, `
 		WITH evidence AS NOT MATERIALIZED (

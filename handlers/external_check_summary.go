@@ -24,7 +24,7 @@ func (h *APIHandler) GetExternalCheckSummary() gin.HandlerFunc {
 		excludeNative := !includeNative && h.isPublicGitHub()
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 		defer cancel()
-		summary, err := h.db.SummarizeExternalChecks(ctx, repositoryID, appID, excludeNative, time.Now().Add(-h.config.GetExternalCheckStaleThreshold()))
+		summary, err := h.db.CachedExternalCheckSummary(ctx, repositoryID, appID, excludeNative, h.config.GetExternalCheckStaleThreshold())
 		if err != nil {
 			logger.Logger.Error("Failed to summarize check observations", zap.Error(err))
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to summarize check observations"})

@@ -40,6 +40,7 @@ type DatabaseInterface interface {
 
 	// SummarizeExternalChecks counts retained check identities in the selected scope.
 	SummarizeExternalChecks(ctx context.Context, repositoryID, appID int64, excludeNative bool, cutoff time.Time) (ExternalCheckSummary, error)
+	CachedExternalCheckSummary(ctx context.Context, repositoryID, appID int64, excludeNative bool, maxAge time.Duration) (ExternalCheckSummary, error)
 
 	// GetExternalCheckHistory returns period-bounded observed completion statistics.
 	GetExternalCheckHistory(ctx context.Context, repositoryID, appID int64, excludeNative bool, from, until time.Time, bucket time.Duration) (ExternalCheckHistory, error)
@@ -96,6 +97,7 @@ type DBWrapper struct {
 	writeDB      *sql.DB
 	readDB       *sql.DB
 	checkOptions checkOptionsCache
+	checkSummary externalSummaryCache
 }
 
 // NewDBWrapper creates a new DBWrapper instance backed by separate write and

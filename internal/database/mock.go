@@ -225,3 +225,9 @@ func (m *MockDatabase) SummarizeReviewActivity(ctx context.Context, from, until 
 	summary, _ := args.Get(0).(ReviewActivitySummary)
 	return summary, args.Error(1)
 }
+
+func (m *MockDatabase) CachedExternalCheckSummary(ctx context.Context, repositoryID, appID int64, excludeNative bool, maxAge time.Duration) (ExternalCheckSummary, error) {
+	args := m.Called(ctx, repositoryID, appID, excludeNative, maxAge)
+	summary, _ := args.Get(0).(ExternalCheckSummary)
+	return summary, args.Error(1)
+}

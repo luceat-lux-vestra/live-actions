@@ -15,7 +15,7 @@ func TestExternalCheckSummaryAPI(t *testing.T) {
 	router, db, cfg := setupAPITest()
 	cfg.Vars.GitHubHost = "github.com"
 	router.GET("/api/external-checks/summary", NewAPIHandler(cfg, db).GetExternalCheckSummary())
-	db.On("SummarizeExternalChecks", mock.Anything, int64(12), int64(88), true, mock.Anything).
+	db.On("CachedExternalCheckSummary", mock.Anything, int64(12), int64(88), true, mock.Anything).
 		Return(database.ExternalCheckSummary{Running: 4}, nil).Once()
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/external-checks/summary?repository_id=12&app_id=88", nil))
@@ -26,7 +26,7 @@ func TestExternalCheckSummaryAPI(t *testing.T) {
 		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/external-checks/summary?"+query, nil))
 		require.Equal(t, http.StatusBadRequest, w.Code)
 	}
-	db.On("SummarizeExternalChecks", mock.Anything, int64(0), int64(0), false, mock.Anything).
+	db.On("CachedExternalCheckSummary", mock.Anything, int64(0), int64(0), false, mock.Anything).
 		Return(database.ExternalCheckSummary{}, errors.New("query failed")).Once()
 	w = httptest.NewRecorder()
 	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/external-checks/summary?include_native=true", nil))

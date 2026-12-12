@@ -44,6 +44,9 @@ func (db *DBWrapper) StoreCheckRunObservation(ctx context.Context, event models.
 		return false, fmt.Errorf("store check observation: %w", err)
 	}
 	count, err := result.RowsAffected()
+	if err == nil && count > 0 {
+		db.checkSummary.invalidate()
+	}
 	return count > 0, err
 }
 
