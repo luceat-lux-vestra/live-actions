@@ -190,3 +190,14 @@ func (m *MockDatabase) ListCommitStatusStates(ctx context.Context, filter models
 	states, _ := args.Get(0).([]models.CommitStatusState)
 	return states, args.Error(1)
 }
+
+func (m *MockDatabase) StoreReviewActivity(ctx context.Context, activity models.ReviewActivity, deliveryID string) (bool, error) {
+	args := m.Called(ctx, activity, deliveryID)
+	return args.Bool(0), args.Error(1)
+}
+
+func (m *MockDatabase) ListReviewActivity(ctx context.Context, beforeID int64, limit int) ([]models.ReviewActivity, error) {
+	args := m.Called(ctx, beforeID, limit)
+	result, _ := args.Get(0).([]models.ReviewActivity)
+	return result, args.Error(1)
+}

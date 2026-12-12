@@ -34,7 +34,7 @@ type ingestCall struct {
 	body       []byte
 }
 
-func (f *fakeIngester) Ingest(eventType, deliveryID string, body []byte) IngestResult {
+func (f *fakeIngester) Ingest(_ context.Context, eventType, deliveryID string, body []byte) IngestResult {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, ingestCall{eventType, deliveryID, append([]byte(nil), body...)})
@@ -273,4 +273,23 @@ func writeHookResponse(t *testing.T, w http.ResponseWriter, fallbackHost string)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func TestWSOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result IngestResult
+		want   string
+	}{
+		{"accepted", IngestResult{Status: http.StatusAccepted}, "accepted"},
+		{"queue saturation", IngestResult{Status: http.StatusServiceUnavailable, QueueFull: true}, "queue_full"},
+		{"persistence unavailable", IngestResult{Status: http.StatusServiceUnavailable}, "unavailable"},
+		{"invalid", IngestResult{Status: http.StatusBadRequest}, "rejected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := wsOutcome(tc.result); got != tc.want {
+				t.Errorf("wsOutcome(%+v) = %q, want %q", tc.result, got, tc.want)
+			}
+		})
+	}
 }

@@ -424,6 +424,10 @@ func (db *DBWrapper) CleanupOldData(ctx context.Context, retentionPeriod time.Du
 		return 0, 0, 0, fmt.Errorf("failed to delete old commit statuses: %w", err)
 	}
 
+	if _, err := tx.ExecContext(ctx, "DELETE FROM review_activity WHERE received_at_ms < ?", cutoff.UnixMilli()); err != nil {
+		return 0, 0, 0, fmt.Errorf("failed to delete old review activity: %w", err)
+	}
+
 	// Clean up old metrics snapshots
 	if _, err := tx.Exec("DELETE FROM metrics_snapshots WHERE timestamp < ?", cutoffTime); err != nil {
 		return 0, 0, 0, fmt.Errorf("failed to delete old metrics snapshots: %w", err)

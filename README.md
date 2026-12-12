@@ -136,6 +136,22 @@ This repairs workflow run records, not individual job records; runner
 metrics and the existing stale-job cleanup are unchanged. Existing run
 identity is run ID, so this does not redesign rerun-attempt tracking.
 
+## Review activity
+
+The Review activity tab records recognized standalone review commands and
+observed bot progress, published reviews, rate-limit notices and explicit failures from PR
+comments and submitted reviews. Subscribe to `issue_comment` and
+`pull_request_review` in addition to existing events. No extra API token or
+review bot modification is required. The view shows timestamped evidence,
+not an authoritative execution status: responses are not attributed to
+individual requests, review publication does not mean the code passed, and
+unrecognized provider messages remain unknown. Generic preparation and unmarked failure messages are
+shown with an unclassified provider and the actual bot actor. No historical backfill.
+Only classified metadata is retained in the review activity table, under
+the existing retention policy; comment bodies do not enter the spill queue.
+WebSocket ingestion distinguishes queue saturation (`ws_queue_full`) from other
+unavailability (`ws_unavailable`), including synchronous persistence failures.
+
 ## External Checks
 
 The External Checks page displays observed GitHub Check Runs and legacy commit

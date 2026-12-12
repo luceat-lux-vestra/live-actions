@@ -45,6 +45,10 @@ type DatabaseInterface interface {
 	StoreCommitStatusObservation(ctx context.Context, event models.CommitStatusEvent, deliveryID string, receivedAt time.Time) (bool, error)
 	ListCommitStatusStates(ctx context.Context, filter models.CommitStatusFilter) ([]models.CommitStatusState, error)
 
+	// Classified review activity
+	StoreReviewActivity(ctx context.Context, activity models.ReviewActivity, deliveryID string) (bool, error)
+	ListReviewActivity(ctx context.Context, beforeID int64, limit int) ([]models.ReviewActivity, error)
+
 	// Metrics Snapshots
 	InsertMetricsSnapshot(ctx context.Context, running, queued int) error
 	GetMetricsHistory(ctx context.Context, since time.Duration) ([]models.MetricsSnapshot, error)

@@ -51,7 +51,7 @@ func TestExternalChecksUpgradeExistingDatabase(t *testing.T) {
 
 	var versions int
 	require.NoError(t, r.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&versions))
-	require.Equal(t, 4, versions)
+	require.Equal(t, 5, versions)
 	db := NewDBWrapper(w, r)
 	ctx := context.Background()
 	running, queued, err := db.GetCurrentJobCounts(ctx)

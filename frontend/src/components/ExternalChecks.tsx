@@ -1,4 +1,5 @@
 import { useCallback, useState } from 'react'
+import { ReviewActivityPanel } from './ReviewActivityPanel'
 import { useQueuedRefresh } from '../hooks/useQueuedRefresh'
 import { getCheckRunOptions, getCheckRunStates, getCommitStatusStates } from '../api/client'
 import type { CheckRunOption, CheckRunOptions, CheckRunState, CheckRunStatesResponse, CommitStatusStatesResponse } from '../api/types'
@@ -302,14 +303,15 @@ function CommitStatuses({ ready, refreshSignal, connected }: LiveCheckProps) {
 }
 
 export function ExternalChecks(props: LiveCheckProps) {
-  const [source, setSource] = useState<'checks' | 'statuses'>('checks')
+  const [source, setSource] = useState<'checks' | 'statuses' | 'reviews'>('checks')
   return (
     <div className="space-y-4">
-      <div role="group" aria-label="Check source" className="flex flex-wrap gap-2">
+      <div role="group" aria-label="Activity source" className="flex flex-wrap gap-2">
         <button type="button" aria-pressed={source === 'checks'} className={buttonClass + (source === 'checks' ? ' bg-indigo-500/20' : '')} onClick={() => setSource('checks')}>Check runs</button>
         <button type="button" aria-pressed={source === 'statuses'} className={buttonClass + (source === 'statuses' ? ' bg-indigo-500/20' : '')} onClick={() => setSource('statuses')}>Commit statuses</button>
+        <button type="button" aria-pressed={source === 'reviews'} className={buttonClass + (source === 'reviews' ? ' bg-indigo-500/20' : '')} onClick={() => setSource('reviews')}>Review activity</button>
       </div>
-      {source === 'checks' ? <CheckRuns {...props} /> : <CommitStatuses {...props} />}
+      {source === 'checks' ? <CheckRuns {...props} /> : source === 'statuses' ? <CommitStatuses {...props} /> : <ReviewActivityPanel {...props} />}
     </div>
   )
 }

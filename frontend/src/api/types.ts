@@ -216,3 +216,22 @@ export interface CommitStatusStatesResponse {
   statuses: CommitStatusState[]
   next_before_id: number
 }
+
+export interface ReviewActivity {
+  id: number
+  repository: { id: number; full_name: string }
+  pr: number
+  provider: string
+  actor: string
+  kind: string
+  mode: string
+  event_type: string
+  source_id: number
+  occurred_at: string
+  received_at: string
+}
+
+export interface ReviewActivityResponse {
+  activity: ReviewActivity[]
+  next_before_id: number
+}
