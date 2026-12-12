@@ -144,14 +144,26 @@ func (db *DBWrapper) StoreWebhookEvents(ctx context.Context, events []*models.Or
 
 func (db *DBWrapper) GetPendingEventsGrouped(ctx context.Context, limit int) ([]*models.OrderedEvent, error) {
 	query := `
+        WITH deferred AS MATERIALIZED (
+            SELECT ordering_key, event_type, github_timestamp, status_priority, delivery_id
+            FROM webhook_events WHERE status = 'pending' AND retry_after_ms > ?
+        )
         SELECT delivery_id, event_type, sequence_id, github_timestamp, received_at, 
                processed_at, raw_payload, ordering_key, status_priority
         FROM webhook_events 
         WHERE status = 'pending' AND retry_after_ms <= ?
-        ORDER BY github_timestamp ASC, ordering_key ASC, status_priority ASC
+          AND (event_type NOT IN ('workflow_job', 'workflow_run') OR NOT EXISTS (
+              SELECT 1 FROM deferred earlier
+              WHERE earlier.ordering_key = webhook_events.ordering_key
+                AND earlier.event_type = webhook_events.event_type
+                AND (earlier.github_timestamp, earlier.status_priority, earlier.delivery_id)
+                    < (webhook_events.github_timestamp, webhook_events.status_priority, webhook_events.delivery_id)
+          ))
+        ORDER BY github_timestamp ASC, ordering_key ASC, status_priority ASC, delivery_id ASC
         LIMIT ?`
 
-	rows, err := db.readDB.QueryContext(ctx, query, time.Now().UnixMilli(), limit)
+	now := time.Now().UnixMilli()
+	rows, err := db.readDB.QueryContext(ctx, query, now, now, limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query pending events: %w", err)
 	}
@@ -203,14 +215,26 @@ func (db *DBWrapper) GetPendingEventsByAge(ctx context.Context, maxAge time.Dura
 	cutoff := time.Now().Add(-maxAge).Format(time.RFC3339Nano)
 
 	query := `
+        WITH deferred AS MATERIALIZED (
+            SELECT ordering_key, event_type, github_timestamp, status_priority, delivery_id
+            FROM webhook_events WHERE status = 'pending' AND retry_after_ms > ?
+        )
         SELECT delivery_id, event_type, sequence_id, github_timestamp, received_at, 
                processed_at, raw_payload, ordering_key, status_priority
         FROM webhook_events 
         WHERE status = 'pending' AND julianday(received_at) <= julianday(?) AND retry_after_ms <= ?
-        ORDER BY github_timestamp ASC, ordering_key ASC, status_priority ASC
+          AND (event_type NOT IN ('workflow_job', 'workflow_run') OR NOT EXISTS (
+              SELECT 1 FROM deferred earlier
+              WHERE earlier.ordering_key = webhook_events.ordering_key
+                AND earlier.event_type = webhook_events.event_type
+                AND (earlier.github_timestamp, earlier.status_priority, earlier.delivery_id)
+                    < (webhook_events.github_timestamp, webhook_events.status_priority, webhook_events.delivery_id)
+          ))
+        ORDER BY github_timestamp ASC, ordering_key ASC, status_priority ASC, delivery_id ASC
         LIMIT ?`
 
-	rows, err := db.readDB.QueryContext(ctx, query, cutoff, time.Now().UnixMilli(), limit)
+	now := time.Now().UnixMilli()
+	rows, err := db.readDB.QueryContext(ctx, query, now, cutoff, now, limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query pending events by age: %w", err)
 	}

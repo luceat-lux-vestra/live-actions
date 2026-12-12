@@ -68,6 +68,7 @@ func TestRunReconcilerRepairsOnlyConfirmedCompletion(t *testing.T) {
 		want int
 	}{
 		{"completed", 200, `{"id":41,"status":"completed","conclusion":"failure","updated_at":"2026-01-01T01:00:00Z","run_started_at":"2026-01-01T00:30:00Z"}`, 1},
+		{"invalid optional link", 200, `{"id":41,"status":"completed","conclusion":"failure","updated_at":"2026-01-01T01:00:00Z","run_started_at":"2026-01-01T00:30:00Z","html_url":"https://example.org/owner/repo/actions/runs/41"}`, 1},
 		{"active", 200, `{"id":41,"status":"in_progress"}`, 0},
 		{"missing", 404, "", 0},
 		{"rate limited", 429, "", 0},

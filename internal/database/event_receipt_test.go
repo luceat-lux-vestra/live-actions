@@ -38,3 +38,38 @@ func TestExternalChecksSpillPreservesReceiptTime(t *testing.T) {
 		}
 	}
 }
+
+func TestDeferredWorkflowReplayPreservesKeyOrder(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	receipt := time.Now().Add(-time.Hour)
+	for _, tc := range []struct {
+		id, key string
+		priority int
+	}{
+		{"queued", "job_1", 1},
+		{"completed", "job_1", 3},
+		{"unrelated", "job_2", 3},
+	} {
+		ev := &models.OrderedEvent{
+			Sequence: models.EventSequence{DeliveryID: tc.id, Timestamp: receipt, ReceivedAt: receipt},
+			EventType: "workflow_job", RawPayload: []byte("{}"), OrderingKey: tc.key, StatusPriority: tc.priority,
+		}
+		require.NoError(t, db.StoreWebhookEvent(ctx, ev))
+	}
+	require.NoError(t, db.DeferEventRetry(ctx, "queued", time.Now().Add(time.Hour)))
+	for _, read := range []func() ([]*models.OrderedEvent, error){
+		func() ([]*models.OrderedEvent, error) { return db.GetPendingEventsGrouped(ctx, 10) },
+		func() ([]*models.OrderedEvent, error) { return db.GetPendingEventsByAge(ctx, time.Minute, 10) },
+	} {
+		events, err := read()
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		require.Equal(t, "unrelated", events[0].Sequence.DeliveryID)
+	}
+	require.NoError(t, db.MarkEventProcessed(ctx, "queued"))
+	events, err := db.GetPendingEventsGrouped(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, events, 2)
+	require.Equal(t, "completed", events[0].Sequence.DeliveryID)
+}

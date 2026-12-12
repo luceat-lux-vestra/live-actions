@@ -102,8 +102,12 @@ func (h *WorkflowJobHandler) HandleEvent(eventData []byte, sequence *models.Even
 		zap.Time("event_timestamp", sequence.Timestamp),
 		zap.Time("received_at", sequence.ReceivedAt))
 
-	// Handle state transitions correctly
-	h.handleJobStatusTransition(previousJob.Status, event.WorkflowJob.Status, event.WorkflowJob)
+	// Metadata-only enrichment of an older event is not a lifecycle transition.
+	previousPriority, previousKnown := models.JobStatusPriority(previousJob.Status)
+	incomingPriority, _ := models.JobStatusPriority(event.WorkflowJob.Status)
+	if !models.IsTerminalJobStatus(previousJob.Status) && (!previousKnown || incomingPriority >= previousPriority) {
+		h.handleJobStatusTransition(previousJob.Status, event.WorkflowJob.Status, event.WorkflowJob)
+	}
 
 	logger.Logger.Debug("Event handled successfully", zap.String("event_type", h.GetEventType()))
 	return nil

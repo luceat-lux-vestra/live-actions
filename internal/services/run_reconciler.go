@@ -236,7 +236,10 @@ func (r *RunReconciler) reconcile(ctx context.Context, candidate database.RunRec
 	// checks used when constructing requests.
 	if run.HtmlUrl != "" {
 		if _, err := r.endpoint(database.RunReconciliationCandidate{ID: candidate.ID, HTMLURL: run.HtmlUrl}); err != nil {
-			return fmt.Errorf("invalid GitHub response run URL: %w", err)
+			// The authenticated response has already established completion
+			// for this run. Discard only the untrusted optional link.
+			logger.Logger.Warn("Ignoring invalid reconciliation response URL", zap.Int64("run_id", candidate.ID))
+			run.HtmlUrl = ""
 		}
 	}
 	changed, err := r.store.CompleteReconciledRun(ctx, candidate, run.WorkflowRun)

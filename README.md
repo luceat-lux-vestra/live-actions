@@ -48,6 +48,8 @@ Real-time monitoring for GitHub Actions workflows and runners. A single self-con
 
 ## Quick Start
 
+**Trusted operator UI:** The dashboard, read APIs, SSE and metrics are not authenticated by the application's origin/CSRF checks. For non-public repository data, keep these routes private or behind an authenticated reverse proxy; expose only the signature-validated webhook intake to GitHub. Do not publish the entire listener through a tunnel or a public Docker port. See [SECURITY.md](SECURITY.md).
+
 ### Option 1: Download Binary
 
 Download the latest release for your platform from the [Releases](https://github.com/gateixeira/live-actions/releases) page.
