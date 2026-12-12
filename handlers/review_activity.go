@@ -7,13 +7,32 @@ import (
 	"time"
 
 	"github.com/gateixeira/live-actions/models"
+	"github.com/gateixeira/live-actions/pkg/logger"
+	"github.com/gateixeira/live-actions/pkg/metrics"
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 )
 
 // Bounded synchronous persistence avoids retaining comment bodies in the spill queue.
-func (h *WebhookHandler) ingestReviewActivity(eventType, deliveryID string, data []byte) IngestResult {
+func (h *WebhookHandler) ingestReviewActivity(eventType, deliveryID string, data []byte) (result IngestResult) {
+	// The synchronous path bypasses the ordered queue by design, but must
+	// account for each classified delivery exactly once in the normal counter.
+	defer func() {
+		outcome := "rejected_invalid"
+		switch result.Status {
+		case http.StatusAccepted:
+			outcome = "accepted"
+		case http.StatusOK:
+			outcome = "ignored"
+		case http.StatusServiceUnavailable:
+			outcome = "rejected_persistence"
+		}
+		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, outcome).Inc()
+	}()
 	a, recognized, err := models.DecodeReviewActivity(eventType, data)
 	if err != nil {
+		logger.Logger.Warn("Invalid review activity", zap.String("event_type", eventType),
+			zap.String("delivery_id", deliveryID), zap.Error(err))
 		return IngestResult{Status: http.StatusBadRequest, Message: "Invalid review activity"}
 	}
 	if !recognized {
@@ -24,12 +43,15 @@ func (h *WebhookHandler) ingestReviewActivity(eventType, deliveryID string, data
 	defer cancel()
 	inserted, err := h.db.StoreReviewActivity(ctx, a, deliveryID)
 	if err != nil {
+		// Do not log payloads or database error strings that may contain data.
+		logger.Logger.Error("Review activity persistence failed", zap.String("event_type", eventType),
+			zap.String("delivery_id", deliveryID))
 		return IngestResult{Status: http.StatusServiceUnavailable, Message: "Review activity persistence failed; redelivery required"}
 	}
 	if inserted {
 		SendExternalChecksUpdate()
 	}
-	return IngestResult{Status: http.StatusAccepted, Message: "Review activity persisted"}
+	return IngestResult{Status: http.StatusAccepted, Message: "Review activity persisted", Persisted: true}
 }
 
 func (h *APIHandler) ListReviewActivity() gin.HandlerFunc {
