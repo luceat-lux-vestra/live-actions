@@ -11,6 +11,7 @@ import type {
   CheckRunQuery,
   CommitStatusQuery,
   CommitStatusStatesResponse,
+  ReviewActivityResponse,
 } from './types'
 
 // End-to-end budget for a JSON request, including CSRF recovery and body
@@ -236,4 +237,9 @@ export function getCommitStatusStates(query: CommitStatusQuery, signal?: AbortSi
     limit: '25',
   })
   return fetchJson('/api/commit-statuses?' + params.toString(), signal)
+}
+
+export function getReviewActivity(beforeId: string, signal?: AbortSignal): Promise<ReviewActivityResponse> {
+  const params = new URLSearchParams({ before_id: beforeId, limit: '25' })
+  return fetchJson('/api/review-activity?' + params.toString(), signal)
 }

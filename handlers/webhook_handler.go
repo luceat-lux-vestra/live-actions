@@ -161,6 +161,10 @@ func (h *WebhookHandler) Ingest(eventType, deliveryID string, body []byte) Inges
 		jsonData = []byte(decodedBody[len(prefix):])
 	}
 
+	if eventType == "issue_comment" || eventType == "pull_request_review" {
+		return h.ingestReviewActivity(eventType, deliveryID, jsonData)
+	}
+
 	var payload map[string]interface{}
 	if err := json.Unmarshal(jsonData, &payload); err != nil {
 		logger.Logger.Error("Failed to parse JSON payload",

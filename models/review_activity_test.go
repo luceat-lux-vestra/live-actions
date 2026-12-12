@@ -1,0 +1,47 @@
+package models
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+func TestDecodeReviewActivity(t *testing.T) {
+	for _, tc := range []struct {
+		name, action, actor, actorType, body, kind string
+	}{
+		{"request", "created", "owner", "User", "/review -i", "requested"},
+		{"ordinary mention", "created", "owner", "User", "Use @coderabbitai full review later", ""},
+		{"quota", "created", "owner", "User", "@coderabbitai rate limit", ""},
+		{"edited request", "edited", "owner", "User", "/review", ""},
+		{"persistent", "edited", "custom[bot]", "Bot", "## PR Reviewer Guide\n\n<!-- pr-agent:review:full -->", "review_published"},
+		{"failure", "created", "custom[bot]", "Bot", "Failed to review PR\n\n<!-- pr-agent:review:failure -->", "failure_reported"},
+		{"spoofed human", "created", "owner", "User", "## PR Reviewer Guide\n\n<!-- pr-agent:review:full -->", ""},
+		{"bot request", "created", "custom[bot]", "Bot", "/review", ""},
+		{"progress", "edited", "coderabbitai[bot]", "Bot", "<!-- coderabbit-ai-generated:v1 -->\n<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->", "progress_observed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user := map[string]string{"login": tc.actor, "type": tc.actorType}
+			payload, err := json.Marshal(map[string]any{
+				"action": tc.action, "sender": user,
+				"repository": map[string]any{"id": 1, "full_name": "owner/repo"},
+				"issue": map[string]any{"number": 2, "pull_request": map[string]any{}},
+				"comment": map[string]any{"id": 3, "user": user, "body": tc.body, "created_at": "2026-12-12T00:00:00Z", "updated_at": "2026-12-12T00:01:00Z"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, recognized, err := DecodeReviewActivity("issue_comment", payload)
+			if err != nil || recognized != (tc.kind != "") || a.Kind != tc.kind {
+				t.Fatalf("got %+v recognized=%v err=%v", a, recognized, err)
+			}
+		})
+	}
+}
+
+func TestDecodeSubmittedReview(t *testing.T) {
+	payload := []byte(`{"action":"submitted","sender":{"login":"coderabbitai[bot]","type":"Bot"},"repository":{"id":1,"full_name":"owner/repo"},"pull_request":{"number":2},"review":{"id":3,"user":{"login":"coderabbitai[bot]","type":"Bot"},"body":"<!-- coderabbit-ai-generated:v1 -->","submitted_at":"2026-12-12T00:00:00Z"}}`)
+	a, recognized, err := DecodeReviewActivity("pull_request_review", payload)
+	if err != nil || !recognized || a.Kind != "review_published" {
+		t.Fatalf("got %+v recognized=%v err=%v", a, recognized, err)
+	}
+}
