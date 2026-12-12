@@ -64,6 +64,8 @@ func TestSignedReviewActivityDelivery(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.Equal(t, "requested", rows[0].Kind)
+	require.Equal(t, "Unclassified", rows[0].Provider)
+	require.Equal(t, "incremental", rows[0].Mode)
 
 	// A canceled HTTP request must not persist new observations.
 	ctx, cancel := context.WithCancel(context.Background())

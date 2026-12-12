@@ -88,9 +88,10 @@ func DecodeReviewActivity(eventType string, data []byte) (ReviewActivity, bool, 
 		case "@coderabbitai review":
 			a.Provider, a.Mode, a.Kind = "CodeRabbit", "incremental", "requested"
 		case "/review":
-			a.Provider, a.Mode, a.Kind = "PR-Agent", "unspecified", "requested"
+			// Shared commands are not proof of a specific provider.
+			a.Provider, a.Mode, a.Kind = "Unclassified", "unspecified", "requested"
 		case "/review -i":
-			a.Provider, a.Mode, a.Kind = "PR-Agent", "incremental", "requested"
+			a.Provider, a.Mode, a.Kind = "Unclassified", "incremental", "requested"
 		}
 	} else if m.User.Type == "Bot" && e.Sender.Type == "Bot" && e.Sender.Login == m.User.Login {
 		if m.User.Login == "coderabbitai[bot]" && strings.HasPrefix(body, "<!-- coderabbit-ai-generated:v1 -->") {

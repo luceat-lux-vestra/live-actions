@@ -10,7 +10,9 @@ func TestDecodeReviewActivity(t *testing.T) {
 	for _, tc := range []struct {
 		name, action, actor, actorType, body, kind, provider, mode string
 	}{
-		{"request", "created", "owner", "User", "/review -i", "requested", "PR-Agent", "incremental"},
+		{"request", "created", "owner", "User", "/review -i", "requested", "Unclassified", "incremental"},
+		{"shared full command", "created", "owner", "User", "/review", "requested", "Unclassified", "unspecified"},
+		{"provider-specific command", "created", "owner", "User", "@coderabbitai full review", "requested", "CodeRabbit", "full"},
 		{"ordinary mention", "created", "owner", "User", "Use @coderabbitai full review later", "", "", ""},
 		{"quota", "created", "owner", "User", "@coderabbitai rate limit", "", "", ""},
 		{"edited request", "edited", "owner", "User", "/review", "", "", ""},

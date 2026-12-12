@@ -51,7 +51,7 @@ func TestExternalChecksUpgradeExistingDatabase(t *testing.T) {
 
 	var versions int
 	require.NoError(t, r.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&versions))
-	require.Equal(t, 10, versions)
+	require.Equal(t, 11, versions)
 	var legacyAttempt int64
 	require.NoError(t, r.QueryRow("SELECT run_attempt FROM workflow_runs WHERE id = 1").Scan(&legacyAttempt))
 	require.Zero(t, legacyAttempt)
@@ -88,4 +88,44 @@ func TestExternalChecksUpgradeExistingDatabase(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, running)
 	require.Zero(t, queued)
+}
+
+func TestSharedReviewCommandMigration(t *testing.T) {
+	logger.InitLogger("error")
+	w, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "review-upgrade.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = w.Close() })
+	schema, err := migrationsFS.ReadFile("migrations/000005_review_activity.up.sql")
+	require.NoError(t, err)
+	_, err = w.Exec(string(schema))
+	require.NoError(t, err)
+	for _, row := range []struct {
+		id int
+		provider, kind, mode string
+	}{
+		{1, "PR-Agent", "requested", "incremental"},
+		{2, "PR-Agent", "requested", "unspecified"},
+		{3, "PR-Agent", "review_published", "incremental"},
+		{4, "CodeRabbit", "requested", "full"},
+	} {
+		_, err := w.Exec(`INSERT INTO review_activity
+			(id, repository_id, repository_name, pr_number, provider, actor, kind, mode,
+			 event_type, source_id, occurred_at_ms, received_at_ms, delivery_id)
+			VALUES (?, 1, 'owner/repo', 2, ?, 'actor', ?, ?, 'issue_comment', ?, 10, 20, ?)`,
+			row.id, row.provider, row.kind, row.mode, row.id, row.id)
+		require.NoError(t, err)
+	}
+	migration, err := migrationsFS.ReadFile("migrations/000011_shared_review_commands.up.sql")
+	require.NoError(t, err)
+	_, err = w.Exec(string(migration))
+	require.NoError(t, err)
+	for i, want := range []string{"Unclassified", "Unclassified", "PR-Agent", "CodeRabbit"} {
+		var provider string
+		var sourceID, occurred, received int
+		require.NoError(t, w.QueryRow("SELECT provider, source_id, occurred_at_ms, received_at_ms FROM review_activity WHERE id = ?", i+1).Scan(&provider, &sourceID, &occurred, &received))
+		require.Equal(t, want, provider)
+		require.Equal(t, i+1, sourceID)
+		require.Equal(t, 10, occurred)
+		require.Equal(t, 20, received)
+	}
 }

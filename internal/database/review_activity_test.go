@@ -15,7 +15,7 @@ func TestReviewActivityRetentionAndPagination(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	a := models.ReviewActivity{
 		Repository: models.CheckRepository{ID: 1, FullName: "owner/repo"},
-		PR: 2, Provider: "PR-Agent", Actor: "owner", Kind: "requested",
+		PR: 2, Provider: "Unclassified", Actor: "owner", Kind: "requested",
 		EventType: "issue_comment", SourceID: 3, OccurredAt: now, ReceivedAt: now,
 	}
 	ok, err := db.StoreReviewActivity(ctx, a, "first")
