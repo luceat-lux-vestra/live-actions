@@ -49,7 +49,7 @@ func (h *WebhookHandler) ingestReviewActivity(parent context.Context, eventType,
 		return IngestResult{Status: http.StatusServiceUnavailable, Message: "Review activity persistence failed; redelivery required"}
 	}
 	if inserted {
-		SendExternalChecksUpdate()
+		SendReviewActivityUpdate()
 	}
 	return IngestResult{Status: http.StatusAccepted, Message: "Review activity persisted", Persisted: true}
 }

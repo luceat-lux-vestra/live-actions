@@ -49,6 +49,23 @@ describe('ExternalChecks', () => {
     vi.resetAllMocks()
   })
 
+  it('does not refresh check data when another evidence stream changes', async () => {
+    const { rerender } = render(<ExternalChecks ready connected refreshSignal={0} statusRefreshSignal={0} reviewRefreshSignal={0} />)
+    expect(await screen.findByText('Quality Gate')).toBeInTheDocument()
+    rerender(<ExternalChecks ready connected refreshSignal={0} statusRefreshSignal={1} reviewRefreshSignal={1} />)
+    expect(getCheckRunStates).toHaveBeenCalledTimes(1)
+    expect(getExternalCheckSummary).toHaveBeenCalledTimes(1)
+    rerender(<ExternalChecks ready connected refreshSignal={1} statusRefreshSignal={1} reviewRefreshSignal={1} />)
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(getExternalCheckSummary).toHaveBeenCalledTimes(2))
+    fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    expect(await screen.findByText('custom/quality')).toBeInTheDocument()
+    rerender(<ExternalChecks ready connected refreshSignal={2} statusRefreshSignal={1} reviewRefreshSignal={2} />)
+    expect(getCommitStatusStates).toHaveBeenCalledTimes(1)
+    rerender(<ExternalChecks ready connected refreshSignal={2} statusRefreshSignal={2} reviewRefreshSignal={2} />)
+    await waitFor(() => expect(getCommitStatusStates).toHaveBeenCalledTimes(2))
+  })
+
   it('shows summary counts for the full scope and keeps them independent of pagination', async () => {
     render(<ExternalChecks ready refreshSignal={0} connected />)
     expect(await screen.findByText('120')).toBeInTheDocument()

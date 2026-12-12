@@ -77,6 +77,10 @@ export default function App() {
   const workflowRefreshTickRef = useRef(0)
   const [checkRefresh, bumpCheckRefresh] = useThrottledLive(0)
   const checkRefreshTickRef = useRef(0)
+  const [statusRefresh, bumpStatusRefresh] = useThrottledLive(0)
+  const statusRefreshTickRef = useRef(0)
+  const [reviewRefresh, bumpReviewRefresh] = useThrottledLive(0)
+  const reviewRefreshTickRef = useRef(0)
 
   useEffect(() => {
     initCsrf().then(() => setReady(true))
@@ -123,6 +127,14 @@ export default function App() {
     onExternalChecksUpdate: () => {
       checkRefreshTickRef.current += 1
       bumpCheckRefresh(checkRefreshTickRef.current)
+    },
+    onCommitStatusesUpdate: () => {
+      statusRefreshTickRef.current += 1
+      bumpStatusRefresh(statusRefreshTickRef.current)
+    },
+    onReviewActivityUpdate: () => {
+      reviewRefreshTickRef.current += 1
+      bumpReviewRefresh(reviewRefreshTickRef.current)
     },
     onWorkflowUpdate: () => {
       workflowRefreshTickRef.current += 1
@@ -316,7 +328,7 @@ export default function App() {
           )}
 
           {activePage === 'external-checks' && (
-            <ExternalChecks ready={ready} refreshSignal={checkRefresh} connected={connected} />
+            <ExternalChecks ready={ready} refreshSignal={checkRefresh} statusRefreshSignal={statusRefresh} reviewRefreshSignal={reviewRefresh} connected={connected} />
           )}
 
           {activePage === 'labels' && (

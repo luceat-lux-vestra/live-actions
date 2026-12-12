@@ -363,7 +363,7 @@ function CommitStatuses({ ready, refreshSignal, connected }: LiveCheckProps) {
   )
 }
 
-export function ExternalChecks(props: LiveCheckProps) {
+export function ExternalChecks(props: LiveCheckProps & { statusRefreshSignal?: number; reviewRefreshSignal?: number }) {
   const [source, setSource] = useState<'checks' | 'statuses' | 'reviews'>('checks')
   return (
     <div className="space-y-4">
@@ -372,7 +372,7 @@ export function ExternalChecks(props: LiveCheckProps) {
         <button type="button" aria-pressed={source === 'statuses'} className={buttonClass + (source === 'statuses' ? ' bg-indigo-500/20' : '')} onClick={() => setSource('statuses')}>Commit statuses</button>
         <button type="button" aria-pressed={source === 'reviews'} className={buttonClass + (source === 'reviews' ? ' bg-indigo-500/20' : '')} onClick={() => setSource('reviews')}>Review activity</button>
       </div>
-      {source === 'checks' ? <CheckRuns {...props} /> : source === 'statuses' ? <CommitStatuses {...props} /> : <ReviewActivityPanel {...props} />}
+      {source === 'checks' ? <CheckRuns {...props} /> : source === 'statuses' ? <CommitStatuses {...props} refreshSignal={props.statusRefreshSignal ?? props.refreshSignal} /> : <ReviewActivityPanel {...props} refreshSignal={props.reviewRefreshSignal ?? props.refreshSignal} />}
     </div>
   )
 }
