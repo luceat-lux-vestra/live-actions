@@ -72,8 +72,8 @@ type DatabaseInterface interface {
 // run concurrently with the (single) writer instead of being serialized
 // behind it.
 type DBWrapper struct {
-	writeDB *sql.DB
-	readDB  *sql.DB
+	writeDB      *sql.DB
+	readDB       *sql.DB
 	checkOptions checkOptionsCache
 }
 

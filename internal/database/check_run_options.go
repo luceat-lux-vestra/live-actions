@@ -11,24 +11,24 @@ import (
 )
 
 const (
-	checkOptionLimit = 500
-	checkOptionsTTL = 30 * time.Second
+	checkOptionLimit         = 500
+	checkOptionsTTL          = 30 * time.Second
 	checkOptionsQueryTimeout = 10 * time.Second
 )
 
 // One cache per database wrapper, shared by both views and all HTTP clients.
 // Results are immutable internally; callers receive independent slice copies.
 type checkOptionsCache struct {
-	mu sync.Mutex
-	value models.CheckRunOptions
+	mu      sync.Mutex
+	value   models.CheckRunOptions
 	expires time.Time
-	flight *checkOptionsFlight
+	flight  *checkOptionsFlight
 }
 
 type checkOptionsFlight struct {
-	done chan struct{}
+	done  chan struct{}
 	value models.CheckRunOptions
-	err error
+	err   error
 }
 
 func cloneCheckOptions(value models.CheckRunOptions) models.CheckRunOptions {
