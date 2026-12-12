@@ -1,4 +1,5 @@
 import { useCallback, useState } from 'react'
+import { CommitStatusOverview } from './ExternalEvidenceOverview'
 import { ExternalActivityChart } from './ExternalActivityChart'
 import { ReviewActivityPanel } from './ReviewActivityPanel'
 import { useQueuedRefresh } from '../hooks/useQueuedRefresh'
@@ -312,6 +313,7 @@ function CommitStatuses({ ready, refreshSignal, connected }: LiveCheckProps) {
           setRepositoryId('0'); setContextInput(''); setContextName(''); setStateInput(''); setStateFilter(''); setCursors(['0'])
         }}>Clear filters</button>
       </form>
+      <CommitStatusOverview ready={ready} refreshSignal={refreshSignal} connected={connected} repositoryId={repositoryId} contextName={contextName} />
       {optionsUnavailable && <p role="status" className="text-xs text-amber-400">Filter choices could not be refreshed. Previously loaded choices remain available.</p>}
       {options.truncated && <p role="status" className="text-xs text-amber-400">Filter choices are limited to 500 per category.</p>}
       {!current && <p role="status" className="text-sm text-gray-400">Loading commit statuses…</p>}

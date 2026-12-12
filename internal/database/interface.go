@@ -51,6 +51,9 @@ type DatabaseInterface interface {
 	StoreCommitStatusObservation(ctx context.Context, event models.CommitStatusEvent, deliveryID string, receivedAt time.Time) (bool, error)
 	ListCommitStatusStates(ctx context.Context, filter models.CommitStatusFilter) ([]models.CommitStatusState, error)
 
+	SummarizeCommitStatuses(ctx context.Context, repositoryID int64, contextName string, cutoff time.Time) (CommitStatusSummary, error)
+	SummarizeReviewActivity(ctx context.Context, from, until time.Time) (ReviewActivitySummary, error)
+
 	// Classified review activity
 	StoreReviewActivity(ctx context.Context, activity models.ReviewActivity, deliveryID string) (bool, error)
 	ListReviewActivity(ctx context.Context, beforeID int64, limit int) ([]models.ReviewActivity, error)

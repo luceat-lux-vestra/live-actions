@@ -213,3 +213,15 @@ func (m *MockDatabase) GetExternalCheckHistory(ctx context.Context, repositoryID
 	history, _ := args.Get(0).(ExternalCheckHistory)
 	return history, args.Error(1)
 }
+
+func (m *MockDatabase) SummarizeCommitStatuses(ctx context.Context, repositoryID int64, contextName string, cutoff time.Time) (CommitStatusSummary, error) {
+	args := m.Called(ctx, repositoryID, contextName, cutoff)
+	summary, _ := args.Get(0).(CommitStatusSummary)
+	return summary, args.Error(1)
+}
+
+func (m *MockDatabase) SummarizeReviewActivity(ctx context.Context, from, until time.Time) (ReviewActivitySummary, error) {
+	args := m.Called(ctx, from, until)
+	summary, _ := args.Get(0).(ReviewActivitySummary)
+	return summary, args.Error(1)
+}

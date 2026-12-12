@@ -76,3 +76,17 @@ index without rewriting deployed data. The query still resolves each candidate
 against all observations of that identity, so a later reopen is not counted as
 a current completed identity. The period chart is retrospective observed evidence,
 not a complete provider execution log; retention and delivery gaps limit coverage.
+
+## Legacy status and review evidence overview
+Legacy status counts select the latest publication of each repository/SHA/context
+stream, independently of history pagination and state filters. Pending is not
+running; old pending publications are stale according to EXTERNAL_CHECK_STALE_HOURS.
+Terminal native states remain separate. No check-run counts are added to these totals.
+
+Review overview counts classified observations received for a rolling 24-hour
+native occurrence window. Its bounded latest-signal preview groups by repository,
+PR, classified provider and actor; it is evidence, not correlated executions.
+Generic preparation messages remain Unclassified and show their actual bot actor.
+Multiple requests, edited progress messages and publications can refer to the
+same execution; no counts are interpreted as currently running or matched.
+The preview does not claim authoritative status, and source history remains available.

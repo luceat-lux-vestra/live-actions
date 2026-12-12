@@ -159,6 +159,8 @@ unavailability (`ws_unavailable`), including synchronous persistence failures.
 
 ## External Dashboard
 
+Commit statuses have separate latest-publication counters (including stale pending). Review activity shows a rolling 24-hour evidence count and latest observed signals by repository, PR, provider classification and actor. Neither is a verified execution count or added to check-run totals.
+
 The External Activity chart shows observed check completions and native failure conclusions over a selectable period (1h, 1d, 1w, 30d). Average timestamp duration is calculated only from valid non-skipped start/end pairs, with sample counts. Missing timestamps and webhook history are not reconstructed. The chart does not represent provider runner demand or concurrent executions.
 
 The Check overview counts retained check identities across the selected repository and app, independently of table pagination. Observed running and pending counts are not verified provider execution counts. Aged nonterminal observations are marked stale using the independent `EXTERNAL_CHECK_STALE_HOURS` setting (default 24). Unknown or ambiguous nonterminal observations are excluded from running. Commit statuses and review activity remain separate evidence views; they are not added to these counts.

@@ -274,3 +274,24 @@ export interface ExternalCheckHistory {
   avg_duration_seconds: number | null
   points: ExternalCheckHistoryPoint[]
 }
+
+export interface CommitStatusSummary {
+  pending: number
+  stale: number
+  success: number
+  failure: number
+  error: number
+  unknown: number
+}
+
+export interface ReviewActivitySummary {
+  from: string
+  until: string
+  requested: number
+  progress_observed: number
+  review_published: number
+  rate_limit_observed: number
+  failure_reported: number
+  other: number
+  latest: ReviewActivity[]
+}

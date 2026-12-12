@@ -1,4 +1,5 @@
 import { useCallback, useState } from 'react'
+import { ReviewEvidenceOverview } from './ExternalEvidenceOverview'
 import { getReviewActivity } from '../api/client'
 import type { ReviewActivityResponse } from '../api/types'
 import { useQueuedRefresh } from '../hooks/useQueuedRefresh'
@@ -23,6 +24,7 @@ export function ReviewActivityPanel({ ready, refreshSignal, connected }: { ready
   return (
     <section className="space-y-4">
       <p className="text-sm text-gray-400">Observed review requests and bot responses, most recently stored first. A response is not matched to an individual request; publication does not imply code approval. Missing events remain unknown.</p>
+      <ReviewEvidenceOverview ready={ready} refreshSignal={refreshSignal} connected={connected} />
       {!current && <p role="status">Loading review activity…</p>}
       {current?.error && <p role="alert">{current.data ? 'Could not refresh review activity. Showing previously loaded data.' : 'Could not load review activity.'} <button type="button" className={buttonClass} onClick={() => setRetry(n => n + 1)}>Retry</button></p>}
       {current?.data && <>

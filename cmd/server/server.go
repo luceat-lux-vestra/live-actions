@@ -144,6 +144,8 @@ func SetupAndRun(staticFS embed.FS) {
 	r.GET("/api/csrf", apiHandler.GetCSRFToken())
 	r.GET("/api/workflow-runs", handlers.ValidateOrigin(), apiHandler.GetWorkflowRuns())
 	r.GET("/api/external-checks", handlers.ValidateOrigin(), apiHandler.ListCheckRunStates())
+	r.GET("/api/review-activity/summary", handlers.ValidateOrigin(), apiHandler.GetReviewActivitySummary())
+	r.GET("/api/commit-statuses/summary", handlers.ValidateOrigin(), apiHandler.GetCommitStatusSummary())
 	r.GET("/api/review-activity", handlers.ValidateOrigin(), apiHandler.ListReviewActivity())
 	r.GET("/api/commit-statuses", handlers.ValidateOrigin(), apiHandler.ListCommitStatusStates())
 	r.GET("/api/external-checks/summary", handlers.ValidateOrigin(), apiHandler.GetExternalCheckSummary())

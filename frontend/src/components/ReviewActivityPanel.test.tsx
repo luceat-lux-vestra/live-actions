@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { ReviewActivityPanel } from './ReviewActivityPanel'
 
 const { getReviewActivity } = vi.hoisted(() => ({ getReviewActivity: vi.fn() }))
+vi.mock('./ExternalEvidenceOverview', () => ({ ReviewEvidenceOverview: () => null }))
 vi.mock('../api/client', () => ({ getReviewActivity }))
 
 describe('ReviewActivityPanel', () => {
