@@ -66,45 +66,40 @@ func (c *externalSummaryCache) invalidate() {
 }
 
 func (c *externalSummaryCache) get(ctx context.Context, key externalSummaryKey, load func(context.Context) (ExternalCheckSummary, error)) (ExternalCheckSummary, error) {
-	for {
+	if err := ctx.Err(); err != nil {
+		return ExternalCheckSummary{}, err
+	}
+	c.mu.Lock()
+	if entry, ok := c.entries[key]; ok && time.Now().Before(entry.expires) {
+		c.mu.Unlock()
+		return cloneExternalSummary(entry.value), nil
+	}
+	flightKey := externalSummaryFlightKey{scope: key, generation: c.generation}
+	flight := c.flights[flightKey]
+	if flight == nil {
+		if len(c.flights) >= externalSummaryMaxFlights {
+			c.mu.Unlock()
+			return ExternalCheckSummary{}, fmt.Errorf("external summary query capacity reached")
+		}
+		if c.flights == nil {
+			c.flights = make(map[externalSummaryFlightKey]*externalSummaryFlight)
+		}
+		flight = &externalSummaryFlight{done: make(chan struct{})}
+		c.flights[flightKey] = flight
+		go c.refresh(flightKey, flight, load)
+	}
+	c.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return ExternalCheckSummary{}, ctx.Err()
+	case <-flight.done:
 		if err := ctx.Err(); err != nil {
 			return ExternalCheckSummary{}, err
 		}
-		c.mu.Lock()
-		if entry, ok := c.entries[key]; ok && time.Now().Before(entry.expires) {
-			c.mu.Unlock()
-			return cloneExternalSummary(entry.value), nil
-		}
-		flightKey := externalSummaryFlightKey{scope: key, generation: c.generation}
-		flight := c.flights[flightKey]
-		if flight == nil {
-			if len(c.flights) >= externalSummaryMaxFlights {
-				c.mu.Unlock()
-				return ExternalCheckSummary{}, fmt.Errorf("external summary query capacity reached")
-			}
-			if c.flights == nil {
-				c.flights = make(map[externalSummaryFlightKey]*externalSummaryFlight)
-			}
-			flight = &externalSummaryFlight{done: make(chan struct{})}
-			c.flights[flightKey] = flight
-			go c.refresh(flightKey, flight, load)
-		}
-		c.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ExternalCheckSummary{}, ctx.Err()
-		case <-flight.done:
-			if err := ctx.Err(); err != nil {
-				return ExternalCheckSummary{}, err
-			}
-			c.mu.Lock()
-			current := c.generation == flightKey.generation
-			c.mu.Unlock()
-			if !current && flight.err == nil {
-				continue
-			}
-			return cloneExternalSummary(flight.value), flight.err
-		}
+		// The completed query is a valid snapshot for its existing waiters.
+		// refresh independently prevents invalidated snapshots from entering
+		// the cache; do not require ingestion to pause before answering.
+		return cloneExternalSummary(flight.value), flight.err
 	}
 }
 

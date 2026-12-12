@@ -67,3 +67,31 @@ func TestExternalSummaryCacheCoalescesAndDoesNotCacheFailures(t *testing.T) {
 	})
 	require.NoError(t, err)
 }
+
+func TestExternalSummaryCacheReturnsInvalidatedFlightWithoutCaching(t *testing.T) {
+	var c externalSummaryCache
+	var calls atomic.Int64
+	key := externalSummaryKey{maxAge: time.Hour}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	first, err := c.get(ctx, key, func(context.Context) (ExternalCheckSummary, error) {
+		n := calls.Add(1)
+		// Simulate an insert during every successful query. The old retry
+		// loop could never return a snapshot under these conditions.
+		c.invalidate()
+		return ExternalCheckSummary{Running: n}, nil
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, first.Running)
+	require.EqualValues(t, 1, calls.Load())
+	load := func(context.Context) (ExternalCheckSummary, error) {
+		return ExternalCheckSummary{Running: calls.Add(1)}, nil
+	}
+	second, err := c.get(ctx, key, load)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, second.Running)
+	third, err := c.get(ctx, key, load)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, third.Running)
+	require.EqualValues(t, 2, calls.Load())
+}
