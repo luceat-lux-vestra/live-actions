@@ -339,3 +339,27 @@ func TestLegacyTerminalRunEnrichesOnlyMatchingAttemptEvidence(t *testing.T) {
 	require.EqualValues(t, 1, runs[0].RunAttempt)
 	require.Equal(t, "failure", runs[0].Conclusion)
 }
+
+func TestQueuedFilterKeepsUnknownAndNewerAttemptEvidence(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for i, attempt := range []int64{0, 1, 2, 3} {
+		id := int64(i + 1)
+		run := newRun(id, models.JobStatusInProgress)
+		run.RunAttempt, run.UpdatedAt = 2, now
+		_, err := db.AddOrUpdateRun(ctx, run, now)
+		require.NoError(t, err)
+		job := newJob(id, models.JobStatusQueued)
+		job.RunID, job.RunAttempt = id, attempt
+		_, err = db.AddOrUpdateJob(ctx, job, now)
+		require.NoError(t, err)
+	}
+	runs, total, err := db.GetWorkflowRunsPaginated(ctx, 1, 10, "", "queued")
+	require.NoError(t, err)
+	require.Equal(t, 3, total)
+	require.Len(t, runs, 3)
+	for _, run := range runs {
+		require.NotEqualValues(t, 2, run.ID)
+	}
+}

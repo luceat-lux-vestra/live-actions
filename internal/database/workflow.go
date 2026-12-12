@@ -269,7 +269,7 @@ func (db *DBWrapper) GetWorkflowRunsPaginated(ctx context.Context, page int, lim
 			args = append(args, status)
 		case "queued", "stale":
 			// Job-level statuses: find runs that have at least one job with this status
-			where += " AND EXISTS (SELECT 1 FROM workflow_jobs WHERE workflow_jobs.run_id = workflow_runs.id AND workflow_jobs.status = ? AND (workflow_runs.run_attempt = 0 OR workflow_jobs.run_attempt = workflow_runs.run_attempt))"
+			where += " AND EXISTS (SELECT 1 FROM workflow_jobs WHERE workflow_jobs.run_id = workflow_runs.id AND workflow_jobs.status = ? AND (workflow_jobs.run_attempt = 0 OR workflow_jobs.run_attempt >= workflow_runs.run_attempt))"
 			args = append(args, status)
 		}
 	}
@@ -442,7 +442,8 @@ func (db *DBWrapper) CleanupOldData(ctx context.Context, retentionPeriod time.Du
 		DELETE FROM workflow_runs
 		WHERE julianday(created_at) < julianday(?)
 		  AND (updated_at IS NULL OR updated_at = '' OR julianday(updated_at) < julianday(?))
-		  AND (run_started_at IS NULL OR run_started_at = '' OR julianday(run_started_at) < julianday(?))`,
+		  AND (run_started_at IS NULL OR run_started_at = '' OR julianday(run_started_at) < julianday(?))
+		  AND NOT EXISTS (SELECT 1 FROM workflow_jobs WHERE workflow_jobs.run_id = workflow_runs.id)`,
 		cutoffTime, cutoffTime, cutoffTime)
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("failed to delete old workflow runs: %w", err)

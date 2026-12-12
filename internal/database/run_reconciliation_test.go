@@ -276,7 +276,7 @@ func TestCleanupPreservesRecentlyFinishedJobs(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	old := now.Add(-48 * time.Hour)
 	run := newRun(41, models.JobStatusCompleted)
-	run.CreatedAt, run.UpdatedAt, run.RunStartedAt = old, now, old
+	run.CreatedAt, run.UpdatedAt, run.RunStartedAt = old, old, old
 	_, err := db.AddOrUpdateRun(ctx, run, now)
 	require.NoError(t, err)
 	for _, id := range []int64{1, 2} {
@@ -294,4 +294,8 @@ func TestCleanupPreservesRecentlyFinishedJobs(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, jobs, 1)
 	require.EqualValues(t, 1, jobs[0].ID)
+	runs, _, err := db.GetWorkflowRunsPaginated(ctx, 1, 10, "", "")
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.EqualValues(t, 41, runs[0].ID)
 }
