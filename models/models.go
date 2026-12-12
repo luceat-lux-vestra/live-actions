@@ -30,6 +30,7 @@ type WorkflowRunEvent struct {
 }
 
 type WorkflowJob struct {
+	RunAttempt  int64     `json:"run_attempt,omitempty"`
 	ID          int64     `json:"id" binding:"required"`
 	Name        string    `json:"name" binding:"required"`
 	Status      JobStatus `json:"status" binding:"required"`

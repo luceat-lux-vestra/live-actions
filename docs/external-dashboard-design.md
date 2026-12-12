@@ -92,3 +92,5 @@ same execution; no counts are interpreted as currently running or matched.
 The preview does not claim authoritative status, and source history remains available.
 
 Migration 8 adds indexes for review native occurrence time, normalized workflow/job creation retention predicates, and check representative ordering. Completion-history candidate selection now applies scope predicates before identity lookups and rechecks them against the chosen representative; the query returns only required scalar fields rather than decoding every full snapshot. Exact native timestamp arithmetic remains in Go. The query is still proportional to the selected completion population and requires load testing on S10.
+
+Workflow jobs retain native attempt metadata via additive migration 9. Legacy rows stay unknown until matching evidence arrives. The job table displays all retained jobs with explicit earlier/current/newer/unknown attempt labels, preserving evidence from partial reruns instead of silently hiding earlier successful jobs. Queued/stale run filters use the matching known attempt when available. Runner demand and historical job analytics remain job-based.

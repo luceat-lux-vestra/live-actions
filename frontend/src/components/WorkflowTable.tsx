@@ -45,7 +45,7 @@ function relativeTime(dateStr: string): string {
   return `${days}d ago`
 }
 
-function JobRow({ job }: { job: WorkflowJob }) {
+function JobRow({ job, currentAttempt }: { job: WorkflowJob; currentAttempt?: number }) {
   return (
     <tr className="border-t border-gray-800/50 hover:bg-gray-800/30">
       <td className="py-2 pl-10 pr-3 text-sm">
@@ -62,6 +62,12 @@ function JobRow({ job }: { job: WorkflowJob }) {
         ) : (
           <span className="text-gray-300">{truncate(job.name)}</span>
         )}
+      </td>
+      <td className="py-2 px-3 text-xs text-gray-400">
+        {job.run_attempt ? 'Attempt ' + job.run_attempt : 'Unknown attempt'}
+        {!!currentAttempt && !!job.run_attempt && job.run_attempt < currentAttempt && <div>Earlier attempt</div>}
+        {!!currentAttempt && job.run_attempt === currentAttempt && <div>Current attempt</div>}
+        {!!currentAttempt && !!job.run_attempt && job.run_attempt > currentAttempt && <div>Newer job evidence</div>}
       </td>
       <td className="py-2 px-3">
         <StatusBadge status={job.status} conclusion={job.conclusion} />
@@ -97,7 +103,7 @@ function RunRow({ run, refresh }: { run: WorkflowRun; refresh: number }) {
       .then((r) => setJobs(r.workflow_jobs ?? []))
       .catch((err) => { console.error('Failed to load jobs', err); setJobs([]) })
       .finally(() => setLoading(false))
-  }, [expanded, run.id, refresh])
+  }, [expanded, run.id, run.run_attempt, refresh])
 
   return (
     <>
@@ -119,6 +125,7 @@ function RunRow({ run, refresh }: { run: WorkflowRun; refresh: number }) {
             #{run.id}
             <ExternalLink className="h-3 w-3" />
           </a>
+          {!!run.run_attempt && <div className="text-xs text-gray-500">Attempt {run.run_attempt}</div>}
         </td>
         <td className="py-3 px-3 text-sm text-gray-200" title={run.name}>
           {truncate(run.name)}
@@ -155,6 +162,7 @@ function RunRow({ run, refresh }: { run: WorkflowRun; refresh: number }) {
                 <thead>
                   <tr className="text-xs text-gray-500">
                     <th className="py-2 pl-10 pr-3 text-left font-medium">Job</th>
+                    <th className="py-2 px-3 text-left font-medium">Attempt</th>
                     <th className="py-2 px-3 text-left font-medium">Status</th>
                     <th className="py-2 px-3 text-left font-medium">Runner</th>
                     <th className="py-2 px-3 text-left font-medium">Duration</th>
@@ -162,7 +170,7 @@ function RunRow({ run, refresh }: { run: WorkflowRun; refresh: number }) {
                 </thead>
                 <tbody>
                   {jobs.map((j) => (
-                    <JobRow key={j.id} job={j} />
+                    <JobRow key={j.id} job={j} currentAttempt={run.run_attempt} />
                   ))}
                 </tbody>
               </table>

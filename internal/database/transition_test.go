@@ -268,3 +268,74 @@ func TestLegacyTerminalRunRequiresNewerRerunEvidence(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, changed)
 }
+
+func TestWorkflowJobAttemptEvidence(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	run := newRun(10, models.JobStatusInProgress)
+	run.RunAttempt, run.UpdatedAt = 2, now
+	_, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	job := newJob(1, models.JobStatusCompleted)
+	job.RunID, job.RunAttempt, job.Conclusion = 10, 1, "failure"
+	_, err = db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	job.ID, job.RunAttempt, job.Status, job.Conclusion = 2, 2, models.JobStatusQueued, ""
+	_, err = db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	job.RunAttempt, job.Status = 0, models.JobStatusInProgress
+	_, err = db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	got, err := db.GetWorkflowJobByID(ctx, 2)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, got.RunAttempt)
+	job.RunAttempt, job.Status = 1, models.JobStatusCompleted
+	changed, err := db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	require.False(t, changed)
+	jobs, err := db.GetWorkflowJobsByRunID(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, jobs, 2)
+	require.EqualValues(t, 2, jobs[0].RunAttempt)
+	require.EqualValues(t, 1, jobs[1].RunAttempt)
+
+	job.ID, job.RunAttempt, job.Conclusion = 3, 0, "success"
+	_, err = db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	job.RunAttempt = 2
+	changed, err = db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+	got, err = db.GetWorkflowJobByID(ctx, 3)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, got.RunAttempt)
+}
+
+func TestLegacyTerminalRunEnrichesOnlyMatchingAttemptEvidence(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	run := newRun(1, models.JobStatusCompleted)
+	run.UpdatedAt, run.Conclusion = now, "failure"
+	_, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	replay := run
+	replay.RunAttempt, replay.Conclusion = 1, "success"
+	changed, err := db.AddOrUpdateRun(ctx, replay, now)
+	require.NoError(t, err)
+	require.False(t, changed)
+	replay.Conclusion, replay.UpdatedAt = "failure", now.Add(time.Second)
+	changed, err = db.AddOrUpdateRun(ctx, replay, now)
+	require.NoError(t, err)
+	require.False(t, changed)
+	replay.UpdatedAt = now
+	changed, err = db.AddOrUpdateRun(ctx, replay, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+	runs, _, err := db.GetWorkflowRunsPaginated(ctx, 1, 10, "", "")
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.EqualValues(t, 1, runs[0].RunAttempt)
+	require.Equal(t, "failure", runs[0].Conclusion)
+}
