@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -22,7 +21,7 @@ func (h *APIHandler) GetExternalCheckSummary() gin.HandlerFunc {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid check summary scope"})
 			return
 		}
-		excludeNative := !includeNative && h.config != nil && strings.EqualFold(h.config.Vars.GitHubHost, "github.com")
+		excludeNative := !includeNative && h.isPublicGitHub()
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 		defer cancel()
 		summary, err := h.db.SummarizeExternalChecks(ctx, repositoryID, appID, excludeNative, time.Now().Add(-h.config.GetExternalCheckStaleThreshold()))

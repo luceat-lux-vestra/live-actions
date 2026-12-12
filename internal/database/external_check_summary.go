@@ -7,32 +7,31 @@ import (
 	"time"
 )
 
-// ExternalCheckSummary counts retained check identities, not executions across
-// different evidence sources. Completed is a retained-history count, not a
-// count within a time window.
 // ExternalActiveCheck is a bounded preview of a nonterminal observed identity.
 // Category is derived by the same query as the counters.
 type ExternalActiveCheck struct {
-	RepositoryID int64 `json:"repository_id"`
-	CheckRunID int64 `json:"check_run_id"`
-	Repository string `json:"repository"`
-	Name string `json:"name"`
-	Provider string `json:"provider"`
-	NativeStatus string `json:"native_status"`
-	Category string `json:"category"`
-	StartedAt *time.Time `json:"started_at"`
-	ObservedAt time.Time `json:"observed_at"`
+	RepositoryID int64      `json:"repository_id"`
+	CheckRunID   int64      `json:"check_run_id"`
+	Repository   string     `json:"repository"`
+	Name         string     `json:"name"`
+	Provider     string     `json:"provider"`
+	NativeStatus string     `json:"native_status"`
+	Category     string     `json:"category"`
+	StartedAt    *time.Time `json:"started_at"`
+	ObservedAt   time.Time  `json:"observed_at"`
 }
 
 const externalActivePreviewLimit = 25
 
+// ExternalCheckSummary counts retained check identities, not executions across
+// different evidence sources. Completed is a retained-history count.
 type ExternalCheckSummary struct {
-	Running   int64 `json:"running"`
-	Pending   int64 `json:"pending"`
-	Stale     int64 `json:"stale"`
-	Unknown   int64 `json:"unknown"`
-	Completed int64 `json:"completed"`
-	Active []ExternalActiveCheck `json:"active"`
+	Running   int64                 `json:"running"`
+	Pending   int64                 `json:"pending"`
+	Stale     int64                 `json:"stale"`
+	Unknown   int64                 `json:"unknown"`
+	Completed int64                 `json:"completed"`
+	Active    []ExternalActiveCheck `json:"active"`
 }
 
 // SummarizeExternalChecks uses the same representative and uncertainty rules
@@ -95,7 +94,9 @@ func (db *DBWrapper) SummarizeExternalChecks(ctx context.Context, repositoryID, 
 				'repository', json_extract(snapshot, '$.repository.full_name'),
 				'name', json_extract(snapshot, '$.check_run.name'),
 				'provider', COALESCE(NULLIF(json_extract(snapshot, '$.check_run.app.name'), ''),
-					NULLIF(json_extract(snapshot, '$.check_run.app.slug'), ''), 'Unidentified provider'),
+					NULLIF(json_extract(snapshot, '$.check_run.app.slug'), ''),
+					CASE WHEN json_extract(snapshot, '$.check_run.app.id') > 0
+						THEN 'App #' || json_extract(snapshot, '$.check_run.app.id') END, 'Unidentified provider'),
 				'native_status', native_status, 'category', category,
 				'started_at', json_extract(snapshot, '$.check_run.started_at'),
 				'observed_at', strftime('%Y-%m-%dT%H:%M:%fZ', received_at_ms / 1000.0, 'unixepoch')

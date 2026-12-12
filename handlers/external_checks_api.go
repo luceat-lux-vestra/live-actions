@@ -54,7 +54,7 @@ func (h *APIHandler) ListCheckRunStates() gin.HandlerFunc {
 		}
 		// Only classify GitHub-owned Actions metadata for the configured public
 		// GitHub host. Unknown/Enterprise sources remain visible by default.
-		publicGitHub := h.config != nil && strings.EqualFold(h.config.Vars.GitHubHost, "github.com")
+		publicGitHub := h.isPublicGitHub()
 		filter := models.CheckRunFilter{
 			RepositoryID: repositoryID, AppID: appID, Status: status,
 			BeforeID: beforeID, Limit: limit + 1,
@@ -89,4 +89,14 @@ func (h *APIHandler) GetCheckRunOptions() gin.HandlerFunc {
 		}
 		c.JSON(http.StatusOK, options)
 	}
+}
+
+// isPublicGitHub treats the default HTTPS port as equivalent to no port.
+// Other ports and Enterprise hosts do not imply public GitHub app identity.
+func (h *APIHandler) isPublicGitHub() bool {
+	if h.config == nil {
+		return false
+	}
+	host := h.config.Vars.GitHubHost
+	return strings.EqualFold(host, "github.com") || strings.EqualFold(host, "github.com:443")
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -72,6 +73,8 @@ func TestRunReconcilerRepairsOnlyConfirmedCompletion(t *testing.T) {
 		{"rate limited", 429, "", 0},
 		{"wrong ID", 200, `{"id":42,"status":"completed","conclusion":"success","updated_at":"2026-01-01T01:00:00Z"}`, 0},
 		{"malformed", 200, "{", 0},
+		{"trailing JSON", 200, `{"id":41,"status":"completed","conclusion":"success","updated_at":"2026-01-01T01:00:00Z"} {}`, 0},
+		{"oversize", 200, `{"id":41,"status":"completed","conclusion":"success","updated_at":"2026-01-01T01:00:00Z"}` + strings.Repeat(" ", maxReconciliationResponseBytes), 0},
 		{"no conclusion", 200, `{"id":41,"status":"completed","updated_at":"2026-01-01T01:00:00Z"}`, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

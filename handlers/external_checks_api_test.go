@@ -51,6 +51,8 @@ func TestListCheckRunStatesAPINativeScope(t *testing.T) {
 		exclude     bool
 	}{
 		{"github.com", "", true},
+		{"GITHUB.COM:443", "", true},
+		{"github.com:8443", "", false},
 		{"github.com", "?include_native=true", false},
 		{"ghe.example.org", "", false},
 	} {

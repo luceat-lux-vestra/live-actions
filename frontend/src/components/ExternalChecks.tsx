@@ -219,16 +219,16 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
               </table>
             </div>
           )}
-          <div className="flex items-center justify-end gap-3 text-sm text-gray-400">
-            <button type="button" className={buttonClass} disabled={cursors.length === 1} onClick={() => setCursors((previous) => previous.slice(0, -1))}>Previous</button>
-            <span>Page {cursors.length}</span>
-            <button type="button" className={buttonClass} disabled={!current.data.next_before_id} onClick={() => {
-              const next = current.data?.next_before_id
-              if (next) setCursors((previous) => [...previous, String(next)])
-            }}>Next</button>
-          </div>
         </>
       )}
+      <div className="flex items-center justify-end gap-3 text-sm text-gray-400">
+        <button type="button" className={buttonClass} disabled={cursors.length === 1} onClick={() => setCursors((previous) => previous.slice(0, -1))}>Previous</button>
+        <span>Page {cursors.length}</span>
+        <button type="button" className={buttonClass} disabled={!current?.data?.next_before_id} onClick={() => {
+          const next = current?.data?.next_before_id
+          if (next) setCursors((previous) => [...previous, String(next)])
+        }}>Next</button>
+      </div>
     </section>
   )
 }
@@ -335,16 +335,16 @@ function CommitStatuses({ ready, refreshSignal, connected }: LiveCheckProps) {
               </table>
             </div>
           )}
-          <div className="flex items-center justify-end gap-3 text-sm text-gray-400">
-            <button type="button" className={buttonClass} disabled={cursors.length === 1} onClick={() => setCursors((previous) => previous.slice(0, -1))}>Previous</button>
-            <span>Page {cursors.length}</span>
-            <button type="button" className={buttonClass} disabled={!current.data.next_before_id} onClick={() => {
-              const next = current.data?.next_before_id
-              if (next) setCursors((previous) => [...previous, String(next)])
-            }}>Next</button>
-          </div>
         </>
       )}
+      <div className="flex items-center justify-end gap-3 text-sm text-gray-400">
+        <button type="button" className={buttonClass} disabled={cursors.length === 1} onClick={() => setCursors((previous) => previous.slice(0, -1))}>Previous</button>
+        <span>Page {cursors.length}</span>
+        <button type="button" className={buttonClass} disabled={!current?.data?.next_before_id} onClick={() => {
+          const next = current?.data?.next_before_id
+          if (next) setCursors((previous) => [...previous, String(next)])
+        }}>Next</button>
+      </div>
     </section>
   )
 }

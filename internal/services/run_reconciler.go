@@ -21,6 +21,7 @@ import (
 const (
 	reconciliationBatchSize    = 20
 	maxReconciliationRedirects = 3
+	maxReconciliationResponseBytes = 2 << 20
 )
 
 var repositorySegment = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
@@ -211,7 +212,14 @@ func (r *RunReconciler) reconcile(ctx context.Context, candidate database.RunRec
 		models.WorkflowRun
 		Repository models.Repository `json:"repository"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&run); err != nil {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReconciliationResponseBytes+1))
+	if err != nil {
+		return fmt.Errorf("read GitHub workflow run response: %w", err)
+	}
+	if len(body) > maxReconciliationResponseBytes {
+		return fmt.Errorf("GitHub workflow run response exceeds size limit")
+	}
+	if err := json.Unmarshal(body, &run); err != nil {
 		return fmt.Errorf("invalid GitHub workflow run response: %w", err)
 	}
 	if run.ID != candidate.ID {

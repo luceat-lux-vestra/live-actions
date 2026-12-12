@@ -100,3 +100,17 @@ func TestExternalCheckSummaryUndatedRedeliveryAndBoundedPreview(t *testing.T) {
 		require.Equal(t, "pending", check.Category)
 	}
 }
+
+func TestExternalCheckSummaryProviderLabelFallback(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	event := checkObservationEvent(12, 41, "created", "queued")
+	event.CheckRun.App = &models.CheckApp{ID: 88}
+	_, err := db.StoreCheckRunObservation(ctx, event, "known", now)
+	require.NoError(t, err)
+	got, err := db.SummarizeExternalChecks(ctx, 12, 88, false, now.Add(-time.Hour))
+	require.NoError(t, err)
+	require.Len(t, got.Active, 1)
+	require.Equal(t, "App #88", got.Active[0].Provider)
+}

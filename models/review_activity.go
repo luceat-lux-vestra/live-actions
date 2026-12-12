@@ -116,9 +116,9 @@ func DecodeReviewActivity(eventType string, data []byte) (ReviewActivity, bool, 
 				a.Provider, a.Kind = "Unclassified", "failure_reported"
 			case body == "Failed to review PR\n\n<!-- pr-agent:review:failure -->":
 				a.Provider, a.Kind = "PR-Agent", "failure_reported"
-			case hasReviewMarker(body, "<!-- pr-agent:review:full -->"):
+			case hasReviewMarker(m.Body, "<!-- pr-agent:review:full -->"):
 				a.Provider, a.Kind, a.Mode = "PR-Agent", "review_published", "full"
-			case hasReviewMarker(body, "<!-- pr-agent:review:incremental -->"):
+			case hasReviewMarker(m.Body, "<!-- pr-agent:review:incremental -->"):
 				a.Provider, a.Kind, a.Mode = "PR-Agent", "review_published", "incremental"
 			}
 		}
@@ -138,6 +138,20 @@ func hasReviewMarker(body, marker string) bool {
 	const reviewHeaderLines = 10
 	lines := strings.SplitN(body, "\n", reviewHeaderLines+1)
 	for _, line := range lines[:min(reviewHeaderLines, len(lines))] {
+		// Markdown indented code is example content, not a marker envelope.
+		indent := 0
+		for _, ch := range line {
+			if ch == ' ' {
+				indent++
+			} else if ch == '\t' {
+				indent += 4
+			} else {
+				break
+			}
+		}
+		if indent >= 4 {
+			continue
+		}
 		line = strings.TrimSpace(line)
 		// A fenced example is review content, not an envelope.
 		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { ExternalChecks } from './ExternalChecks'
 import type { CheckRunState } from '../api/types'
 
@@ -67,6 +67,55 @@ describe('ExternalChecks', () => {
     render(<ExternalChecks ready refreshSignal={0} connected />)
     expect(await screen.findByText('External CI build')).toBeInTheDocument()
     expect(await screen.findByText('Quality Gate')).toBeInTheDocument()
+  })
+
+  it('distinguishes an unavailable overview from zero evidence and recovers on retry', async () => {
+    getExternalCheckSummary.mockRejectedValueOnce(new Error('summary unavailable'))
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    const overview = screen.getByRole('region', { name: 'Check overview' })
+    expect(await within(overview).findByText(/Counts unavailable/)).toBeInTheDocument()
+    expect(within(overview).getAllByText('—')).toHaveLength(5)
+    expect(within(overview).queryByText('No retained check evidence in this scope.')).not.toBeInTheDocument()
+    expect(await screen.findByText('Quality Gate')).toBeInTheDocument()
+    getExternalCheckSummary.mockResolvedValueOnce({ running: 0, pending: 0, stale: 0, unknown: 0, completed: 0, active: [] })
+    fireEvent.click(within(overview).getByRole('button', { name: 'Retry overview' }))
+    expect(await within(overview).findByText('No retained check evidence in this scope.')).toBeInTheDocument()
+    expect(within(overview).getAllByText('0')).toHaveLength(5)
+  })
+
+  it('retains same-scope counts after refresh failure but not after scope change', async () => {
+    const { rerender } = render(<ExternalChecks ready refreshSignal={0} connected />)
+    const overview = screen.getByRole('region', { name: 'Check overview' })
+    expect(await within(overview).findByText('120')).toBeInTheDocument()
+    getExternalCheckSummary.mockRejectedValueOnce(new Error('refresh unavailable'))
+    rerender(<ExternalChecks ready refreshSignal={1} connected />)
+    expect(await within(overview).findByText(/Showing the last successful result/)).toBeInTheDocument()
+    expect(within(overview).getByText('120')).toBeInTheDocument()
+    getExternalCheckSummary.mockRejectedValueOnce(new Error('new scope unavailable'))
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: '88' } })
+    expect(await within(overview).findByText(/Counts unavailable/)).toBeInTheDocument()
+    expect(within(overview).queryByText('120')).not.toBeInTheDocument()
+    expect(within(overview).getAllByText('—')).toHaveLength(5)
+  })
+
+  it.each(['checks', 'statuses'] as const)('keeps Previous available after a failed next page in %s', async (source) => {
+    const api = source === 'checks' ? getCheckRunStates : getCommitStatusStates
+    if (source === 'statuses') {
+      const response = await getCommitStatusStates()
+      getCommitStatusStates.mockClear()
+      getCommitStatusStates.mockResolvedValue({ ...response, next_before_id: 4 })
+    }
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    if (source === 'statuses') fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled())
+    api.mockRejectedValueOnce(new Error('page unavailable'))
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    expect(await screen.findByRole('alert')).toBeInTheDocument()
+    expect(screen.getByText('Page 2')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Previous' }))
+    await waitFor(() => expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ beforeId: '0' }), expect.any(AbortSignal)))
+    expect(await screen.findByText(source === 'checks' ? 'Quality Gate' : 'custom/quality')).toBeInTheDocument()
   })
 
   it('renders native values and uncertainty without unsafe links', async () => {
