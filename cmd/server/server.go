@@ -29,8 +29,8 @@ import (
 // dependency on the handlers package.
 type ingestAdapter struct{ h *handlers.WebhookHandler }
 
-func (a ingestAdapter) Ingest(eventType, deliveryID string, body []byte) ghws.IngestResult {
-	r := a.h.Ingest(eventType, deliveryID, body)
+func (a ingestAdapter) Ingest(ctx context.Context, eventType, deliveryID string, body []byte) ghws.IngestResult {
+	r := a.h.Ingest(ctx, eventType, deliveryID, body)
 	return ghws.IngestResult{Status: r.Status, Message: r.Message}
 }
 

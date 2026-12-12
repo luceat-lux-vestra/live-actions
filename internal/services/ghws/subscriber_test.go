@@ -34,7 +34,7 @@ type ingestCall struct {
 	body       []byte
 }
 
-func (f *fakeIngester) Ingest(eventType, deliveryID string, body []byte) IngestResult {
+func (f *fakeIngester) Ingest(_ context.Context, eventType, deliveryID string, body []byte) IngestResult {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, ingestCall{eventType, deliveryID, append([]byte(nil), body...)})

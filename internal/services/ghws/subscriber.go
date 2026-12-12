@@ -40,7 +40,7 @@ import (
 // package itself only depends on the function signature so it can be tested
 // against a fake.
 type Ingester interface {
-	Ingest(eventType, deliveryID string, body []byte) IngestResult
+	Ingest(ctx context.Context, eventType, deliveryID string, body []byte) IngestResult
 }
 
 // IngestResult mirrors handlers.IngestResult to avoid an import cycle.
@@ -253,7 +253,7 @@ func (s *Subscriber) runOnce(ctx context.Context) error {
 
 		eventType := http.Header(frame.Header).Get("X-GitHub-Event")
 		deliveryID := http.Header(frame.Header).Get("X-GitHub-Delivery")
-		result := s.ingester.Ingest(eventType, deliveryID, frame.Body)
+		result := s.ingester.Ingest(ctx, eventType, deliveryID, frame.Body)
 
 		metrics.GetRegistry().WebhookEventsTotal.
 			WithLabelValues(eventType, "ws_"+wsOutcome(result.Status)).Inc()

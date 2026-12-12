@@ -11,6 +11,29 @@ describe('ReviewActivityPanel', () => {
     vi.resetAllMocks()
   })
 
+  it('retains only the selected page when a refresh fails and clears the error after retry', async () => {
+    const row = {
+      id: 10, repository: { id: 1, full_name: 'owner/repo' }, pr: 2,
+      provider: 'PR-Agent', actor: 'custom[bot]', kind: 'review_published',
+      mode: 'incremental', event_type: 'issue_comment', source_id: 3,
+      occurred_at: '2026-12-12T00:00:00Z', received_at: '2026-12-12T00:00:01Z',
+    }
+    getReviewActivity.mockResolvedValueOnce({ activity: [row], next_before_id: 9 })
+      .mockRejectedValueOnce(new Error('refresh failed'))
+      .mockResolvedValueOnce({ activity: [row], next_before_id: 9 })
+      .mockRejectedValueOnce(new Error('older page failed'))
+    const { rerender } = render(<ReviewActivityPanel ready refreshSignal={0} connected />)
+    expect(await screen.findByText('owner/repo #2')).toBeInTheDocument()
+    rerender(<ReviewActivityPanel ready refreshSignal={1} connected />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Showing previously loaded data.')
+    expect(screen.getByText('owner/repo #2')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load review activity.')
+    expect(screen.queryByText('owner/repo #2')).not.toBeInTheDocument()
+  })
+
   it('allows returning from a failed older page', async () => {
     getReviewActivity.mockImplementation((cursor: string) => cursor === '0'
       ? Promise.resolve({ activity: [], next_before_id: 9 })

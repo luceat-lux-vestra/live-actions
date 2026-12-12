@@ -135,7 +135,7 @@ type IngestResult struct {
 // caller's responsibility (HTTP middleware verifies HMAC; the WebSocket
 // relay is authenticated by token at connection time and does not need
 // per-frame verification).
-func (h *WebhookHandler) Ingest(eventType, deliveryID string, body []byte) IngestResult {
+func (h *WebhookHandler) Ingest(ctx context.Context, eventType, deliveryID string, body []byte) IngestResult {
 	if eventType == "" {
 		return IngestResult{Status: http.StatusBadRequest, Message: "Missing event type"}
 	}
@@ -165,7 +165,7 @@ func (h *WebhookHandler) Ingest(eventType, deliveryID string, body []byte) Inges
 	// These event types are reserved for synchronous, metadata-only ingest.
 	// Do not enqueue their raw comment/review bodies for spill or replay.
 	if eventType == "issue_comment" || eventType == "pull_request_review" {
-		return h.ingestReviewActivity(eventType, deliveryID, jsonData)
+		return h.ingestReviewActivity(ctx, eventType, deliveryID, jsonData)
 	}
 
 	var payload map[string]interface{}
@@ -280,7 +280,7 @@ func (h *WebhookHandler) Handle() gin.HandlerFunc {
 
 		deliveryID := c.GetHeader(GitHubDeliveryHeader)
 
-		result := h.Ingest(eventTypeStr, deliveryID, body)
+		result := h.Ingest(c.Request.Context(), eventTypeStr, deliveryID, body)
 		switch {
 		case result.Status == http.StatusAccepted && result.Persisted:
 			c.JSON(result.Status, gin.H{"status": "persisted", "message": result.Message})
