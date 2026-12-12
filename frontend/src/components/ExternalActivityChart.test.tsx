@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { ExternalActivityChart } from './ExternalActivityChart'
 
 const { getExternalCheckHistory } = vi.hoisted(() => ({ getExternalCheckHistory: vi.fn() }))
@@ -28,6 +28,16 @@ describe('ExternalActivityChart', () => {
     await waitFor(() => expect(getExternalCheckHistory).toHaveBeenLastCalledWith('0', '0', false, 'hour', expect.any(AbortSignal)))
     rerender(<ExternalActivityChart {...props} appId="88" />)
     await waitFor(() => expect(getExternalCheckHistory).toHaveBeenLastCalledWith('0', '88', false, 'hour', expect.any(AbortSignal)))
+  })
+
+  it('provides a text alternative for individual time buckets', async () => {
+    getExternalCheckHistory.mockResolvedValue({ ...empty, completed: 8, failed: 2,
+      points: [{ timestamp: 1797033600, completed: 8, failed: 2 }] })
+    render(<ExternalActivityChart {...props} />)
+    fireEvent.click(await screen.findByText('View completion counts by time bucket'))
+    const table = screen.getByRole('table', { name: 'Completion and failure counts by time bucket' })
+    expect(within(table).getByRole('cell', { name: '8' })).toBeInTheDocument()
+    expect(within(table).getByRole('cell', { name: '2' })).toBeInTheDocument()
   })
 
   it('keeps a same-window last result on failure and does not leak it across scopes', async () => {

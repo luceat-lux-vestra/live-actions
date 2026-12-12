@@ -10,11 +10,16 @@ function truncate(text: string): string {
 }
 
 function duration(start?: string, end?: string, status?: string): string {
-  if (!start) return '-'
-  const s = new Date(start).getTime()
-  const e =
-    status === 'in_progress' ? Date.now() : end ? new Date(end).getTime() : null
-  if (!e) return '-'
+  // Go serializes a missing time.Time as year one, not an empty string.
+  // Never turn missing or contradictory timestamps into a runtime.
+  const timestamp = (value?: string) => {
+    if (!value || value.startsWith('0001-01-01T00:00:00')) return null
+    const parsed = Date.parse(value)
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  const s = timestamp(start)
+  const e = status === 'in_progress' ? Date.now() : timestamp(end)
+  if (s === null || e === null || e < s) return '-'
   const ms = e - s
   if (ms < 1000) return '< 1s'
   const sec = Math.floor(ms / 1000)
@@ -128,7 +133,7 @@ function RunRow({ run, refresh }: { run: WorkflowRun; refresh: number }) {
           <StatusBadge status={run.status} conclusion={run.conclusion} />
         </td>
         <td className="py-3 px-3 text-sm tabular-nums text-gray-400">
-          {duration(run.run_started_at || run.created_at, run.updated_at, run.status)}
+          {duration(run.run_started_at, run.updated_at, run.status)}
         </td>
         <td className="py-3 px-3 text-sm text-gray-500">
           {relativeTime(run.created_at)}

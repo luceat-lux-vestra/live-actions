@@ -68,6 +68,22 @@ export function ExternalActivityChart({ ready, refreshSignal, connected, reposit
           </ResponsiveContainer>
         </div>
       )}
+      {data && data.points.length > 0 && (
+        <details className="rounded-lg border border-gray-800 p-3 text-sm text-gray-300">
+          <summary className="cursor-pointer focus-visible:outline focus-visible:outline-indigo-400">View completion counts by time bucket</summary>
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <caption className="sr-only">Completion and failure counts by time bucket</caption>
+              <thead><tr>{['Bucket start', 'Completed', 'Failed'].map(label => <th key={label} scope="col" className="px-3 py-2">{label}</th>)}</tr></thead>
+              <tbody>{data.points.map(p => <tr key={p.timestamp} className="border-t border-gray-800">
+                <th scope="row" className="px-3 py-2 font-normal">{new Date(p.timestamp * 1000).toLocaleString()}</th>
+                <td className="px-3 py-2">{p.completed}</td>
+                <td className="px-3 py-2">{p.failed}</td>
+              </tr>)}</tbody>
+            </table>
+          </div>
+        </details>
+      )}
       {data && <p className="text-xs text-gray-400">Window: {new Date(data.from).toLocaleString()} – {new Date(data.until).toLocaleString()} (end exclusive). Delivery gaps and retention may limit coverage.</p>}
     </section>
   )
