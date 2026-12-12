@@ -395,7 +395,14 @@ func (db *DBWrapper) CleanupOldData(ctx context.Context, retentionPeriod time.Du
 		return 0, 0, 0, fmt.Errorf("failed to get affected jobs count: %w", err)
 	}
 
-	runResult, err := tx.Exec("DELETE FROM workflow_runs WHERE created_at < ?", cutoffTime)
+	// A rerun retains the original creation time. Keep rows with recent
+	// attempt activity, even when their original creation predates retention.
+	runResult, err := tx.ExecContext(ctx, `
+		DELETE FROM workflow_runs
+		WHERE julianday(created_at) < julianday(?)
+		  AND (updated_at IS NULL OR updated_at = '' OR julianday(updated_at) < julianday(?))
+		  AND (run_started_at IS NULL OR run_started_at = '' OR julianday(run_started_at) < julianday(?))`,
+		cutoffTime, cutoffTime, cutoffTime)
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("failed to delete old workflow runs: %w", err)
 	}

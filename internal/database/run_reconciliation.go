@@ -71,7 +71,7 @@ func (db *DBWrapper) CompleteReconciledRun(ctx context.Context, candidate RunRec
 	result, err := db.writeDB.ExecContext(ctx, `
 		UPDATE workflow_runs
 		SET status = 'completed', conclusion = ?, updated_at = ?,
-		    run_started_at = CASE WHEN run_attempt > 0 AND ? > run_attempt THEN ? ELSE COALESCE(?, run_started_at) END,
+		    run_started_at = CASE WHEN ? > MAX(run_attempt, 1) THEN ? ELSE COALESCE(?, run_started_at) END,
 		    run_attempt = ?, repository = COALESCE(NULLIF(?, ''), repository),
 		    html_url = COALESCE(NULLIF(?, ''), html_url)
 		WHERE id = ? AND status = ? AND status IN ('requested', 'in_progress')

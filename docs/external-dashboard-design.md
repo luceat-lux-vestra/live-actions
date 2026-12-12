@@ -47,3 +47,10 @@ is distinguishable from a confirmed zero. Preserve existing raw views and securi
 boundaries. No regression in workflow metrics, SSE, retention or restart behavior.
 
 The summary response includes a bounded 25-identity nonterminal preview from the same classified SQL snapshot as the counters, ordered by running, pending, then uncertain/stale. The complete raw evidence views remain independently paginated.
+
+## Deployment acceptance boundary
+The existing origin/CSRF checks do not authenticate operators. Before exposing any
+private repository evidence, require authenticated reverse-proxy access to all
+read endpoints and UI (including SSE), leaving only the signed webhook route
+public. Validate denial without credentials. See SECURITY.md. This is an operator
+deployment requirement, not a claim that the application implements authentication.

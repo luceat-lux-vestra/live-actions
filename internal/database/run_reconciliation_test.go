@@ -213,3 +213,59 @@ func TestReconciliationCannotOverwriteNewAttemptWithIdenticalTimestamps(t *testi
 	require.NoError(t, err)
 	require.False(t, changed)
 }
+
+func TestReconciliationMissingStartDoesNotReuseEarlierAttempt(t *testing.T) {
+	for _, previousAttempt := range []int64{0, 1, 2} {
+		db := newTestDB(t)
+		ctx := context.Background()
+		now := time.Now().UTC().Truncate(time.Second)
+		old := now.Add(-2 * time.Hour)
+		run := newRun(41, models.JobStatusInProgress)
+		run.RunAttempt, run.CreatedAt, run.UpdatedAt, run.RunStartedAt = previousAttempt, old, old, old
+		_, err := db.AddOrUpdateRun(ctx, run, old)
+		require.NoError(t, err)
+		candidates, err := db.ListRunReconciliationCandidates(ctx, now.Add(-time.Hour), 0, 41, 20)
+		require.NoError(t, err)
+		require.Len(t, candidates, 1)
+		done := models.WorkflowRun{ID: 41, Status: models.JobStatusCompleted, Conclusion: "success", UpdatedAt: now, RunAttempt: 3}
+		changed, err := db.CompleteReconciledRun(ctx, candidates[0], done)
+		require.NoError(t, err)
+		require.True(t, changed)
+		runs, _, err := db.GetWorkflowRunsPaginated(ctx, 1, 10, "", "")
+		require.NoError(t, err)
+		require.Len(t, runs, 1)
+		require.True(t, runs[0].RunStartedAt.IsZero())
+	}
+}
+
+func TestCleanupPreservesRecentRerunActivity(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-48 * time.Hour)
+	for _, id := range []int64{41, 42, 43} {
+		run := newRun(id, models.JobStatusCompleted)
+		run.CreatedAt, run.UpdatedAt, run.RunStartedAt = old, old, old
+		run.RunAttempt = 1
+		_, err := db.AddOrUpdateRun(ctx, run, old)
+		require.NoError(t, err)
+		if id == 41 || id == 42 {
+			run.RunAttempt, run.UpdatedAt, run.RunStartedAt = 2, now, now
+			if id == 41 {
+				run.Status = models.JobStatusInProgress
+			}
+			changed, err := db.AddOrUpdateRun(ctx, run, now)
+			require.NoError(t, err)
+			require.True(t, changed)
+		}
+	}
+	_, _, _, err := db.CleanupOldData(ctx, 24*time.Hour)
+	require.NoError(t, err)
+	runs, _, err := db.GetWorkflowRunsPaginated(ctx, 1, 10, "", "")
+	require.NoError(t, err)
+	require.Len(t, runs, 2)
+	for _, run := range runs {
+		require.Contains(t, []int64{41, 42}, run.ID)
+		require.EqualValues(t, 2, run.RunAttempt)
+	}
+}
