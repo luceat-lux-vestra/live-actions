@@ -147,11 +147,11 @@ func (db *DBWrapper) GetPendingEventsGrouped(ctx context.Context, limit int) ([]
         SELECT delivery_id, event_type, sequence_id, github_timestamp, received_at, 
                processed_at, raw_payload, ordering_key, status_priority
         FROM webhook_events 
-        WHERE status = 'pending' 
+        WHERE status = 'pending' AND retry_after_ms <= ?
         ORDER BY github_timestamp ASC, ordering_key ASC, status_priority ASC
         LIMIT ?`
 
-	rows, err := db.readDB.QueryContext(ctx, query, limit)
+	rows, err := db.readDB.QueryContext(ctx, query, time.Now().UnixMilli(), limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query pending events: %w", err)
 	}
@@ -206,11 +206,11 @@ func (db *DBWrapper) GetPendingEventsByAge(ctx context.Context, maxAge time.Dura
         SELECT delivery_id, event_type, sequence_id, github_timestamp, received_at, 
                processed_at, raw_payload, ordering_key, status_priority
         FROM webhook_events 
-        WHERE status = 'pending' AND julianday(received_at) <= julianday(?)
+        WHERE status = 'pending' AND julianday(received_at) <= julianday(?) AND retry_after_ms <= ?
         ORDER BY github_timestamp ASC, ordering_key ASC, status_priority ASC
         LIMIT ?`
 
-	rows, err := db.readDB.QueryContext(ctx, query, cutoff, limit)
+	rows, err := db.readDB.QueryContext(ctx, query, cutoff, time.Now().UnixMilli(), limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query pending events by age: %w", err)
 	}
@@ -275,6 +275,18 @@ func (db *DBWrapper) MarkEventFailed(ctx context.Context, deliveryID string) err
 		deliveryID)
 	if err != nil {
 		return fmt.Errorf("failed to mark event as failed: %w", err)
+	}
+	return nil
+}
+
+// DeferEventRetry keeps the original delivery and native timestamps intact.
+// The persisted eligibility time also prevents shutdown/restart retry loops.
+func (db *DBWrapper) DeferEventRetry(ctx context.Context, deliveryID string, retryAt time.Time) error {
+	_, err := db.writeDB.ExecContext(ctx,
+		"UPDATE webhook_events SET retry_after_ms = MAX(retry_after_ms, ?) WHERE delivery_id = ? AND status = 'pending'",
+		retryAt.UnixMilli(), deliveryID)
+	if err != nil {
+		return fmt.Errorf("failed to defer webhook retry: %w", err)
 	}
 	return nil
 }

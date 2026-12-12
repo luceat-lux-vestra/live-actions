@@ -39,6 +39,27 @@ func TestExternalChecksTransientReplayRemainsPending(t *testing.T) {
 	require.ErrorIs(t, h.processOrderedEvent(events[0]), context.DeadlineExceeded)
 	events, err = db.GetPendingEventsGrouped(ctx, 10)
 	require.NoError(t, err)
+	require.Empty(t, events)
+	events, err = db.GetPendingEventsByAge(ctx, time.Minute, 10)
+	require.NoError(t, err)
+	require.Empty(t, events)
+
+	// A newer event must remain eligible even when the oldest delivery fails.
+	newer := *event
+	newer.Sequence.DeliveryID = "newer"
+	newer.Sequence.Timestamp = receipt.Add(time.Minute)
+	require.NoError(t, db.StoreWebhookEvent(ctx, &newer))
+	events, err = db.GetPendingEventsByAge(ctx, time.Minute, 1)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.Equal(t, "newer", events[0].Sequence.DeliveryID)
+	require.NoError(t, db.MarkEventProcessed(ctx, "newer"))
+
+	// Advance retry eligibility without sleeping, preserving receipt time.
+	_, err = w.ExecContext(ctx, "UPDATE webhook_events SET retry_after_ms = 0 WHERE delivery_id = ?", "retry")
+	require.NoError(t, err)
+	events, err = db.GetPendingEventsGrouped(ctx, 10)
+	require.NoError(t, err)
 	require.Len(t, events, 1)
 	require.True(t, receipt.Equal(events[0].Sequence.ReceivedAt))
 

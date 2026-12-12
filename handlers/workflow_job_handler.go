@@ -9,6 +9,7 @@ import (
 
 	"github.com/gateixeira/live-actions/internal/config"
 	"github.com/gateixeira/live-actions/internal/database"
+	"github.com/gateixeira/live-actions/internal/services"
 	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
 	"github.com/gateixeira/live-actions/pkg/metrics"
@@ -39,7 +40,7 @@ func (h *WorkflowJobHandler) HandleEvent(eventData []byte, sequence *models.Even
 			zap.Error(err),
 			zap.String("delivery_id", sequence.DeliveryID),
 			zap.String("event_id", sequence.EventID))
-		return fmt.Errorf("invalid JSON payload: %w", err)
+		return fmt.Errorf("invalid JSON payload: %v: %w", err, services.ErrPermanent)
 	}
 
 	event.WorkflowJob.Status = models.JobStatus(event.Action)

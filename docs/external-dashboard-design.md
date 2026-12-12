@@ -99,3 +99,6 @@ The live check overview uses a per-database bounded cache with 2-second maximum 
 
 ## Scope freeze
 Authentication and authorization architecture is outside this contribution. The deployment guidance in SECURITY.md documents the existing operator security boundary; new endpoints must preserve the same read-side protections. Do not infer review execution identity from unmatched requests and bot responses. Further provider-specific correlation requires stable source identifiers and is a separate enhancement, not an acceptance requirement for the provider-neutral evidence dashboard.
+
+## Replay regression fix
+Transient persisted delivery failures defer eligibility for 30 seconds, without modifying native or receipt timestamps or discarding the payload. Both scheduled and shutdown replay skip not-yet-eligible rows; they remain pending across restarts. Known malformed workflow JSON is permanent, while database failures remain retryable. This addresses the shared replay regression introduced by retaining transient external-check failures. It is not a new queue, dead-letter service, or delivery guarantee.

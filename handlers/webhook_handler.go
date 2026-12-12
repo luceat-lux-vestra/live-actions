@@ -295,6 +295,9 @@ func (h *WebhookHandler) Handle() gin.HandlerFunc {
 	}
 }
 
+// A failed cold-path delivery must yield to other pending deliveries.
+const persistedEventRetryDelay = 30 * time.Second
+
 func (h *WebhookHandler) processOrderedEvent(event *models.OrderedEvent) error {
 	// On the happy path the event arrives straight from the in-memory ingest
 	// channel and was never written to webhook_events; only spilled events
@@ -304,7 +307,11 @@ func (h *WebhookHandler) processOrderedEvent(event *models.OrderedEvent) error {
 
 	if !exists {
 		logger.Logger.Warn("No handler registered for event type", zap.String("event_type", event.EventType))
-		return fmt.Errorf("event type %s: %w", event.EventType, services.ErrPermanent)
+		err := fmt.Errorf("event type %s: %w", event.EventType, services.ErrPermanent)
+		if event.Persisted {
+			h.recordReplayFailure(event, err)
+		}
+		return err
 	}
 
 	jsonData := event.RawPayload
@@ -314,14 +321,17 @@ func (h *WebhookHandler) processOrderedEvent(event *models.OrderedEvent) error {
 		logger.Logger.Error("Failed to handle event", zap.Error(err),
 			zap.String("event_type", event.EventType),
 			zap.String("delivery_id", event.Sequence.DeliveryID))
-		if event.Persisted && services.IsPermanent(err) {
-			_ = h.db.MarkEventFailed(context.TODO(), event.Sequence.DeliveryID)
+		if event.Persisted {
+			h.recordReplayFailure(event, err)
 		}
 		return fmt.Errorf("failed to handle event: %w", err)
 	}
 
 	if event.Persisted {
-		return h.db.MarkEventProcessed(context.TODO(), event.Sequence.DeliveryID)
+		if err := h.db.MarkEventProcessed(context.TODO(), event.Sequence.DeliveryID); err != nil {
+			h.recordReplayFailure(event, err)
+			return err
+		}
 	}
 	return nil
 }
@@ -330,5 +340,19 @@ func (h *WebhookHandler) Shutdown() {
 	if h.orderingService != nil {
 		h.orderingService.Stop()
 		logger.Logger.Info("WebhookHandler ordering service stopped")
+	}
+}
+
+func (h *WebhookHandler) recordReplayFailure(event *models.OrderedEvent, cause error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var err error
+	if services.IsPermanent(cause) {
+		err = h.db.MarkEventFailed(ctx, event.Sequence.DeliveryID)
+	} else {
+		err = h.db.DeferEventRetry(ctx, event.Sequence.DeliveryID, time.Now().Add(persistedEventRetryDelay))
+	}
+	if err != nil {
+		logger.Logger.Error("Failed to persist webhook retry state", zap.String("delivery_id", event.Sequence.DeliveryID), zap.Error(err))
 	}
 }
