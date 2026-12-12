@@ -54,3 +54,9 @@ private repository evidence, require authenticated reverse-proxy access to all
 read endpoints and UI (including SSE), leaving only the signed webhook route
 public. Validate denial without credentials. See SECURITY.md. This is an operator
 deployment requirement, not a claim that the application implements authentication.
+
+The overview request generation is keyed only by repository/app/native scope, not
+history pagination or status. Its retry is independent from the history query.
+Fallback polling runs after 30 seconds of idle time following a completed refresh
+batch; live invalidations already trigger refreshes. Multi-client summary query
+cost remains subject to production benchmarking and further optimization.

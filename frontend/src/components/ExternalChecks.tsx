@@ -87,20 +87,30 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
   const [optionsUnavailable, setOptionsUnavailable] = useState(false)
   const [result, setResult] = useState<{ key: string; data?: CheckRunStatesResponse; error?: string } | null>(null)
   const [summary, setSummary] = useState<{ key: string; data?: ExternalCheckSummary; error?: boolean } | null>(null)
+  const [summaryRetry, setSummaryRetry] = useState(0)
   const summaryKey = JSON.stringify([repositoryId, appId, includeNative])
   const currentSummary = summary?.key === summaryKey ? summary : null
   const beforeId = cursors[cursors.length - 1]
   const key = JSON.stringify([repositoryId, appId, status, beforeId, includeNative])
   const current = result?.key === key ? result : null
 
+  // The full-scope aggregate is independent of history pagination and native
+  // status filtering. Keep its own request generation and retry lifecycle.
+  const loadSummary = useCallback(async (signal: AbortSignal) => {
+    try {
+      const data = await getExternalCheckSummary(repositoryId, appId, includeNative, signal)
+      if (!signal.aborted) setSummary({ key: summaryKey, data })
+    } catch {
+      if (!signal.aborted) setSummary((previous) => ({ key: summaryKey, data: previous?.key === summaryKey ? previous.data : undefined, error: true }))
+    }
+  }, [repositoryId, appId, includeNative, summaryKey])
+
+  useQueuedRefresh(ready, loadSummary, refreshSignal, connected, summaryRetry)
+
   const load = useCallback(async (signal: AbortSignal) => {
     // Publish each outcome independently, but wait for the whole batch
     // before allowing a queued refresh to start.
     await Promise.allSettled([
-      getExternalCheckSummary(repositoryId, appId, includeNative, signal).then(
-        (data) => { if (!signal.aborted) setSummary({ key: summaryKey, data }) },
-        () => { if (!signal.aborted) setSummary((previous) => ({ key: summaryKey, data: previous?.key === summaryKey ? previous.data : undefined, error: true })) },
-      ),
       getCheckRunOptions(signal).then(
         (choices) => {
           if (signal.aborted) return
@@ -120,7 +130,7 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
         },
       ),
     ])
-  }, [repositoryId, appId, status, beforeId, includeNative, key, summaryKey])
+  }, [repositoryId, appId, status, beforeId, includeNative, key])
 
   useQueuedRefresh(ready, load, refreshSignal, connected, retry)
 
@@ -174,7 +184,7 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
             </div>
           ))}
         </div>
-        {currentSummary?.error && <p className="text-xs text-amber-400">Could not refresh check overview. {currentSummary.data ? 'Showing the last successful result.' : 'Counts unavailable.'} <button type="button" className={buttonClass} onClick={() => setRetry((value) => value + 1)}>Retry overview</button></p>}
+        {currentSummary?.error && <p className="text-xs text-amber-400">Could not refresh check overview. {currentSummary.data ? 'Showing the last successful result.' : 'Counts unavailable.'} <button type="button" className={buttonClass} onClick={() => setSummaryRetry((value) => value + 1)}>Retry overview</button></p>}
         {currentSummary?.data && [currentSummary.data.running, currentSummary.data.pending, currentSummary.data.stale, currentSummary.data.unknown, currentSummary.data.completed].every((count) => count === 0) && <p className="text-xs text-gray-400">No retained check evidence in this scope.</p>}
       </section>
       {currentSummary?.data && <section className="space-y-2" aria-label="Nonterminal check preview">
