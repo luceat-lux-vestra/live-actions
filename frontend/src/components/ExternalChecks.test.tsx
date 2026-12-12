@@ -48,6 +48,7 @@ describe('ExternalChecks', () => {
   it('renders native values and uncertainty without unsafe links', async () => {
     render(<ExternalChecks ready refreshSignal={0} connected />)
     expect(await screen.findByText('Quality Gate')).toBeInTheDocument()
+    expect(screen.getByRole('group', { name: 'Activity source' })).toBeInTheDocument()
     expect(screen.getByText('neutral')).toBeInTheDocument()
     expect(screen.getByText('Ordering uncertain')).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Quality Gate' })).not.toBeInTheDocument()

@@ -306,7 +306,7 @@ export function ExternalChecks(props: LiveCheckProps) {
   const [source, setSource] = useState<'checks' | 'statuses' | 'reviews'>('checks')
   return (
     <div className="space-y-4">
-      <div role="group" aria-label="Check source" className="flex flex-wrap gap-2">
+      <div role="group" aria-label="Activity source" className="flex flex-wrap gap-2">
         <button type="button" aria-pressed={source === 'checks'} className={buttonClass + (source === 'checks' ? ' bg-indigo-500/20' : '')} onClick={() => setSource('checks')}>Check runs</button>
         <button type="button" aria-pressed={source === 'statuses'} className={buttonClass + (source === 'statuses' ? ' bg-indigo-500/20' : '')} onClick={() => setSource('statuses')}>Commit statuses</button>
         <button type="button" aria-pressed={source === 'reviews'} className={buttonClass + (source === 'reviews' ? ' bg-indigo-500/20' : '')} onClick={() => setSource('reviews')}>Review activity</button>
