@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 1c257fdc9da061c96516db245e066276910ba399
+          ref: 4268db75e3df6066566532b242152c584d1b960b
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
@@ -23,7 +23,7 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: Verify candidate
-        run: test "$(git rev-parse HEAD)" = "1c257fdc9da061c96516db245e066276910ba399"
+        run: test "$(git rev-parse HEAD)" = "4268db75e3df6066566532b242152c584d1b960b"
       - name: Frontend lint tests and build
         working-directory: frontend
         run: |

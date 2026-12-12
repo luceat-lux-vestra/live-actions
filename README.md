@@ -145,10 +145,12 @@ comments and submitted reviews. Subscribe to `issue_comment` and
 review bot modification is required. The view shows timestamped evidence,
 not an authoritative execution status: responses are not attributed to
 individual requests, review publication does not mean the code passed, and
-unrecognized provider messages remain unknown. Generic preparation messages are
+unrecognized provider messages remain unknown. Generic preparation and unmarked failure messages are
 shown with an unclassified provider and the actual bot actor. No historical backfill.
 Only classified metadata is retained in the review activity table, under
 the existing retention policy; comment bodies do not enter the spill queue.
+WebSocket ingestion distinguishes queue saturation (`ws_queue_full`) from other
+unavailability (`ws_unavailable`), including synchronous persistence failures.
 
 ## External Checks
 

@@ -111,6 +111,9 @@ func DecodeReviewActivity(eventType string, data []byte) (ReviewActivity, bool, 
 			case body == "Preparing review...":
 				// A generic progress phrase alone does not identify a provider.
 				a.Provider, a.Kind = "Unclassified", "progress_observed"
+			case body == "Failed to review PR":
+				// The upstream failure phrase has no provider-specific marker.
+				a.Provider, a.Kind = "Unclassified", "failure_reported"
 			case body == "Failed to review PR\n\n<!-- pr-agent:review:failure -->":
 				a.Provider, a.Kind = "PR-Agent", "failure_reported"
 			case hasReviewMarker(body, "<!-- pr-agent:review:full -->"):

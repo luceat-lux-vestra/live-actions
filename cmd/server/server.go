@@ -31,7 +31,7 @@ type ingestAdapter struct{ h *handlers.WebhookHandler }
 
 func (a ingestAdapter) Ingest(ctx context.Context, eventType, deliveryID string, body []byte) ghws.IngestResult {
 	r := a.h.Ingest(ctx, eventType, deliveryID, body)
-	return ghws.IngestResult{Status: r.Status, Message: r.Message}
+	return ghws.IngestResult{Status: r.Status, Message: r.Message, QueueFull: r.QueueFull}
 }
 
 // SetupAndRun configures the router and starts the server
