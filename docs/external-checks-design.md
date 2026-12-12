@@ -263,9 +263,15 @@ refresh starts. Nonblank commit status context input is preserved verbatim.
 
 ## Review hardening: independent refresh outcomes
 
-The optional request cancellation signal also covers CSRF refresh after a
-403. A cancelled generation cannot initiate a retry or update the cached
-token after cancellation. Both source views preserve successful observation
+CSRF refreshes are single-flight within the client module, including
+initialization. Parallel callers share one cookie rotation but wait with
+independent cancellation signals. When the last waiter leaves, the shared
+fetch is cancelled; a replacement flight waits for it to settle. A delayed
+403 for a superseded token retries with the replacement instead of rotating
+the cookie again. A cancelled caller cannot initiate a retry, and an aborted
+shared fetch cannot update the cached token. This coordination is scoped to
+one client instance; it does not coordinate separate browser tabs.
+Both source views preserve successful observation
 results even if filter discovery fails; last successful filter choices remain
 available with an explicit warning until discovery succeeds again.
 Each response is published as soon as it settles, without waiting for

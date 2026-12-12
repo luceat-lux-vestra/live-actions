@@ -15,6 +15,18 @@ import type {
 
 let csrfToken: string | null = null
 
+interface CsrfRefresh {
+  controller: AbortController
+  promise: Promise<void>
+  waiters: number
+}
+
+let activeRefresh: CsrfRefresh | null = null
+
+function abortError(): DOMException {
+  return new DOMException('Request aborted', 'AbortError')
+}
+
 function getCsrfToken(): string | null {
   return csrfToken
 }
@@ -25,16 +37,62 @@ export async function initCsrf(): Promise<void> {
   await refreshCsrf()
 }
 
-// Force-refresh the CSRF token (called on init and after 403 errors)
-async function refreshCsrf(signal?: AbortSignal): Promise<void> {
+async function fetchCsrfToken(signal: AbortSignal): Promise<void> {
   try {
     const res = await fetch('/api/csrf', { credentials: 'same-origin', signal })
-    if (!res.ok || signal?.aborted) return
+    if (!res.ok || signal.aborted) return
     const data = await res.json()
-    if (!signal?.aborted && typeof data?.token === 'string' && data.token) csrfToken = data.token
+    if (!signal.aborted && typeof data?.token === 'string' && data.token) csrfToken = data.token
   } catch {
     // Non-fatal: API calls will fail with 403 if CSRF is missing
   }
+}
+
+// Callers wait independently. Only the last departing waiter may cancel
+// the shared fetch, so a filter change cannot cancel another caller's retry.
+async function waitForRefresh(refresh: CsrfRefresh, signal?: AbortSignal): Promise<void> {
+  refresh.waiters++
+  let onAbort: (() => void) | undefined
+  try {
+    if (!signal) {
+      await refresh.promise
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        onAbort = () => reject(abortError())
+        signal.addEventListener('abort', onAbort, { once: true })
+        refresh.promise.then(resolve, reject)
+        if (signal.aborted) onAbort()
+      })
+    }
+  } finally {
+    if (onAbort) signal?.removeEventListener('abort', onAbort)
+    refresh.waiters--
+    if (activeRefresh === refresh && refresh.waiters === 0) refresh.controller.abort()
+  }
+}
+
+// Coalesce concurrent refreshes, including init. A delayed 403 for a token
+// already replaced by another request does not need another cookie rotation.
+async function refreshCsrf(signal?: AbortSignal, rejectedToken?: string | null): Promise<void> {
+  if (signal?.aborted) throw abortError()
+  // Let a cancelled fetch settle before starting another cookie rotation.
+  while (activeRefresh?.controller.signal.aborted) {
+    await waitForRefresh(activeRefresh, signal)
+  }
+  if (signal?.aborted) throw abortError()
+  if (!activeRefresh) {
+    if (rejectedToken !== undefined && rejectedToken !== csrfToken) return
+    const controller = new AbortController()
+    const refresh: CsrfRefresh = {
+      controller,
+      waiters: 0,
+      promise: fetchCsrfToken(controller.signal).finally(() => {
+        if (activeRefresh === refresh) activeRefresh = null
+      }),
+    }
+    activeRefresh = refresh
+  }
+  await waitForRefresh(activeRefresh, signal)
 }
 
 function headers(): Record<string, string> {
@@ -45,6 +103,7 @@ function headers(): Record<string, string> {
 }
 
 async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const requestToken = getCsrfToken()
   const res = await fetch(url, {
     headers: headers(),
     credentials: 'same-origin',
@@ -52,8 +111,8 @@ async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   })
   if (res.status === 403) {
     // CSRF token may be stale after server restart — refresh and retry once
-    await refreshCsrf(signal)
-    if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
+    await refreshCsrf(signal, requestToken)
+    if (signal?.aborted) throw abortError()
     const retry = await fetch(url, {
       headers: headers(),
       credentials: 'same-origin',
