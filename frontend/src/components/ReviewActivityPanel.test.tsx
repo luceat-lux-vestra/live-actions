@@ -16,6 +16,7 @@ describe('ReviewActivityPanel', () => {
       ? Promise.resolve({ activity: [], next_before_id: 9 })
       : Promise.reject(new Error('unavailable')))
     render(<ReviewActivityPanel ready refreshSignal={0} connected />)
+    expect(screen.getByText(/most recently stored first/)).toBeInTheDocument()
     const next = screen.getByRole('button', { name: 'Next' })
     await waitFor(() => expect(next).toBeEnabled())
     fireEvent.click(next)
