@@ -115,7 +115,7 @@ func DecodeReviewActivity(eventType string, data []byte) (ReviewActivity, bool, 
 				a.Provider, a.Kind = "PR-Agent", "failure_reported"
 			case strings.HasPrefix(body, "## PR Reviewer Guide") && strings.Contains(body, "<!-- pr-agent:review:full -->"):
 				a.Provider, a.Kind, a.Mode = "PR-Agent", "review_published", "full"
-			case strings.HasPrefix(body, "## PR Reviewer Guide") && strings.Contains(body, "<!-- pr-agent:review:incremental -->"):
+			case strings.HasPrefix(body, "## Incremental PR Reviewer Guide") && strings.Contains(body, "<!-- pr-agent:review:incremental -->"):
 				a.Provider, a.Kind, a.Mode = "PR-Agent", "review_published", "incremental"
 			}
 		}
