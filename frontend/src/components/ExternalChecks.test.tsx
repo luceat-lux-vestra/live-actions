@@ -28,7 +28,7 @@ const state: CheckRunState = {
 
 describe('ExternalChecks', () => {
   beforeEach(() => {
-    getExternalCheckSummary.mockResolvedValue({ running: 3, pending: 2, stale: 1, unknown: 0, completed: 120 })
+    getExternalCheckSummary.mockResolvedValue({ running: 3, pending: 2, stale: 1, unknown: 0, completed: 120, active: [] })
     getCheckRunOptions.mockResolvedValue({
       repositories: [{ id: 12, label: 'owner/repo' }],
       providers: [{ id: 88, label: 'Arbitrary App' }],
@@ -55,6 +55,18 @@ describe('ExternalChecks', () => {
     await waitFor(() => expect(getExternalCheckSummary).toHaveBeenLastCalledWith('0', '0', false, expect.any(AbortSignal)))
     fireEvent.change(screen.getByLabelText('Provider'), { target: { value: '88' } })
     await waitFor(() => expect(getExternalCheckSummary).toHaveBeenLastCalledWith('0', '88', false, expect.any(AbortSignal)))
+  })
+
+  it('shows a nonterminal preview independently of the recent history page', async () => {
+    getExternalCheckSummary.mockResolvedValueOnce({
+      running: 1, pending: 0, stale: 0, unknown: 0, completed: 100,
+      active: [{ repository_id: 12, check_run_id: 91, repository: 'owner/repo', name: 'External CI build',
+        provider: 'Custom App', native_status: 'in_progress', category: 'running',
+        started_at: '2026-12-11T12:00:00Z', observed_at: '2026-12-11T12:01:00Z' }],
+    })
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    expect(await screen.findByText('External CI build')).toBeInTheDocument()
+    expect(await screen.findByText('Quality Gate')).toBeInTheDocument()
   })
 
   it('renders native values and uncertainty without unsafe links', async () => {

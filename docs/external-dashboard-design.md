@@ -15,7 +15,7 @@ identity and state rules. No external provider credentials are required by defau
   representative with conflicting evidence is unknown, not running. Aged observations
   are stale, not completed. Use the older of the chosen observation receipt and native
   start (when present) for freshness; a late delivery must not reset an old start.
-  Missing native start for an in-progress observation is unknown. Queued/requested/
+  Undated repeated observations of the same state use the earliest receipt as a conservative age bound. Missing native start for an in-progress observation is unknown. Queued/requested/
   pending/waiting observations may lack a start. Unknown native states remain unknown.
 * Commit statuses: one latest publication per repository, SHA and context; pending
   does not distinguish queued from running. Context is not an authenticated provider.
@@ -45,3 +45,5 @@ Repeated check IDs across repositories are distinct; duplicate deliveries do not
 increase counts. Native GitHub Actions checks do not double-count. Missing evidence
 is distinguishable from a confirmed zero. Preserve existing raw views and security
 boundaries. No regression in workflow metrics, SSE, retention or restart behavior.
+
+The summary response includes a bounded 25-identity nonterminal preview from the same classified SQL snapshot as the counters, ordered by running, pending, then uncertain/stale. The complete raw evidence views remain independently paginated.

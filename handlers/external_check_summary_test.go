@@ -20,7 +20,7 @@ func TestExternalCheckSummaryAPI(t *testing.T) {
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/external-checks/summary?repository_id=12&app_id=88", nil))
 	require.Equal(t, http.StatusOK, w.Code)
-	require.JSONEq(t, `{"running":4,"pending":0,"stale":0,"unknown":0,"completed":0}`, w.Body.String())
+	require.JSONEq(t, `{"running":4,"pending":0,"stale":0,"unknown":0,"completed":0,"active":null}`, w.Body.String())
 	for _, query := range []string{"repository_id=-1", "app_id=-2", "include_native=bad"} {
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/external-checks/summary?"+query, nil))

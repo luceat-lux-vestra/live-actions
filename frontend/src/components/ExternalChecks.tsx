@@ -175,8 +175,28 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
           ))}
         </div>
         {currentSummary?.error && <p className="text-xs text-amber-400">Could not refresh check overview. {currentSummary.data ? 'Showing the last successful result.' : 'Counts unavailable.'} <button type="button" className={buttonClass} onClick={() => setRetry((value) => value + 1)}>Retry overview</button></p>}
-        {currentSummary?.data && Object.values(currentSummary.data).every((count) => count === 0) && <p className="text-xs text-gray-400">No retained check evidence in this scope.</p>}
+        {currentSummary?.data && [currentSummary.data.running, currentSummary.data.pending, currentSummary.data.stale, currentSummary.data.unknown, currentSummary.data.completed].every((count) => count === 0) && <p className="text-xs text-gray-400">No retained check evidence in this scope.</p>}
       </section>
+      {currentSummary?.data && <section className="space-y-2" aria-label="Nonterminal check preview">
+        <h2 className="text-sm font-semibold text-gray-200">Nonterminal checks</h2>
+        <p className="text-xs text-gray-400">Running and pending observations first, then stale and unknown. Showing up to 25 identities in this scope.</p>
+        {currentSummary.data.active.length === 0 ? <p className="rounded-lg border border-gray-800 p-4 text-sm text-gray-400">No observed nonterminal checks.</p> :
+          <div className="overflow-x-auto rounded-lg border border-gray-800">
+            <table className="w-full text-left text-sm text-gray-200">
+              <thead className="bg-gray-900 text-xs text-gray-400"><tr>{['Check / Repository', 'Provider', 'Category', 'Native state', 'Started', 'Observation received'].map((label) => <th key={label} scope="col" className="px-3 py-3">{label}</th>)}</tr></thead>
+              <tbody>{currentSummary.data.active.map((check) => <tr key={check.repository_id + ':' + check.check_run_id} className="border-t border-gray-800">
+                <td className="px-3 py-3">{check.name}<div className="text-xs text-gray-500">{check.repository}</div></td>
+                <td className="px-3 py-3">{check.provider}</td>
+                <td className="px-3 py-3">{check.category}</td>
+                <td className="px-3 py-3">{check.native_status.replace(/_/g, ' ')}</td>
+                <td className="px-3 py-3 text-xs text-gray-400">{check.started_at ? new Date(check.started_at).toLocaleString() : 'Unknown'}</td>
+                <td className="px-3 py-3 text-xs text-gray-400">{new Date(check.observed_at).toLocaleString()}</td>
+              </tr>)}</tbody>
+            </table>
+          </div>}
+        {currentSummary.data.running + currentSummary.data.pending + currentSummary.data.stale + currentSummary.data.unknown > currentSummary.data.active.length &&
+          <p className="text-xs text-gray-400">Preview truncated. Use the check history filters below to inspect additional identities.</p>}
+      </section>}
       {optionsUnavailable && <p role="status" className="text-xs text-amber-400">Filter choices could not be refreshed. Previously loaded choices remain available.</p>}
       {options.truncated && <p role="status" className="text-xs text-amber-400">Filter choices are limited to 500 per category.</p>}
       {!current && <p role="status" className="text-sm text-gray-400">Loading checks…</p>}

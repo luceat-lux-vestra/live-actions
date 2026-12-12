@@ -236,10 +236,23 @@ export interface ReviewActivityResponse {
   next_before_id: number
 }
 
+export interface ExternalActiveCheck {
+  repository_id: number
+  check_run_id: number
+  repository: string
+  name: string
+  provider: string
+  native_status: string
+  category: 'running' | 'pending' | 'stale' | 'unknown'
+  started_at: string | null
+  observed_at: string
+}
+
 export interface ExternalCheckSummary {
   running: number
   pending: number
   stale: number
   unknown: number
   completed: number
+  active: ExternalActiveCheck[]
 }
