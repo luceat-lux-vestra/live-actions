@@ -97,11 +97,11 @@ func DecodeReviewActivity(eventType string, data []byte) (ReviewActivity, bool, 
 			a.Provider = "CodeRabbit"
 			if eventType == "pull_request_review" {
 				a.Kind = "review_published"
-			} else if strings.Contains(body, "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->") ||
-				(strings.Contains(body, "<!-- This is an auto-generated reply by CodeRabbit -->") &&
-					strings.Contains(body, "Your included review limit is currently reached")) {
+			} else if hasReviewMarker(m.Body, "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->") ||
+				(hasReviewMarker(m.Body, "<!-- This is an auto-generated reply by CodeRabbit -->") &&
+					hasCodeRabbitRateLimitReply(body)) {
 				a.Kind = "rate_limit_observed"
-			} else if strings.Contains(body, "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->") {
+			} else if hasReviewMarker(m.Body, "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->") {
 				a.Kind = "progress_observed"
 			}
 		} else if eventType == "issue_comment" {
@@ -159,6 +159,18 @@ func hasReviewMarker(body, marker string) bool {
 		}
 		if line == marker {
 			return true
+		}
+	}
+	return false
+}
+
+func hasCodeRabbitRateLimitReply(body string) bool {
+	const marker = "<!-- This is an auto-generated reply by CodeRabbit -->"
+	for _, line := range strings.SplitN(body, "\n", 11)[:min(10, len(strings.SplitN(body, "\n", 11)))] {
+		if strings.TrimSpace(line) == marker {
+			// Only the first nonblank line after the envelope is a reply.
+			_, rest, ok := strings.Cut(body, marker)
+			return ok && strings.HasPrefix(strings.TrimLeft(rest, "\r\n"), "Your included review limit is currently reached")
 		}
 	}
 	return false

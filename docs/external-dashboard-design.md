@@ -102,3 +102,5 @@ Authentication and authorization architecture is outside this contribution. The 
 
 ## Replay regression fix
 Transient persisted delivery failures defer eligibility for 30 seconds, without modifying native or receipt timestamps or discarding the payload. Both scheduled and shutdown replay skip not-yet-eligible rows; they remain pending across restarts. Known malformed workflow JSON is permanent, while database failures remain retryable. This addresses the shared replay regression introduced by retaining transient external-check failures. It is not a new queue, dead-letter service, or delivery guarantee.
+
+Final review hardening: coalesce summary queries by scope even across invalidation; other scopes wait within the request deadline for a query slot. A completed snapshot from an invalidated flight is never cached. Same-query history refresh failures preserve last successful rows with an explicit warning. Synthetic stale completion timestamps do not prolong retention.

@@ -44,7 +44,9 @@ func TestCheckRunObservationsPreserveOutOfOrderEvidence(t *testing.T) {
 	require.True(t, inserted)
 
 	// A retry cannot replace the first observation or change receipt time.
-	inserted, err = db.StoreCheckRunObservation(ctx, done, "delivery-completed", receivedAt.Add(time.Hour))
+	duplicate := done
+	duplicate.CheckRun.Conclusion = "failure"
+	inserted, err = db.StoreCheckRunObservation(ctx, duplicate, "delivery-completed", receivedAt.Add(time.Hour))
 	require.NoError(t, err)
 	require.False(t, inserted)
 

@@ -95,3 +95,36 @@ func TestExternalSummaryCacheReturnsInvalidatedFlightWithoutCaching(t *testing.T
 	require.EqualValues(t, 2, third.Running)
 	require.EqualValues(t, 2, calls.Load())
 }
+
+func TestExternalSummaryCacheOneFlightAcrossInvalidations(t *testing.T) {
+	var c externalSummaryCache
+	key := externalSummaryKey{maxAge: time.Hour}
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int64
+	load := func(context.Context) (ExternalCheckSummary, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			close(started)
+			<-release
+		}
+		return ExternalCheckSummary{Running: n}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.get(ctx, key, load)
+		done <- err
+	}()
+	<-started
+	c.invalidate()
+	c.mu.Lock()
+	require.Len(t, c.flights, 1)
+	require.NotNil(t, c.flights[key])
+	c.mu.Unlock()
+	close(release)
+	require.NoError(t, <-done)
+	next, err := c.get(ctx, key, load)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, next.Running)
+}

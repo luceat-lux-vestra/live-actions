@@ -299,3 +299,24 @@ func TestCleanupPreservesRecentlyFinishedJobs(t *testing.T) {
 	require.Len(t, runs, 1)
 	require.EqualValues(t, 41, runs[0].ID)
 }
+
+func TestCleanupIgnoresSyntheticStaleCompletionTime(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-48 * time.Hour)
+	run := newRun(41, models.JobStatusInProgress)
+	run.CreatedAt, run.UpdatedAt, run.RunStartedAt = old, old, old
+	_, err := db.AddOrUpdateRun(ctx, run, old)
+	require.NoError(t, err)
+	job := newJob(1, models.JobStatusQueued)
+	job.RunID, job.CreatedAt, job.StartedAt = 41, old, old
+	_, err = db.AddOrUpdateJob(ctx, job, old)
+	require.NoError(t, err)
+	_, err = db.writeDB.ExecContext(ctx, "UPDATE workflow_jobs SET status = 'stale', completed_at = ? WHERE id = 1", now.Format(time.RFC3339))
+	require.NoError(t, err)
+	runs, jobs, _, err := db.CleanupOldData(ctx, 24*time.Hour)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, jobs)
+	require.EqualValues(t, 1, runs)
+}

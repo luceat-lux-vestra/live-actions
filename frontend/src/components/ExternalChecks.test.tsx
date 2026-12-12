@@ -125,6 +125,18 @@ describe('ExternalChecks', () => {
     expect(await screen.findByText(source === 'checks' ? 'Quality Gate' : 'custom/quality')).toBeInTheDocument()
   })
 
+  it.each(['checks', 'statuses'] as const)('retains same-page %s rows after a refresh error', async (source) => {
+    const api = source === 'checks' ? getCheckRunStates : getCommitStatusStates
+    const { rerender } = render(<ExternalChecks ready refreshSignal={0} connected />)
+    if (source === 'statuses') fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    const row = source === 'checks' ? 'Quality Gate' : 'custom/quality'
+    expect(await screen.findByText(row)).toBeInTheDocument()
+    api.mockRejectedValueOnce(new Error('refresh failed'))
+    rerender(<ExternalChecks ready refreshSignal={1} connected />)
+    expect(await screen.findByText(/Showing last successful result/)).toBeInTheDocument()
+    expect(screen.getByText(row)).toBeInTheDocument()
+  })
+
   it('renders native values and uncertainty without unsafe links', async () => {
     render(<ExternalChecks ready refreshSignal={0} connected />)
     expect(await screen.findByText('Quality Gate')).toBeInTheDocument()

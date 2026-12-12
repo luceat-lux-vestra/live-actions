@@ -128,7 +128,7 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
           if (!signal.aborted) setResult({ key, data })
         },
         () => {
-          if (!signal.aborted) setResult({ key, error: 'Could not load check observations.' })
+          if (!signal.aborted) setResult(previous => ({ key, data: previous?.key === key ? previous.data : undefined, error: 'Could not load check observations.' }))
         },
       ),
     ])
@@ -215,7 +215,7 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
       {!current && <p role="status" className="text-sm text-gray-400">Loading checks…</p>}
       {current?.error && (
         <div role="alert" className="text-sm text-gray-300">
-          {current.error} <button className={buttonClass} onClick={() => setRetry((value) => value + 1)}>Retry</button>
+          {current.error} {current.data && 'Showing last successful result.'} <button className={buttonClass} onClick={() => setRetry((value) => value + 1)}>Retry</button>
         </div>
       )}
       {current?.data && (
@@ -280,7 +280,7 @@ function CommitStatuses({ ready, refreshSignal, connected }: LiveCheckProps) {
           if (!signal.aborted) setResult({ key, data })
         },
         () => {
-          if (!signal.aborted) setResult({ key, error: 'Could not load commit statuses.' })
+          if (!signal.aborted) setResult(previous => ({ key, data: previous?.key === key ? previous.data : undefined, error: 'Could not load commit statuses.' }))
         },
       ),
     ])
@@ -318,7 +318,7 @@ function CommitStatuses({ ready, refreshSignal, connected }: LiveCheckProps) {
       {options.truncated && <p role="status" className="text-xs text-amber-400">Filter choices are limited to 500 per category.</p>}
       {!current && <p role="status" className="text-sm text-gray-400">Loading commit statuses…</p>}
       {current?.error && <div role="alert" className="text-sm text-gray-300">
-        {current.error} <button type="button" className={buttonClass} onClick={() => setRetry((value) => value + 1)}>Retry</button>
+        {current.error} {current.data && 'Showing last successful result.'} <button type="button" className={buttonClass} onClick={() => setRetry((value) => value + 1)}>Retry</button>
       </div>}
       {current?.data && (
         <>

@@ -33,6 +33,8 @@ func TestDecodeReviewActivity(t *testing.T) {
 		{"rate limited summary", "edited", "coderabbitai[bot]", "Bot", "<!-- coderabbit-ai-generated:v1 -->\n<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->", "rate_limit_observed", "CodeRabbit", ""},
 		{"rate limited reply", "created", "coderabbitai[bot]", "Bot", "<!-- coderabbit-ai-generated:v1 -->\n<!-- This is an auto-generated reply by CodeRabbit -->\nYour included review limit is currently reached", "rate_limit_observed", "CodeRabbit", ""},
 		{"quota reply", "created", "coderabbitai[bot]", "Bot", "<!-- coderabbit-ai-generated:v1 -->\n<!-- This is an auto-generated reply by CodeRabbit -->\nMore reviews will be available in 25 minutes.", "", "CodeRabbit", ""},
+		{"quoted status", "created", "coderabbitai[bot]", "Bot", "<!-- coderabbit-ai-generated:v1 -->\n> <!-- This is an auto-generated comment: rate limited by coderabbit.ai -->", "", "CodeRabbit", ""},
+		{"fenced status", "created", "coderabbitai[bot]", "Bot", "<!-- coderabbit-ai-generated:v1 -->\n```html\n<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->\n```", "", "CodeRabbit", ""},
 		{"progress", "edited", "coderabbitai[bot]", "Bot", "<!-- coderabbit-ai-generated:v1 -->\n<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->", "progress_observed", "CodeRabbit", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
