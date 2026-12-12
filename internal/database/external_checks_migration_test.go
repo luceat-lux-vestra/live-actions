@@ -51,7 +51,7 @@ func TestExternalChecksUpgradeExistingDatabase(t *testing.T) {
 
 	var versions int
 	require.NoError(t, r.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&versions))
-	require.Equal(t, 6, versions)
+	require.Equal(t, 7, versions)
 	var legacyAttempt int64
 	require.NoError(t, r.QueryRow("SELECT run_attempt FROM workflow_runs WHERE id = 1").Scan(&legacyAttempt))
 	require.Zero(t, legacyAttempt)

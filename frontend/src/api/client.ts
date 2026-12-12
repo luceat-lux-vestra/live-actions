@@ -13,6 +13,7 @@ import type {
   CommitStatusStatesResponse,
   ReviewActivityResponse,
   ExternalCheckSummary,
+  ExternalCheckHistory,
 } from './types'
 
 // End-to-end budget for a JSON request, including CSRF recovery and body
@@ -250,4 +251,11 @@ export function getExternalCheckSummary(repositoryId: string, appId: string, inc
     repository_id: repositoryId, app_id: appId, include_native: String(includeNative),
   })
   return fetchJson('/api/external-checks/summary?' + params.toString(), signal)
+}
+
+export function getExternalCheckHistory(repositoryId: string, appId: string, includeNative: boolean, period: Period, signal?: AbortSignal): Promise<ExternalCheckHistory> {
+  const params = new URLSearchParams({
+    repository_id: repositoryId, app_id: appId, include_native: String(includeNative), period,
+  })
+  return fetchJson('/api/external-checks/history?' + params.toString(), signal)
 }

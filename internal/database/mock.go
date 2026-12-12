@@ -207,3 +207,9 @@ func (m *MockDatabase) SummarizeExternalChecks(ctx context.Context, repositoryID
 	summary, _ := args.Get(0).(ExternalCheckSummary)
 	return summary, args.Error(1)
 }
+
+func (m *MockDatabase) GetExternalCheckHistory(ctx context.Context, repositoryID, appID int64, excludeNative bool, from, until time.Time, bucket time.Duration) (ExternalCheckHistory, error) {
+	args := m.Called(ctx, repositoryID, appID, excludeNative, from, until, bucket)
+	history, _ := args.Get(0).(ExternalCheckHistory)
+	return history, args.Error(1)
+}

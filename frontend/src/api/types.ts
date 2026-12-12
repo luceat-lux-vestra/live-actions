@@ -257,3 +257,20 @@ export interface ExternalCheckSummary {
   completed: number
   active: ExternalActiveCheck[]
 }
+
+export interface ExternalCheckHistoryPoint {
+  timestamp: number
+  completed: number
+  failed: number
+}
+
+export interface ExternalCheckHistory {
+  from: string
+  until: string
+  bucket_seconds: number
+  completed: number
+  failed: number
+  duration_samples: number
+  avg_duration_seconds: number | null
+  points: ExternalCheckHistoryPoint[]
+}

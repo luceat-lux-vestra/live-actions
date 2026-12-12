@@ -9,6 +9,7 @@ const { getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExterna
   getCommitStatusStates: vi.fn(),
   getExternalCheckSummary: vi.fn(),
 }))
+vi.mock('./ExternalActivityChart', () => ({ ExternalActivityChart: () => null }))
 vi.mock('../api/client', () => ({ getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary }))
 
 const state: CheckRunState = {

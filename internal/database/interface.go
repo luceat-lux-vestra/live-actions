@@ -41,6 +41,9 @@ type DatabaseInterface interface {
 	// SummarizeExternalChecks counts retained check identities in the selected scope.
 	SummarizeExternalChecks(ctx context.Context, repositoryID, appID int64, excludeNative bool, cutoff time.Time) (ExternalCheckSummary, error)
 
+	// GetExternalCheckHistory returns period-bounded observed completion statistics.
+	GetExternalCheckHistory(ctx context.Context, repositoryID, appID int64, excludeNative bool, from, until time.Time, bucket time.Duration) (ExternalCheckHistory, error)
+
 	// GetCheckRunOptions discovers retained repository and provider identities.
 	GetCheckRunOptions(ctx context.Context) (models.CheckRunOptions, error)
 

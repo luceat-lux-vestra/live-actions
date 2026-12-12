@@ -1,4 +1,5 @@
 import { useCallback, useState } from 'react'
+import { ExternalActivityChart } from './ExternalActivityChart'
 import { ReviewActivityPanel } from './ReviewActivityPanel'
 import { useQueuedRefresh } from '../hooks/useQueuedRefresh'
 import { getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary } from '../api/client'
@@ -187,6 +188,7 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
         {currentSummary?.error && <p className="text-xs text-amber-400">Could not refresh check overview. {currentSummary.data ? 'Showing the last successful result.' : 'Counts unavailable.'} <button type="button" className={buttonClass} onClick={() => setSummaryRetry((value) => value + 1)}>Retry overview</button></p>}
         {currentSummary?.data && [currentSummary.data.running, currentSummary.data.pending, currentSummary.data.stale, currentSummary.data.unknown, currentSummary.data.completed].every((count) => count === 0) && <p className="text-xs text-gray-400">No retained check evidence in this scope.</p>}
       </section>
+      <ExternalActivityChart ready={ready} refreshSignal={refreshSignal} connected={connected} repositoryId={repositoryId} appId={appId} includeNative={includeNative} />
       {currentSummary?.data && <section className="space-y-2" aria-label="Nonterminal check preview">
         <h2 className="text-sm font-semibold text-gray-200">Nonterminal checks</h2>
         <p className="text-xs text-gray-400">Running and pending observations first, then stale and unknown. Showing up to 25 identities in this scope.</p>

@@ -60,3 +60,19 @@ history pagination or status. Its retry is independent from the history query.
 Fallback polling runs after 30 seconds of idle time following a completed refresh
 batch; live invalidations already trigger refreshes. Multi-client summary query
 cost remains subject to production benchmarking and further optimization.
+
+## Observed completion history
+The period chart counts the currently selected representative completion of each
+retained check identity by its native completion time, within a half-open rolling
+window. It does not reconstruct concurrent running/pending counts or attempt
+history from missing intermediate events. Missing completion times are excluded.
+Failure means the native conclusion is exactly failure; other conclusions are
+included in completed, not relabelled as failure. Mean timestamp duration uses
+non-skipped completions with valid native start/end timestamps; the sample count
+is displayed. No valid duration samples means unavailable, not zero.
+The bounded bucket response and separate scope/period request generation are
+independent of raw history pagination. Migration 7 adds a partial completion-time
+index without rewriting deployed data. The query still resolves each candidate
+against all observations of that identity, so a later reopen is not counted as
+a current completed identity. The period chart is retrospective observed evidence,
+not a complete provider execution log; retention and delivery gaps limit coverage.
