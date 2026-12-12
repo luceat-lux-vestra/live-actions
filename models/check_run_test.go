@@ -120,3 +120,12 @@ func TestDecodeCheckRunEventRejectsInvalidPayload(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeCheckRunRejectsUnsortableOrUnencodableTimes(t *testing.T) {
+	for _, stamp := range []string{"2026-12-11T12:00:00+24:00", "9999-12-31T23:59:59-01:00", "0000-01-01T00:00:00+01:00"} {
+		payload := strings.Replace(checkPayload, `"started_at":null`, `"started_at":"`+stamp+`"`, 1)
+		if _, err := DecodeCheckRunEvent([]byte(payload)); err == nil {
+			t.Errorf("accepted invalid timestamp %q", stamp)
+		}
+	}
+}

@@ -48,6 +48,9 @@ func DecodeCommitStatusEvent(data []byte) (CommitStatusEvent, error) {
 	if _, err := hex.DecodeString(event.SHA); err != nil {
 		return CommitStatusEvent{}, fmt.Errorf("invalid status commit SHA: %w", err)
 	}
+	if !validExternalTimestamp(&event.CreatedAt) || !validExternalTimestamp(event.UpdatedAt) {
+		return CommitStatusEvent{}, fmt.Errorf("invalid status timestamp range or timezone")
+	}
 	event.SHA = strings.ToLower(event.SHA)
 	return event, nil
 }

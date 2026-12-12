@@ -21,6 +21,8 @@ func TestDecodeCommitStatusEvent(t *testing.T) {
 		strings.Replace(commitStatusPayload, `"id":41`, `"id":0`, 1),
 		strings.Replace(commitStatusPayload, `"ci/quality"`, `""`, 1),
 		strings.Replace(commitStatusPayload, `"2026-12-11T12:00:00Z"`, "null", 1),
+		strings.Replace(commitStatusPayload, "2026-12-11T12:00:00Z", "9999-12-31T23:59:59-01:00", 1),
+		strings.Replace(commitStatusPayload, "2026-12-11T12:00:00Z", "2026-12-11T12:00:00+24:00", 1),
 		strings.Replace(commitStatusPayload, `"ABCDEF0123456789012345678901234567890123"`, `"bad"`, 1),
 	} {
 		if _, err := DecodeCommitStatusEvent([]byte(payload)); err == nil {

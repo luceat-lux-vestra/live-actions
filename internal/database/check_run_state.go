@@ -96,6 +96,18 @@ func (db *DBWrapper) ListCheckRunStates(ctx context.Context, filter models.Check
 	// Walk first observations in descending cursor order and project each
 	// candidate using its indexed identity. Avoid ranking the entire retained
 	// history on every refresh; selective filters may still require a scan.
+	// Compose only fixed SQL fragments; values remain bound parameters.
+	where := "1=1"
+	args := make([]any, 0, 8)
+	if filter.RepositoryID != 0 {
+		where += " AND first.repository_id = ?"
+		args = append(args, filter.RepositoryID)
+	}
+	if filter.BeforeID != 0 {
+		where += " AND first.id < ?"
+		args = append(args, filter.BeforeID)
+	}
+	args = append(args, filter.Status, filter.Status, filter.ExcludeNativeActions, filter.AppID, filter.AppID, filter.Limit)
 	rows, err := db.readDB.QueryContext(ctx, `
 		WITH evidence AS NOT MATERIALIZED (
 			SELECT `+checkEvidenceColumns+` FROM check_run_observations
@@ -107,8 +119,7 @@ func (db *DBWrapper) ListCheckRunStates(ctx context.Context, filter models.Check
 				WHERE candidate.repository_id = first.repository_id AND candidate.check_run_id = first.check_run_id
 				ORDER BY `+checkEvidenceOrder+` LIMIT 1
 			)
-			WHERE (? = 0 OR first.repository_id = ?)
-				AND (? = 0 OR first.id < ?)
+			WHERE `+where+`
 				AND NOT EXISTS (
 					SELECT 1 FROM check_run_observations earlier
 					WHERE earlier.repository_id = first.repository_id AND earlier.check_run_id = first.check_run_id
@@ -129,8 +140,7 @@ func (db *DBWrapper) ListCheckRunStates(ctx context.Context, filter models.Check
 				WHERE other.repository_id = chosen.repository_id AND other.check_run_id = chosen.check_run_id),
 			(`+checkUncertaintyQuery+`), chosen.first_id
 		FROM page chosen ORDER BY chosen.first_id DESC`,
-		filter.RepositoryID, filter.RepositoryID, filter.BeforeID, filter.BeforeID,
-		filter.Status, filter.Status, filter.ExcludeNativeActions, filter.AppID, filter.AppID, filter.Limit)
+		args...)
 	if err != nil {
 		return nil, fmt.Errorf("list check states: %w", err)
 	}

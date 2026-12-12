@@ -363,3 +363,26 @@ func TestQueuedFilterKeepsUnknownAndNewerAttemptEvidence(t *testing.T) {
 		require.NotEqualValues(t, 2, run.ID)
 	}
 }
+
+func TestLateJobAttemptEnrichesCompletedJobWithoutRegression(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	job := newJob(1, models.JobStatusCompleted)
+	job.RunID, job.Conclusion = 41, "success"
+	job.CompletedAt = now
+	_, err := db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	late := job
+	late.Status, late.Conclusion, late.RunAttempt = models.JobStatusQueued, "", 2
+	late.CompletedAt = time.Time{}
+	changed, err := db.AddOrUpdateJob(ctx, late, now.Add(time.Second))
+	require.NoError(t, err)
+	require.True(t, changed)
+	got, err := db.GetWorkflowJobByID(ctx, job.ID)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, got.RunAttempt)
+	require.Equal(t, models.JobStatusCompleted, got.Status)
+	require.Equal(t, "success", got.Conclusion)
+	require.False(t, got.CompletedAt.IsZero())
+}

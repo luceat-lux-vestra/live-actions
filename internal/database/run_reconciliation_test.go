@@ -313,8 +313,9 @@ func TestCleanupIgnoresSyntheticStaleCompletionTime(t *testing.T) {
 	job.RunID, job.CreatedAt, job.StartedAt = 41, old, old
 	_, err = db.AddOrUpdateJob(ctx, job, old)
 	require.NoError(t, err)
-	_, err = db.writeDB.ExecContext(ctx, "UPDATE workflow_jobs SET status = 'stale', completed_at = ? WHERE id = 1", now.Format(time.RFC3339))
+	marked, err := db.CleanupStaleJobs(ctx, time.Hour)
 	require.NoError(t, err)
+	require.EqualValues(t, 1, marked)
 	runs, jobs, _, err := db.CleanupOldData(ctx, 24*time.Hour)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, jobs)

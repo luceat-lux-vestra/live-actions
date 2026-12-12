@@ -82,5 +82,19 @@ func DecodeCheckRunEvent(data []byte) (CheckRunEvent, error) {
 	if event.Action == "completed" && event.CheckRun.Status != "completed" {
 		return CheckRunEvent{}, fmt.Errorf("completed check_run action has nonterminal status")
 	}
+	if !validExternalTimestamp(event.CheckRun.StartedAt) || !validExternalTimestamp(event.CheckRun.CompletedAt) {
+		return CheckRunEvent{}, fmt.Errorf("invalid check_run timestamp range or timezone")
+	}
 	return event, nil
+}
+
+// The persisted ordering key uses four-digit UTC years. Reject timestamps
+// outside that domain or timestamps Go cannot encode as RFC3339, before
+// they reach the retry queue. Missing optional timestamps remain unknown.
+func validExternalTimestamp(stamp *time.Time) bool {
+	if stamp == nil {
+		return true
+	}
+	_, err := stamp.MarshalJSON()
+	return err == nil && stamp.UTC().Year() >= 0 && stamp.UTC().Year() <= 9999
 }

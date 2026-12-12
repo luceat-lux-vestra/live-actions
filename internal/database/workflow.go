@@ -90,17 +90,20 @@ func (db *DBWrapper) AddOrUpdateJob(ctx context.Context, workflowJob models.Work
 			workflowJob.RunAttempt = existingAttempt
 		}
 		existing := models.JobStatus(existingStatus)
-		if models.IsTerminalJobStatus(existing) && existing == workflowJob.Status &&
-			existingConclusion == workflowJob.Conclusion && existingAttempt == 0 && workflowJob.RunAttempt > 0 {
-			// A matching terminal replay may enrich attempt metadata without
-			// overwriting any lifecycle fields or timestamps.
+		existingPrio, existingKnown := models.JobStatusPriority(existing)
+		blocked := models.IsTerminalJobStatus(existing) || (existingKnown && incomingPrio < existingPrio)
+		// The job ID and parent run identify the same job even when its
+		// lifecycle event arrives late. Enrich only missing attempt metadata.
+		// Conflicting terminal outcomes remain rejected.
+		if blocked && existingAttempt == 0 && workflowJob.RunAttempt > 0 &&
+			(!models.IsTerminalJobStatus(workflowJob.Status) ||
+				(existing == workflowJob.Status && existingConclusion == workflowJob.Conclusion)) {
 			if _, err := tx.ExecContext(ctx, "UPDATE workflow_jobs SET run_attempt = ? WHERE id = ?", workflowJob.RunAttempt, workflowJob.ID); err != nil {
 				_ = tx.Rollback()
 				return false, err
 			}
 			return true, tx.Commit()
 		}
-		existingPrio, existingKnown := models.JobStatusPriority(existing)
 		switch {
 		case models.IsTerminalJobStatus(existing) && existing == workflowJob.Status:
 			// Idempotent replay of the final state — nothing to do.
