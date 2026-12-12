@@ -3,12 +3,13 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { ExternalChecks } from './ExternalChecks'
 import type { CheckRunState } from '../api/types'
 
-const { getCheckRunOptions, getCheckRunStates, getCommitStatusStates } = vi.hoisted(() => ({
+const { getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary } = vi.hoisted(() => ({
   getCheckRunOptions: vi.fn(),
   getCheckRunStates: vi.fn(),
   getCommitStatusStates: vi.fn(),
+  getExternalCheckSummary: vi.fn(),
 }))
-vi.mock('../api/client', () => ({ getCheckRunOptions, getCheckRunStates, getCommitStatusStates }))
+vi.mock('../api/client', () => ({ getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary }))
 
 const state: CheckRunState = {
   first_observation_id: 1,
@@ -27,6 +28,7 @@ const state: CheckRunState = {
 
 describe('ExternalChecks', () => {
   beforeEach(() => {
+    getExternalCheckSummary.mockResolvedValue({ running: 3, pending: 2, stale: 1, unknown: 0, completed: 120 })
     getCheckRunOptions.mockResolvedValue({
       repositories: [{ id: 12, label: 'owner/repo' }],
       providers: [{ id: 88, label: 'Arbitrary App' }],
@@ -43,6 +45,16 @@ describe('ExternalChecks', () => {
   afterEach(() => {
     cleanup()
     vi.resetAllMocks()
+  })
+
+  it('shows summary counts for the full scope and keeps them independent of pagination', async () => {
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    expect(await screen.findByText('120')).toBeInTheDocument()
+    await screen.findByRole('option', { name: 'Arbitrary App (88)' })
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    await waitFor(() => expect(getExternalCheckSummary).toHaveBeenLastCalledWith('0', '0', false, expect.any(AbortSignal)))
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: '88' } })
+    await waitFor(() => expect(getExternalCheckSummary).toHaveBeenLastCalledWith('0', '88', false, expect.any(AbortSignal)))
   })
 
   it('renders native values and uncertainty without unsafe links', async () => {

@@ -235,3 +235,11 @@ export interface ReviewActivityResponse {
   activity: ReviewActivity[]
   next_before_id: number
 }
+
+export interface ExternalCheckSummary {
+  running: number
+  pending: number
+  stale: number
+  unknown: number
+  completed: number
+}

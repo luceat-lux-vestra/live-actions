@@ -152,7 +152,9 @@ the existing retention policy; comment bodies do not enter the spill queue.
 WebSocket ingestion distinguishes queue saturation (`ws_queue_full`) from other
 unavailability (`ws_unavailable`), including synchronous persistence failures.
 
-## External Checks
+## External Dashboard
+
+The Check overview counts retained check identities across the selected repository and app, independently of table pagination. Observed running and pending counts are not verified provider execution counts. Aged nonterminal observations are marked stale using the independent `EXTERNAL_CHECK_STALE_HOURS` setting (default 24). Unknown or ambiguous nonterminal observations are excluded from running. Commit statuses and review activity remain separate evidence views; they are not added to these counts.
 
 The External Checks page displays observed GitHub Check Runs and legacy commit
 statuses independently from the workflow dashboard. No provider-specific

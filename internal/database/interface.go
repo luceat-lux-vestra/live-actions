@@ -38,6 +38,9 @@ type DatabaseInterface interface {
 	// ListCheckRunStates returns a filtered page of representative observations.
 	ListCheckRunStates(ctx context.Context, filter models.CheckRunFilter) ([]models.CheckRunState, error)
 
+	// SummarizeExternalChecks counts retained check identities in the selected scope.
+	SummarizeExternalChecks(ctx context.Context, repositoryID, appID int64, excludeNative bool, cutoff time.Time) (ExternalCheckSummary, error)
+
 	// GetCheckRunOptions discovers retained repository and provider identities.
 	GetCheckRunOptions(ctx context.Context) (models.CheckRunOptions, error)
 

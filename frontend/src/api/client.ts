@@ -12,6 +12,7 @@ import type {
   CommitStatusQuery,
   CommitStatusStatesResponse,
   ReviewActivityResponse,
+  ExternalCheckSummary,
 } from './types'
 
 // End-to-end budget for a JSON request, including CSRF recovery and body
@@ -242,4 +243,11 @@ export function getCommitStatusStates(query: CommitStatusQuery, signal?: AbortSi
 export function getReviewActivity(beforeId: string, signal?: AbortSignal): Promise<ReviewActivityResponse> {
   const params = new URLSearchParams({ before_id: beforeId, limit: '25' })
   return fetchJson('/api/review-activity?' + params.toString(), signal)
+}
+
+export function getExternalCheckSummary(repositoryId: string, appId: string, includeNative: boolean, signal?: AbortSignal): Promise<ExternalCheckSummary> {
+  const params = new URLSearchParams({
+    repository_id: repositoryId, app_id: appId, include_native: String(includeNative),
+  })
+  return fetchJson('/api/external-checks/summary?' + params.toString(), signal)
 }

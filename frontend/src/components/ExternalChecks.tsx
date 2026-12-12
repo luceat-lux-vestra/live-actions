@@ -1,8 +1,8 @@
 import { useCallback, useState } from 'react'
 import { ReviewActivityPanel } from './ReviewActivityPanel'
 import { useQueuedRefresh } from '../hooks/useQueuedRefresh'
-import { getCheckRunOptions, getCheckRunStates, getCommitStatusStates } from '../api/client'
-import type { CheckRunOption, CheckRunOptions, CheckRunState, CheckRunStatesResponse, CommitStatusStatesResponse } from '../api/types'
+import { getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary } from '../api/client'
+import type { CheckRunOption, CheckRunOptions, CheckRunState, CheckRunStatesResponse, CommitStatusStatesResponse, ExternalCheckSummary } from '../api/types'
 
 // Match the API's Unicode code-point limit (HTML maxLength counts UTF-16).
 const contextCharacterLimit = 512
@@ -86,6 +86,9 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
   const [options, setOptions] = useState(emptyOptions)
   const [optionsUnavailable, setOptionsUnavailable] = useState(false)
   const [result, setResult] = useState<{ key: string; data?: CheckRunStatesResponse; error?: string } | null>(null)
+  const [summary, setSummary] = useState<{ key: string; data?: ExternalCheckSummary; error?: boolean } | null>(null)
+  const summaryKey = JSON.stringify([repositoryId, appId, includeNative])
+  const currentSummary = summary?.key === summaryKey ? summary : null
   const beforeId = cursors[cursors.length - 1]
   const key = JSON.stringify([repositoryId, appId, status, beforeId, includeNative])
   const current = result?.key === key ? result : null
@@ -94,6 +97,10 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
     // Publish each outcome independently, but wait for the whole batch
     // before allowing a queued refresh to start.
     await Promise.allSettled([
+      getExternalCheckSummary(repositoryId, appId, includeNative, signal).then(
+        (data) => { if (!signal.aborted) setSummary({ key: summaryKey, data }) },
+        () => { if (!signal.aborted) setSummary((previous) => ({ key: summaryKey, data: previous?.key === summaryKey ? previous.data : undefined, error: true })) },
+      ),
       getCheckRunOptions(signal).then(
         (choices) => {
           if (signal.aborted) return
@@ -113,7 +120,7 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
         },
       ),
     ])
-  }, [repositoryId, appId, status, beforeId, includeNative, key])
+  }, [repositoryId, appId, status, beforeId, includeNative, key, summaryKey])
 
   useQueuedRefresh(ready, load, refreshSignal, connected, retry)
 
@@ -150,6 +157,26 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
           setRepositoryId('0'); setAppId('0'); setStatus(''); setStatusInput(''); setIncludeNative(false); setCursors(['0'])
         }}>Clear filters</button>
       </form>
+      <section aria-label="Check overview" className="space-y-2">
+        <h2 className="text-sm font-semibold text-gray-200">Check overview</h2>
+        <p className="text-xs text-gray-400">Observed check identities across the selected repository and provider, independent of table status and pagination. Not a verified live execution count.</p>
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">
+          {([
+            ['Observed running', 'running', 'text-emerald-400'],
+            ['Observed pending', 'pending', 'text-amber-400'],
+            ['Stale', 'stale', 'text-orange-400'],
+            ['Unknown', 'unknown', 'text-gray-300'],
+            ['Completed (retained)', 'completed', 'text-gray-100'],
+          ] as const).map(([label, field, color]) => (
+            <div key={field} className="rounded-xl border border-gray-800 bg-gray-900 p-4">
+              <p className="text-xs uppercase tracking-wide text-gray-400">{label}</p>
+              <p className={`mt-1 text-2xl font-semibold tabular-nums ${color}`}>{currentSummary?.data?.[field] ?? '—'}</p>
+            </div>
+          ))}
+        </div>
+        {currentSummary?.error && <p className="text-xs text-amber-400">Could not refresh check overview. {currentSummary.data ? 'Showing the last successful result.' : 'Counts unavailable.'} <button type="button" className={buttonClass} onClick={() => setRetry((value) => value + 1)}>Retry overview</button></p>}
+        {currentSummary?.data && Object.values(currentSummary.data).every((count) => count === 0) && <p className="text-xs text-gray-400">No retained check evidence in this scope.</p>}
+      </section>
       {optionsUnavailable && <p role="status" className="text-xs text-amber-400">Filter choices could not be refreshed. Previously loaded choices remain available.</p>}
       {options.truncated && <p role="status" className="text-xs text-amber-400">Filter choices are limited to 500 per category.</p>}
       {!current && <p role="status" className="text-sm text-gray-400">Loading checks…</p>}

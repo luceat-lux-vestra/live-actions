@@ -201,3 +201,9 @@ func (m *MockDatabase) ListReviewActivity(ctx context.Context, beforeID int64, l
 	result, _ := args.Get(0).([]models.ReviewActivity)
 	return result, args.Error(1)
 }
+
+func (m *MockDatabase) SummarizeExternalChecks(ctx context.Context, repositoryID, appID int64, excludeNative bool, cutoff time.Time) (ExternalCheckSummary, error) {
+	args := m.Called(ctx, repositoryID, appID, excludeNative, cutoff)
+	summary, _ := args.Get(0).(ExternalCheckSummary)
+	return summary, args.Error(1)
+}

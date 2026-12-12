@@ -20,7 +20,7 @@ const PAGE_TITLES: Record<Page, string> = {
   dashboard: 'Dashboard',
   failures: 'Failure Analytics',
   labels: 'Runner Labels',
-  'external-checks': 'External Checks',
+  'external-checks': 'External Dashboard',
 }
 
 const STATUS_OPTIONS = [
