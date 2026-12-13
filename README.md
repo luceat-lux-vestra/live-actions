@@ -105,6 +105,44 @@ The UI updates in real time via Server-Sent Events — no manual refresh needed.
 | `GITHUB_EVENTS` | `workflow_run,workflow_job` | Comma-separated event types for the WebSocket subscription (use `*` for all). |
 | `GITHUB_HOST` | `github.com` | GitHub host. Use your `<customer>.ghe.com` subdomain for Enterprise Cloud with data residency, or your GHES hostname for GitHub Enterprise Server. |
 
+### Optional workflow run reconciliation
+
+By default, Live Actions continues to operate using webhooks only. If a
+completion delivery is lost, an old run can remain non-terminal.
+To repair such runs using GitHub's authoritative state, configure:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RUN_RECONCILIATION_TOKEN` | unset (disabled) | Separate read-only GitHub token with Actions read permission for monitored repositories |
+| `RUN_RECONCILIATION_INTERVAL_MINUTES` | `15` | Interval between bounded reconciliation sweeps |
+| `RUN_RECONCILIATION_MIN_AGE_MINUTES` | `60` | Minimum age of the stored GitHub `updated_at` (or `created_at` if missing) before querying GitHub |
+
+The service checks up to 20 eligible runs per sweep, starting at startup.
+Each scan captures a maximum run ID, so continuous new arrivals cannot
+indefinitely postpone revisiting older runs.
+It uses the configured `GITHUB_HOST` and validates stored run URLs against
+that host. Repository rename or transfer redirects are followed only within
+the original HTTPS API origin, up to three redirects per request.
+Nonterminal responses, missing records, and API failures do not
+invent a completed status. A confirmed completion updates a local row only if
+its ID, nonterminal status, attempt, repository, stored update and creation timestamps, and run URL
+still match the selected snapshot. The authoritative completion must not be
+older than the stored update (or creation time when missing). It also restores
+the run start time if supplied and emits the existing workflow SSE update.
+No extra API calls occur without the separate reconciliation token, even
+when the WebSocket transport is configured.
+
+This repairs workflow run records, not individual job records; runner
+metrics and the existing stale-job cleanup are unchanged. Existing run
+identity remains run ID, with the latest known attempt persisted. Higher known
+attempts may supersede earlier terminal states; lower or missing attempts cannot
+overwrite a known attempt. Existing rows have unknown attempt (0), and reopening
+a legacy terminal row requires an explicit rerun number and a strictly newer
+native update timestamp. Per-attempt history and job grouping are unchanged.
+Confirmed repository names and validated run URLs are refreshed on reconciliation.
+
+Job IDs retain their native attempt metadata. The expanded job table labels earlier, current, newer and unknown attempt evidence, and does not infer a rerun duration from an original creation time. Retention preserves recent attempt activity; runner metrics remain job-based.
+
 ## Review activity
 
 Review classification uses the ordered declarative registry in [models/review_activity_rules.yaml](models/review_activity_rules.yaml). The bundled registry is the default. Set `REVIEW_ACTIVITY_RULES_FILE` to the path of a complete replacement YAML registry and restart to change rules without rebuilding. Invalid files fail startup; rules are loaded once, not hot-reloaded. Comment rules declare actor type, optional exact logins, event/action, optional exact body/header/standalone marker/reply prefix and the evidence label. Submitted-review alias rules must use actor_type: Bot, a nonempty exact actors list, event: pull_request_review, actions: [submitted], provider, and kind: review_published; omit mode and all body selectors. First matching rule wins. Put provider-specific rules before generic fallbacks. A standard submitted bot review is publication evidence even when the bot is not registered or a replacement rule file omits it (its actual actor login is displayed). See [architecture decision](docs/adr-external-evidence-architecture.md). Qodo progress and review headings are classified only for its verified webhook actor; PR summaries and arbitrary comments are not review completions. Multiple observed signals can belong to one review execution, so counts are evidence counts, not distinct execution counts.

@@ -8,6 +8,14 @@ import (
 	"github.com/gateixeira/live-actions/models"
 )
 
+// JobMutationResult describes a committed job write. A metadata-only write
+// has Changed=true and LifecycleWrite=false.
+type JobMutationResult struct {
+	Changed bool
+	LifecycleWrite bool
+	PreviousStatus models.JobStatus
+}
+
 // DatabaseInterface defines the contract for database operations
 type DatabaseInterface interface {
 	// StopExternalQueries cancels and joins cache-owned queries before closing the pools.
@@ -15,6 +23,7 @@ type DatabaseInterface interface {
 
 	// Workflow Jobs
 	AddOrUpdateJob(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time) (bool, error)
+	MutateWorkflowJob(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time) (JobMutationResult, error)
 	GetWorkflowJobByID(ctx context.Context, jobID int64) (models.WorkflowJob, error)
 	GetWorkflowJobsByRunID(ctx context.Context, runID int64) ([]models.WorkflowJob, error)
 	GetCurrentJobCounts(ctx context.Context) (int, int, error)
@@ -22,6 +31,14 @@ type DatabaseInterface interface {
 	// Workflow Runs
 	AddOrUpdateRun(ctx context.Context, workflowRun models.WorkflowRun, eventTimestamp time.Time) (bool, error)
 	GetWorkflowRunsPaginated(ctx context.Context, page int, limit int, repo string, status string) ([]models.WorkflowRun, int, error)
+
+	// Optional workflow run reconciliation
+	// RunReconciliationUpperID captures the maximum run ID for a bounded scan.
+	RunReconciliationUpperID(ctx context.Context) (int64, error)
+	// ListRunReconciliationCandidates selects aged nonterminal snapshots in ID order.
+	ListRunReconciliationCandidates(ctx context.Context, cutoff time.Time, afterID, throughID int64, limit int) ([]RunReconciliationCandidate, error)
+	// CompleteReconciledRun applies a confirmed completion only to an unchanged snapshot.
+	CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, run models.WorkflowRun) (bool, error)
 
 	// External check observations
 	StoreCheckRunObservation(ctx context.Context, event models.CheckRunEvent, deliveryID string, receivedAt time.Time) (bool, error)

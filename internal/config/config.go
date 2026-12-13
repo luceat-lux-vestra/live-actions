@@ -23,6 +23,13 @@ type Vars struct {
 	CleanupIntervalHours   int
 	StaleJobThresholdHours int
 
+	// RunReconciliationToken authorizes read-only Actions API requests; empty disables reconciliation.
+	// RunReconciliationIntervalMinutes sets the sweep interval.
+	// RunReconciliationMinAgeMinutes sets the minimum age for eligible runs.
+	RunReconciliationToken           string
+	RunReconciliationIntervalMinutes int
+	RunReconciliationMinAgeMinutes   int
+
 	// WebhookTransport selects how GitHub deliveries reach this server.
 	// "http"      (default): the server only listens on POST /webhook and
 	//                        relies on GitHub being able to reach it.
@@ -63,6 +70,21 @@ func NewConfig() (*Config, error) {
 		return nil, err
 	}
 
+	// Reconciliation is optional; an inactive feature must not prevent
+	// webhook-only startup because of unused interval settings.
+	runReconciliationToken := os.Getenv("RUN_RECONCILIATION_TOKEN")
+	runReconciliationInterval, runReconciliationMinAge := 15, 60
+	if runReconciliationToken != "" {
+		runReconciliationInterval, err = getPositiveDurationEnvOrDefault("RUN_RECONCILIATION_INTERVAL_MINUTES", 15, time.Minute)
+		if err != nil {
+			return nil, err
+		}
+		runReconciliationMinAge, err = getPositiveDurationEnvOrDefault("RUN_RECONCILIATION_MIN_AGE_MINUTES", 60, time.Minute)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	vars := Vars{
 		ReviewActivityRulesFile: os.Getenv("REVIEW_ACTIVITY_RULES_FILE"),
 		ExternalCheckStaleHours: externalCheckStaleHours,
@@ -75,6 +97,10 @@ func NewConfig() (*Config, error) {
 		DataRetentionDays:      dataRetentionDays,      // Default 1 month
 		CleanupIntervalHours:   cleanupIntervalHours,   // Daily cleanup
 		StaleJobThresholdHours: staleJobThresholdHours, // Jobs queued/in_progress longer than this are considered stale
+
+		RunReconciliationToken:           runReconciliationToken,
+		RunReconciliationIntervalMinutes: runReconciliationInterval,
+		RunReconciliationMinAgeMinutes:   runReconciliationMinAge,
 
 		WebhookTransport: getEnvOrDefault("WEBHOOK_TRANSPORT", "http"),
 		GitHubToken:      os.Getenv("GITHUB_TOKEN"),

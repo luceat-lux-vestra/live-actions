@@ -7,6 +7,7 @@ export type JobStatus =
   | 'cancelled'
 
 export interface WorkflowRun {
+  run_attempt?: number
   id: number
   name: string
   status: JobStatus
@@ -20,6 +21,7 @@ export interface WorkflowRun {
 }
 
 export interface WorkflowJob {
+  run_attempt?: number
   id: number
   name: string
   status: JobStatus

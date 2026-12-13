@@ -24,6 +24,11 @@ func (m *MockDatabase) AddOrUpdateJob(ctx context.Context, workflowJob models.Wo
 	return args.Bool(0), args.Error(1)
 }
 
+func (m *MockDatabase) MutateWorkflowJob(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time) (JobMutationResult, error) {
+	args := m.Called(ctx, workflowJob, eventTimestamp)
+	return args.Get(0).(JobMutationResult), args.Error(1)
+}
+
 func (m *MockDatabase) AddOrUpdateRun(ctx context.Context, workflowRun models.WorkflowRun, eventTimestamp time.Time) (bool, error) {
 	args := m.Called(ctx, workflowRun, eventTimestamp)
 	return args.Bool(0), args.Error(1)
@@ -127,6 +132,26 @@ func (m *MockDatabase) GetRepositories(ctx context.Context) ([]string, error) {
 func (m *MockDatabase) CleanupStaleJobs(ctx context.Context, threshold time.Duration) (int64, error) {
 	args := m.Called(ctx, threshold)
 	return args.Get(0).(int64), args.Error(1)
+}
+
+// RunReconciliationUpperID returns the configured mock scan bound and error.
+func (m *MockDatabase) RunReconciliationUpperID(ctx context.Context) (int64, error) {
+	args := m.Called(ctx)
+	return args.Get(0).(int64), args.Error(1)
+}
+
+// ListRunReconciliationCandidates returns the configured mock candidate page
+// and error for the supplied cutoff, scan bounds, and limit.
+func (m *MockDatabase) ListRunReconciliationCandidates(ctx context.Context, cutoff time.Time, afterID, throughID int64, limit int) ([]RunReconciliationCandidate, error) {
+	args := m.Called(ctx, cutoff, afterID, throughID, limit)
+	return args.Get(0).([]RunReconciliationCandidate), args.Error(1)
+}
+
+// CompleteReconciledRun returns the configured mock guarded-write result and
+// error for the supplied candidate and authoritative completion data.
+func (m *MockDatabase) CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, run models.WorkflowRun) (bool, error) {
+	args := m.Called(ctx, candidate, run)
+	return args.Bool(0), args.Error(1)
 }
 
 // StoreCheckRunObservation returns the configured result of an observation insert.
