@@ -20,7 +20,7 @@ interface SidebarProps {
 
 const NAV_ITEMS: { id: Page; label: string; icon: typeof LayoutDashboard }[] = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'external-checks', label: 'External Checks', icon: Tags },
+  { id: 'external-checks', label: 'External Dashboard', icon: Tags },
   { id: 'failures', label: 'Failures', icon: AlertTriangle },
   { id: 'labels', label: 'Runner Labels', icon: Tags },
 ]

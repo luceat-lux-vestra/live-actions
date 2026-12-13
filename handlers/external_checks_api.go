@@ -48,13 +48,13 @@ func (h *APIHandler) ListCheckRunStates() gin.HandlerFunc {
 		status := c.Query("status")
 		includeNative, nativeErr := strconv.ParseBool(c.DefaultQuery("include_native", "false"))
 		if repoErr != nil || appErr != nil || cursorErr != nil || limitErr != nil || nativeErr != nil ||
-			repositoryID < 0 || appID < -1 || beforeID < 0 || limit < 1 || limit > 100 || len(status) > 128 {
+			repositoryID < 0 || appID < -1 || beforeID < 0 || limit < 1 || limit > 100 || !models.ValidNativeStateFilter(status) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid check filters or pagination"})
 			return
 		}
 		// Only classify GitHub-owned Actions metadata for the configured public
 		// GitHub host. Unknown/Enterprise sources remain visible by default.
-		publicGitHub := h.config != nil && strings.EqualFold(h.config.Vars.GitHubHost, "github.com")
+		publicGitHub := h.isPublicGitHub()
 		filter := models.CheckRunFilter{
 			RepositoryID: repositoryID, AppID: appID, Status: status,
 			BeforeID: beforeID, Limit: limit + 1,
@@ -89,4 +89,14 @@ func (h *APIHandler) GetCheckRunOptions() gin.HandlerFunc {
 		}
 		c.JSON(http.StatusOK, options)
 	}
+}
+
+// isPublicGitHub treats the default HTTPS port as equivalent to no port.
+// Other ports and Enterprise hosts do not imply public GitHub app identity.
+func (h *APIHandler) isPublicGitHub() bool {
+	if h.config == nil {
+		return false
+	}
+	host := h.config.Vars.GitHubHost
+	return strings.EqualFold(host, "github.com") || strings.EqualFold(host, "github.com:443")
 }

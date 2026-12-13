@@ -5,6 +5,8 @@ interface SSECallbacks {
   onMetricsUpdate?: (data: MetricsUpdateEvent) => void
   onWorkflowUpdate?: (data: WorkflowUpdateEvent) => void
   onExternalChecksUpdate?: () => void
+  onCommitStatusesUpdate?: () => void
+  onReviewActivityUpdate?: () => void
 }
 
 export function useSSE(callbacks: SSECallbacks) {
@@ -38,6 +40,8 @@ export function useSSE(callbacks: SSECallbacks) {
             if (type === 'metrics_update') cbRef.current.onMetricsUpdate?.(data)
             if (type === 'workflow_update') cbRef.current.onWorkflowUpdate?.(data)
             if (type === 'external_checks_update') cbRef.current.onExternalChecksUpdate?.()
+            if (type === 'commit_statuses_update') cbRef.current.onCommitStatusesUpdate?.()
+            if (type === 'review_activity_update') cbRef.current.onReviewActivityUpdate?.()
           }
         } catch {
           // ignore unparseable messages (e.g. initial "connected" string)

@@ -11,6 +11,11 @@ import type {
   CheckRunQuery,
   CommitStatusQuery,
   CommitStatusStatesResponse,
+  ReviewActivityResponse,
+  ExternalCheckSummary,
+  ExternalCheckHistory,
+  CommitStatusSummary,
+  ReviewActivitySummary,
 } from './types'
 
 // End-to-end budget for a JSON request, including CSRF recovery and body
@@ -236,4 +241,31 @@ export function getCommitStatusStates(query: CommitStatusQuery, signal?: AbortSi
     limit: '25',
   })
   return fetchJson('/api/commit-statuses?' + params.toString(), signal)
+}
+
+export function getReviewActivity(beforeId: string, signal?: AbortSignal): Promise<ReviewActivityResponse> {
+  const params = new URLSearchParams({ before_id: beforeId, limit: '25' })
+  return fetchJson('/api/review-activity?' + params.toString(), signal)
+}
+
+export function getExternalCheckSummary(repositoryId: string, appId: string, includeNative: boolean, signal?: AbortSignal): Promise<ExternalCheckSummary> {
+  const params = new URLSearchParams({
+    repository_id: repositoryId, app_id: appId, include_native: String(includeNative),
+  })
+  return fetchJson('/api/external-checks/summary?' + params.toString(), signal)
+}
+
+export function getExternalCheckHistory(repositoryId: string, appId: string, includeNative: boolean, period: Period, signal?: AbortSignal): Promise<ExternalCheckHistory> {
+  const params = new URLSearchParams({
+    repository_id: repositoryId, app_id: appId, include_native: String(includeNative), period,
+  })
+  return fetchJson('/api/external-checks/history?' + params.toString(), signal)
+}
+
+export function getCommitStatusSummary(repositoryId: string, contextName: string, signal?: AbortSignal): Promise<CommitStatusSummary> {
+  return fetchJson('/api/commit-statuses/summary?' + new URLSearchParams({ repository_id: repositoryId, context: contextName }).toString(), signal)
+}
+
+export function getReviewActivitySummary(signal?: AbortSignal): Promise<ReviewActivitySummary> {
+  return fetchJson('/api/review-activity/summary', signal)
 }

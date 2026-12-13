@@ -118,14 +118,16 @@ func ValidateGitHubWebhook(config *config.Config) gin.HandlerFunc {
 // independent of the transport (HTTP POST or WebSocket relay frame).
 // `Status` mirrors the HTTP status code semantics so a transport can map
 // it directly into its own response (HTTP status code, WS ack frame, etc.).
-//   - 202: accepted and enqueued for processing
+//   - 202: accepted (queued or synchronously persisted)
 //   - 200: ignored (no handler registered for this event type)
 //   - 400: payload rejected (bad JSON, missing fields, unknown status)
-//   - 503: ingest queue saturated; the caller should retry the delivery
+//   - 503: ingest unavailable (queue saturation or persistence failure); redelivery required
 //   - 500: internal failure not classified above
 type IngestResult struct {
-	Status  int
-	Message string
+	Status    int
+	Message   string
+	Persisted bool // The accepted delivery was persisted synchronously.
+	QueueFull bool // The delivery was rejected because the ingest queue is saturated.
 }
 
 // Ingest performs the transport-agnostic part of accepting a webhook
@@ -134,7 +136,7 @@ type IngestResult struct {
 // caller's responsibility (HTTP middleware verifies HMAC; the WebSocket
 // relay is authenticated by token at connection time and does not need
 // per-frame verification).
-func (h *WebhookHandler) Ingest(eventType, deliveryID string, body []byte) IngestResult {
+func (h *WebhookHandler) Ingest(ctx context.Context, eventType, deliveryID string, body []byte) IngestResult {
 	if eventType == "" {
 		return IngestResult{Status: http.StatusBadRequest, Message: "Missing event type"}
 	}
@@ -159,6 +161,12 @@ func (h *WebhookHandler) Ingest(eventType, deliveryID string, body []byte) Inges
 			return IngestResult{Status: http.StatusBadRequest, Message: "Invalid URL-encoded payload format"}
 		}
 		jsonData = []byte(decodedBody[len(prefix):])
+	}
+
+	// These event types are reserved for synchronous, metadata-only ingest.
+	// Do not enqueue their raw comment/review bodies for spill or replay.
+	if eventType == "issue_comment" || eventType == "pull_request_review" {
+		return h.ingestReviewActivity(ctx, eventType, deliveryID, jsonData)
 	}
 
 	var payload map[string]interface{}
@@ -229,7 +237,7 @@ func (h *WebhookHandler) Ingest(eventType, deliveryID string, body []byte) Inges
 				zap.String("delivery_id", deliveryID),
 				zap.String("event_type", eventType))
 			metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "rejected_queue_full").Inc()
-			return IngestResult{Status: http.StatusServiceUnavailable, Message: "Server overloaded; manual redelivery required"}
+			return IngestResult{Status: http.StatusServiceUnavailable, Message: "Server overloaded; manual redelivery required", QueueFull: true}
 		}
 		logger.Logger.Error("Failed to add event to ordering service", zap.Error(err))
 		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "rejected_invalid").Inc()
@@ -273,8 +281,10 @@ func (h *WebhookHandler) Handle() gin.HandlerFunc {
 
 		deliveryID := c.GetHeader(GitHubDeliveryHeader)
 
-		result := h.Ingest(eventTypeStr, deliveryID, body)
+		result := h.Ingest(c.Request.Context(), eventTypeStr, deliveryID, body)
 		switch {
+		case result.Status == http.StatusAccepted && result.Persisted:
+			c.JSON(result.Status, gin.H{"status": "persisted", "message": result.Message})
 		case result.Status == http.StatusAccepted:
 			c.JSON(result.Status, gin.H{"status": "queued", "message": result.Message})
 		case result.Status == http.StatusOK:

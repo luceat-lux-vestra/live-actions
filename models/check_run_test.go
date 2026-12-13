@@ -120,3 +120,23 @@ func TestDecodeCheckRunEventRejectsInvalidPayload(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeCheckRunRejectsUnsortableOrUnencodableTimes(t *testing.T) {
+	for _, stamp := range []string{"2026-12-11T12:00:00+24:00", "9999-12-31T23:59:59-01:00", "0000-01-01T00:00:00+01:00"} {
+		payload := strings.Replace(checkPayload, `"started_at":null`, `"started_at":"`+stamp+`"`, 1)
+		if _, err := DecodeCheckRunEvent([]byte(payload)); err == nil {
+			t.Errorf("accepted invalid timestamp %q", stamp)
+		}
+	}
+}
+
+func TestStoredCheckTimestampOutsideOrderingDomainRemainsReadable(t *testing.T) {
+	data := []byte(`{"action":"created","repository":{"id":12,"full_name":"owner/repo"},"check_run":{"id":41,"name":"legacy","head_sha":"0123456789012345678901234567890123456789","status":"in_progress","started_at":"9999-12-31T23:59:59-01:00"}}`)
+	if _, err := DecodeCheckRunEvent(data); err == nil {
+		t.Fatal("new ingestion must reject the invalid UTC ordering year")
+	}
+	event, err := DecodeStoredCheckRunEvent(data)
+	if err != nil || event.CheckRun.StartedAt == nil || event.CheckRun.StartedAt.UTC().Year() != 10000 {
+		t.Fatalf("historical timestamp not readable: %+v, %v", event, err)
+	}
+}

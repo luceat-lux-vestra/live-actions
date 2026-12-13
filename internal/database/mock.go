@@ -12,6 +12,8 @@ type MockDatabase struct {
 	mock.Mock
 }
 
+func (m *MockDatabase) StopExternalQueries() {}
+
 func (m *MockDatabase) GetWorkflowRunsPaginated(ctx context.Context, page int, limit int, repo string, status string) ([]models.WorkflowRun, int, error) {
 	args := m.Called(ctx, page, limit, repo)
 	return args.Get(0).([]models.WorkflowRun), args.Int(1), args.Error(2)
@@ -170,3 +172,45 @@ func (m *MockDatabase) ListCommitStatusStates(ctx context.Context, filter models
 	states, _ := args.Get(0).([]models.CommitStatusState)
 	return states, args.Error(1)
 }
+
+func (m *MockDatabase) StoreReviewActivity(ctx context.Context, activity models.ReviewActivity, deliveryID string) (bool, error) {
+	args := m.Called(ctx, activity, deliveryID)
+	return args.Bool(0), args.Error(1)
+}
+
+func (m *MockDatabase) ListReviewActivity(ctx context.Context, beforeID int64, limit int) ([]models.ReviewActivity, error) {
+	args := m.Called(ctx, beforeID, limit)
+	result, _ := args.Get(0).([]models.ReviewActivity)
+	return result, args.Error(1)
+}
+
+func (m *MockDatabase) SummarizeExternalChecks(ctx context.Context, repositoryID, appID int64, excludeNative bool, cutoff time.Time) (ExternalCheckSummary, error) {
+	args := m.Called(ctx, repositoryID, appID, excludeNative, cutoff)
+	summary, _ := args.Get(0).(ExternalCheckSummary)
+	return summary, args.Error(1)
+}
+
+func (m *MockDatabase) GetExternalCheckHistory(ctx context.Context, repositoryID, appID int64, excludeNative bool, from, until time.Time, bucket time.Duration) (ExternalCheckHistory, error) {
+	args := m.Called(ctx, repositoryID, appID, excludeNative, from, until, bucket)
+	history, _ := args.Get(0).(ExternalCheckHistory)
+	return history, args.Error(1)
+}
+
+func (m *MockDatabase) SummarizeCommitStatuses(ctx context.Context, repositoryID int64, contextName string, cutoff time.Time) (CommitStatusSummary, error) {
+	args := m.Called(ctx, repositoryID, contextName, cutoff)
+	summary, _ := args.Get(0).(CommitStatusSummary)
+	return summary, args.Error(1)
+}
+
+func (m *MockDatabase) SummarizeReviewActivity(ctx context.Context, from, until time.Time) (ReviewActivitySummary, error) {
+	args := m.Called(ctx, from, until)
+	summary, _ := args.Get(0).(ReviewActivitySummary)
+	return summary, args.Error(1)
+}
+
+func (m *MockDatabase) CachedExternalCheckSummary(ctx context.Context, repositoryID, appID int64, excludeNative bool, maxAge time.Duration) (ExternalCheckSummary, error) {
+	args := m.Called(ctx, repositoryID, appID, excludeNative, maxAge)
+	summary, _ := args.Get(0).(ExternalCheckSummary)
+	return summary, args.Error(1)
+}
+

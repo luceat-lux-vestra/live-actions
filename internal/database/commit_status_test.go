@@ -84,18 +84,21 @@ func TestCommitStatusKeysetUsesStreamAnchorAndLatestPublication(t *testing.T) {
 	}
 	_, err := db.StoreCommitStatusObservation(ctx, event, "first", now)
 	require.NoError(t, err)
-	event.ID, event.Context = 42, "ci/second"
+	event.ID, event.Context = 44, "ci/second"
 	_, err = db.StoreCommitStatusObservation(ctx, event, "second", now)
 	require.NoError(t, err)
 	event.ID, event.Context, event.State = 43, "ci/FIRST", "success"
 	_, err = db.StoreCommitStatusObservation(ctx, event, "first-tie", now.Add(time.Minute))
+	require.NoError(t, err)
+	event.ID, event.State = 42, "pending"
+	_, err = db.StoreCommitStatusObservation(ctx, event, "lower-id-late", now.Add(2*time.Minute))
 	require.NoError(t, err)
 
 	filter := models.CommitStatusFilter{RepositoryID: 12, Limit: 1}
 	firstPage, err := db.ListCommitStatusStates(ctx, filter)
 	require.NoError(t, err)
 	require.Len(t, firstPage, 1)
-	require.Equal(t, int64(42), firstPage[0].Event.ID)
+	require.Equal(t, int64(44), firstPage[0].Event.ID)
 
 	filter.BeforeID = firstPage[0].FirstObservationID
 	secondPage, err := db.ListCommitStatusStates(ctx, filter)
@@ -103,7 +106,7 @@ func TestCommitStatusKeysetUsesStreamAnchorAndLatestPublication(t *testing.T) {
 	require.Len(t, secondPage, 1)
 	require.Equal(t, int64(43), secondPage[0].Event.ID)
 	require.Less(t, secondPage[0].FirstObservationID, firstPage[0].FirstObservationID)
-	require.Equal(t, now.Add(time.Minute), secondPage[0].LastReceivedAt)
+	require.Equal(t, now.Add(2*time.Minute), secondPage[0].LastReceivedAt)
 
 	filter.BeforeID = 0
 	filter.State = "pending"

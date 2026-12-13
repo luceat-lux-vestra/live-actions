@@ -10,6 +10,9 @@ import (
 
 // DatabaseInterface defines the contract for database operations
 type DatabaseInterface interface {
+	// StopExternalQueries cancels and joins cache-owned queries before closing the pools.
+	StopExternalQueries()
+
 	// Workflow Jobs
 	AddOrUpdateJob(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time) (bool, error)
 	GetWorkflowJobByID(ctx context.Context, jobID int64) (models.WorkflowJob, error)
@@ -30,12 +33,26 @@ type DatabaseInterface interface {
 	// ListCheckRunStates returns a filtered page of representative observations.
 	ListCheckRunStates(ctx context.Context, filter models.CheckRunFilter) ([]models.CheckRunState, error)
 
+	// SummarizeExternalChecks counts retained check identities in the selected scope.
+	SummarizeExternalChecks(ctx context.Context, repositoryID, appID int64, excludeNative bool, cutoff time.Time) (ExternalCheckSummary, error)
+	CachedExternalCheckSummary(ctx context.Context, repositoryID, appID int64, excludeNative bool, maxAge time.Duration) (ExternalCheckSummary, error)
+
+	// GetExternalCheckHistory returns period-bounded observed completion statistics.
+	GetExternalCheckHistory(ctx context.Context, repositoryID, appID int64, excludeNative bool, from, until time.Time, bucket time.Duration) (ExternalCheckHistory, error)
+
 	// GetCheckRunOptions discovers retained repository and provider identities.
 	GetCheckRunOptions(ctx context.Context) (models.CheckRunOptions, error)
 
 	// Legacy commit status observations
 	StoreCommitStatusObservation(ctx context.Context, event models.CommitStatusEvent, deliveryID string, receivedAt time.Time) (bool, error)
 	ListCommitStatusStates(ctx context.Context, filter models.CommitStatusFilter) ([]models.CommitStatusState, error)
+
+	SummarizeCommitStatuses(ctx context.Context, repositoryID int64, contextName string, cutoff time.Time) (CommitStatusSummary, error)
+	SummarizeReviewActivity(ctx context.Context, from, until time.Time) (ReviewActivitySummary, error)
+
+	// Classified review activity
+	StoreReviewActivity(ctx context.Context, activity models.ReviewActivity, deliveryID string) (bool, error)
+	ListReviewActivity(ctx context.Context, beforeID int64, limit int) ([]models.ReviewActivity, error)
 
 	// Metrics Snapshots
 	InsertMetricsSnapshot(ctx context.Context, running, queued int) error
@@ -75,10 +92,17 @@ type DBWrapper struct {
 	writeDB      *sql.DB
 	readDB       *sql.DB
 	checkOptions checkOptionsCache
+	checkSummary externalSummaryCache
 }
 
 // NewDBWrapper creates a new DBWrapper instance backed by separate write and
 // read connection pools. Both handles must point at the same database file.
 func NewDBWrapper(writeDB, readDB *sql.DB) DatabaseInterface {
 	return &DBWrapper{writeDB: writeDB, readDB: readDB}
+}
+
+// StopExternalQueries is idempotent; the server owns the cache lifetime.
+func (db *DBWrapper) StopExternalQueries() {
+	db.checkOptions.stop()
+	db.checkSummary.stop()
 }

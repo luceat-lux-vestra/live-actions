@@ -292,3 +292,16 @@ func SendExternalChecksUpdate() {
 		sseHandler.SendEventCoalesced("external_checks_update", struct{}{})
 	}
 }
+
+// Independent evidence streams coalesce by event type, not by provider.
+func SendCommitStatusesUpdate() {
+	if sseHandler != nil {
+		sseHandler.SendEventCoalesced("commit_statuses_update", struct{}{})
+	}
+}
+
+func SendReviewActivityUpdate() {
+	if sseHandler != nil {
+		sseHandler.SendEventCoalesced("review_activity_update", struct{}{})
+	}
+}

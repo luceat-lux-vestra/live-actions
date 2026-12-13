@@ -22,7 +22,7 @@ type CommitStatusHandler struct {
 
 // NewCommitStatusHandler constructs a transport-neutral status handler.
 func NewCommitStatusHandler(db commitStatusStore) *CommitStatusHandler {
-	return &CommitStatusHandler{db: db, notify: SendExternalChecksUpdate}
+	return &CommitStatusHandler{db: db, notify: SendCommitStatusesUpdate}
 }
 
 // GetEventType returns the GitHub event name.

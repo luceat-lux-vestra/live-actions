@@ -21,12 +21,17 @@ type WebhookHandler struct {
 	db              database.DatabaseInterface
 	handlers        map[string]EventHandler
 	orderingService *services.EventOrderingService
+	reviewClassifier *models.ReviewClassifier
 }
 
-func NewWebhookHandler(config *config.Config, db database.DatabaseInterface) *WebhookHandler {
+func NewWebhookHandler(config *config.Config, db database.DatabaseInterface, classifier ...*models.ReviewClassifier) *WebhookHandler {
 	wh := &WebhookHandler{
 		db:       db,
 		handlers: make(map[string]EventHandler),
+	}
+
+	if len(classifier) > 0 {
+		wh.reviewClassifier = classifier[0]
 	}
 
 	wh.orderingService = services.NewEventOrderingService(db, wh.processOrderedEvent)
