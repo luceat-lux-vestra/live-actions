@@ -72,7 +72,7 @@ func (h *WorkflowJobHandler) HandleEvent(eventData []byte, sequence *models.Even
 
 	// If the job was not updated due to atomicity constraints, skip further processing
 	if !result.Changed {
-		logger.Logger.Info("Skipping older event for job that already reached terminal state",
+		logger.Logger.Info("Skipping workflow job event without a committed change",
 			zap.Int64("job_id", event.WorkflowJob.ID),
 			zap.String("incoming_status", string(event.WorkflowJob.Status)),
 			zap.Time("event_timestamp", sequence.Timestamp),
@@ -82,6 +82,8 @@ func (h *WorkflowJobHandler) HandleEvent(eventData []byte, sequence *models.Even
 
 	if !result.LifecycleWrite {
 		logger.Logger.Debug("Enriched job attempt without changing lifecycle", zap.Int64("job_id", event.WorkflowJob.ID))
+		// A metadata-only commit changes the expanded job list, not metrics.
+		SendWorkflowUpdate(models.WorkflowUpdateEvent{Type: "job", ID: event.WorkflowJob.ID, Timestamp: time.Now().Format(time.RFC3339)})
 		return nil
 	}
 

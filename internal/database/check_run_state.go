@@ -55,7 +55,7 @@ func scanCheckState(row checkStateScanner) (models.CheckRunState, error) {
 	}
 	state.Observation.ReceivedAt = time.UnixMilli(receivedAt).UTC()
 	state.LastReceivedAt = time.UnixMilli(lastReceivedAt).UTC()
-	state.Observation.Event, err = models.DecodeCheckRunEvent([]byte(snapshot))
+	state.Observation.Event, err = models.DecodeStoredCheckRunEvent([]byte(snapshot))
 	if err != nil {
 		return models.CheckRunState{}, fmt.Errorf("decode check state: %w", err)
 	}

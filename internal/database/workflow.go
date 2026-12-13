@@ -91,6 +91,9 @@ func (db *DBWrapper) MutateWorkflowJob(ctx context.Context, workflowJob models.W
 		// cannot replace its recorded identity or downgrade known evidence.
 		if existingRunID != workflowJob.RunID || (existingAttempt > 0 && workflowJob.RunAttempt > 0 && existingAttempt != workflowJob.RunAttempt) {
 			_ = tx.Rollback()
+			logger.Logger.Warn("Conflicting workflow job identity; preserving stored metadata",
+				zap.Int64("job_id", workflowJob.ID), zap.Int64("stored_run_id", existingRunID), zap.Int64("incoming_run_id", workflowJob.RunID),
+				zap.Int64("stored_attempt", existingAttempt), zap.Int64("incoming_attempt", workflowJob.RunAttempt))
 			return JobMutationResult{}, nil
 		}
 		if workflowJob.RunAttempt == 0 {

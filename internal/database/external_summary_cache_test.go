@@ -96,7 +96,7 @@ func TestExternalSummaryCacheReturnsInvalidatedFlightWithoutCaching(t *testing.T
 	require.EqualValues(t, 2, calls.Load())
 }
 
-func TestExternalSummaryCacheOneFlightAcrossInvalidations(t *testing.T) {
+func TestExternalSummaryCacheDoesNotStartQueriesWithoutCallers(t *testing.T) {
 	var c externalSummaryCache
 	key := externalSummaryKey{maxAge: time.Hour}
 	started, release := make(chan struct{}), make(chan struct{})
@@ -120,7 +120,7 @@ func TestExternalSummaryCacheOneFlightAcrossInvalidations(t *testing.T) {
 	c.invalidate()
 	c.mu.Lock()
 	require.Len(t, c.flights, 1)
-	require.NotNil(t, c.flights[key])
+	require.NotNil(t, c.flights[externalSummaryFlightKey{scope: key, generation: 0}])
 	c.mu.Unlock()
 	close(release)
 	require.NoError(t, <-done)
@@ -129,37 +129,28 @@ func TestExternalSummaryCacheOneFlightAcrossInvalidations(t *testing.T) {
 	require.EqualValues(t, 2, next.Running)
 }
 
-type cacheWaitContext struct {
-	context.Context
-	waiting chan struct{}
-}
-
-func (c cacheWaitContext) Done() <-chan struct{} {
-	select {
-	case c.waiting <- struct{}{}:
-	default:
-	}
-	return c.Context.Done()
-}
-
-func TestExternalSummaryCachePostInsertCallerWaitsForFreshFlight(t *testing.T) {
+func TestExternalSummaryCacheSuccessorCompletesBeforePredecessor(t *testing.T) {
 	var c externalSummaryCache
 	key := externalSummaryKey{maxAge: time.Hour}
 	started, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int64
-	load := func(context.Context) (ExternalCheckSummary, error) {
+	load := func(ctx context.Context) (ExternalCheckSummary, error) {
 		n := calls.Add(1)
 		if n == 1 {
 			close(started)
-			<-release
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ExternalCheckSummary{}, ctx.Err()
+			}
 		}
 		return ExternalCheckSummary{Running: n}, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
+	defer close(release)
 	first := make(chan ExternalCheckSummary, 1)
-	second := make(chan ExternalCheckSummary, 1)
-	errs := make(chan error, 2)
+	errs := make(chan error, 1)
 	go func() {
 		v, err := c.get(ctx, key, load)
 		first <- v
@@ -167,17 +158,17 @@ func TestExternalSummaryCachePostInsertCallerWaitsForFreshFlight(t *testing.T) {
 	}()
 	<-started
 	c.invalidate()
-	waiting := make(chan struct{}, 1)
-	go func() {
-		v, err := c.get(cacheWaitContext{ctx, waiting}, key, load)
-		second <- v
-		errs <- err
-	}()
-	<-waiting
-	close(release)
-	require.EqualValues(t, 1, (<-first).Running)
-	require.EqualValues(t, 2, (<-second).Running)
-	require.NoError(t, <-errs)
-	require.NoError(t, <-errs)
+	second, err := c.get(ctx, key, load)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, second.Running)
+	// The old query has not been released. The newer result is cached.
+	cached, err := c.get(ctx, key, load)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, cached.Running)
 	require.EqualValues(t, 2, calls.Load())
+	select {
+	case <-first:
+		t.Fatal("predecessor unexpectedly completed")
+	default:
+	}
 }

@@ -110,7 +110,7 @@ func (db *DBWrapper) GetExternalCheckHistory(ctx context.Context, repositoryID, 
 				return ExternalCheckHistory{}, fmt.Errorf("decode check start time: %w", err)
 			}
 			if !started.IsZero() && !completed.Before(started) {
-				durationTotal += completed.Sub(started).Seconds()
+				durationTotal += float64(completed.Unix()-started.Unix()) + float64(completed.Nanosecond()-started.Nanosecond())/float64(time.Second)
 				history.DurationSamples++
 			}
 		}

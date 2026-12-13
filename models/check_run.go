@@ -61,6 +61,19 @@ type CheckRun struct {
 // intact. It neither assigns a lifecycle priority nor infers a timestamp.
 // Callers should ignore unsupported webhook actions before persistence.
 func DecodeCheckRunEvent(data []byte) (CheckRunEvent, error) {
+	event, err := DecodeStoredCheckRunEvent(data)
+	if err != nil {
+		return CheckRunEvent{}, err
+	}
+	if !validExternalTimestamp(event.CheckRun.StartedAt) || !validExternalTimestamp(event.CheckRun.CompletedAt) {
+		return CheckRunEvent{}, fmt.Errorf("invalid check_run timestamp range or timezone")
+	}
+	return event, nil
+}
+
+// DecodeStoredCheckRunEvent preserves readable historical snapshots that predate
+// strict ordering-key timestamp validation. Never use it for new ingestion.
+func DecodeStoredCheckRunEvent(data []byte) (CheckRunEvent, error) {
 	var event CheckRunEvent
 	if err := json.Unmarshal(data, &event); err != nil {
 		return CheckRunEvent{}, fmt.Errorf("invalid check_run payload: %w", err)
@@ -81,9 +94,6 @@ func DecodeCheckRunEvent(data []byte) (CheckRunEvent, error) {
 	}
 	if event.Action == "completed" && event.CheckRun.Status != "completed" {
 		return CheckRunEvent{}, fmt.Errorf("completed check_run action has nonterminal status")
-	}
-	if !validExternalTimestamp(event.CheckRun.StartedAt) || !validExternalTimestamp(event.CheckRun.CompletedAt) {
-		return CheckRunEvent{}, fmt.Errorf("invalid check_run timestamp range or timezone")
 	}
 	return event, nil
 }

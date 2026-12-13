@@ -100,7 +100,7 @@ func (db *DBWrapper) ListCommitStatusStates(ctx context.Context, filter models.C
 			return nil, err
 		}
 		state.LastReceivedAt = time.UnixMilli(receivedAt).UTC()
-		state.Event, err = models.DecodeCommitStatusEvent([]byte(snapshot))
+		state.Event, err = models.DecodeStoredCommitStatusEvent([]byte(snapshot))
 		if err != nil {
 			return nil, fmt.Errorf("decode stored commit status: %w", err)
 		}

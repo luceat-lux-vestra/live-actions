@@ -30,3 +30,14 @@ func TestDecodeCommitStatusEvent(t *testing.T) {
 		}
 	}
 }
+
+func TestStoredStatusTimestampOutsideOrderingDomainRemainsReadable(t *testing.T) {
+	data := []byte(`{"id":41,"repository":{"id":12,"full_name":"owner/repo"},"sha":"0123456789012345678901234567890123456789","context":"legacy","state":"success","created_at":"2026-12-12T00:00:00Z","updated_at":"9999-12-31T23:59:59-01:00"}`)
+	if _, err := DecodeCommitStatusEvent(data); err == nil {
+		t.Fatal("new ingestion must reject the invalid UTC ordering year")
+	}
+	event, err := DecodeStoredCommitStatusEvent(data)
+	if err != nil || event.UpdatedAt == nil || event.UpdatedAt.UTC().Year() != 10000 {
+		t.Fatalf("historical timestamp not readable: %+v, %v", event, err)
+	}
+}

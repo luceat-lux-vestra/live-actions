@@ -75,7 +75,7 @@ func (db *DBWrapper) ListCheckRunObservations(ctx context.Context, repositoryID,
 			return nil, fmt.Errorf("scan check observation: %w", err)
 		}
 		observation.ReceivedAt = time.UnixMilli(receivedAt).UTC()
-		observation.Event, err = models.DecodeCheckRunEvent([]byte(snapshot))
+		observation.Event, err = models.DecodeStoredCheckRunEvent([]byte(snapshot))
 		if err != nil {
 			return nil, fmt.Errorf("decode stored check observation: %w", err)
 		}

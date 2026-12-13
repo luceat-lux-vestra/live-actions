@@ -101,3 +101,21 @@ func TestExternalCheckHistoryScopeUsesChosenRepresentative(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 1, got.Completed)
 }
+
+func TestExternalCheckHistoryDurationDoesNotSaturate(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	end := time.Date(2026, 12, 13, 0, 0, 0, 500000000, time.UTC)
+	start := time.Date(1700, 1, 1, 0, 0, 0, 250000000, time.UTC)
+	event := checkObservationEvent(12, 1, "completed", "completed")
+	event.CheckRun.StartedAt, event.CheckRun.CompletedAt = &start, &end
+	event.CheckRun.Conclusion = "success"
+	_, err := db.StoreCheckRunObservation(ctx, event, "long-duration", end)
+	require.NoError(t, err)
+	from := end.Add(-time.Minute)
+	got, err := db.GetExternalCheckHistory(ctx, 12, 0, false, from, end.Add(time.Minute), time.Minute)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, got.DurationSamples)
+	require.NotNil(t, got.AvgDurationSeconds)
+	require.Equal(t, float64(end.Unix()-start.Unix())+0.25, *got.AvgDurationSeconds)
+}

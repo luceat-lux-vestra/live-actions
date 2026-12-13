@@ -40,7 +40,7 @@ type externalSummaryCache struct {
 	mu sync.Mutex
 	generation uint64
 	entries map[externalSummaryKey]externalSummaryEntry
-	flights map[externalSummaryKey]*externalSummaryFlight
+	flights map[externalSummaryFlightKey]*externalSummaryFlight
 	changed chan struct{}
 }
 
@@ -79,10 +79,16 @@ func (c *externalSummaryCache) get(ctx context.Context, key externalSummaryKey, 
 			c.mu.Unlock()
 			return cloneExternalSummary(entry.value), nil
 		}
-		// One flight per scope. A caller must not consume a flight older
-		// than the generation it first observed. Later invalidations do
-		// not move that target, avoiding starvation under sustained writes.
-		flight := c.flights[key]
+		// A caller never joins an older generation than it first observed.
+		// Start a coalesced successor immediately if a slot is available;
+		// the global cap bounds concurrent queries even across generations.
+		var flight *externalSummaryFlight
+		for flightKey, candidate := range c.flights {
+			if flightKey.scope == key && flightKey.generation >= minimumGeneration &&
+				(flight == nil || candidate.generation > flight.generation) {
+				flight = candidate
+			}
+		}
 		if flight == nil {
 			if len(c.flights) >= externalSummaryMaxFlights {
 				if c.changed == nil {
@@ -98,20 +104,18 @@ func (c *externalSummaryCache) get(ctx context.Context, key externalSummaryKey, 
 				}
 			}
 			if c.flights == nil {
-				c.flights = make(map[externalSummaryKey]*externalSummaryFlight)
+				c.flights = make(map[externalSummaryFlightKey]*externalSummaryFlight)
 			}
 			flight = &externalSummaryFlight{generation: c.generation, done: make(chan struct{})}
-			c.flights[key] = flight
-			go c.refresh(externalSummaryFlightKey{scope: key, generation: c.generation}, flight, load)
+			flightKey := externalSummaryFlightKey{scope: key, generation: c.generation}
+			c.flights[flightKey] = flight
+			go c.refresh(flightKey, flight, load)
 		}
 		c.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return ExternalCheckSummary{}, ctx.Err()
 		case <-flight.done:
-			if flight.generation < minimumGeneration {
-				continue
-			}
 			if err := ctx.Err(); err != nil {
 				return ExternalCheckSummary{}, err
 			}
@@ -137,7 +141,7 @@ func (c *externalSummaryCache) refresh(key externalSummaryFlightKey, flight *ext
 		}
 		c.entries[key.scope] = externalSummaryEntry{value: value, expires: time.Now().Add(externalSummaryTTL)}
 	}
-	delete(c.flights, key.scope)
+	delete(c.flights, key)
 	if c.changed != nil {
 		close(c.changed)
 		c.changed = nil
