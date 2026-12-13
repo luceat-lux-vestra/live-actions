@@ -22,6 +22,11 @@ func (m *MockDatabase) AddOrUpdateJob(ctx context.Context, workflowJob models.Wo
 	return args.Bool(0), args.Error(1)
 }
 
+func (m *MockDatabase) MutateWorkflowJob(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time) (JobMutationResult, error) {
+	args := m.Called(ctx, workflowJob, eventTimestamp)
+	return args.Get(0).(JobMutationResult), args.Error(1)
+}
+
 func (m *MockDatabase) AddOrUpdateRun(ctx context.Context, workflowRun models.WorkflowRun, eventTimestamp time.Time) (bool, error) {
 	args := m.Called(ctx, workflowRun, eventTimestamp)
 	return args.Bool(0), args.Error(1)

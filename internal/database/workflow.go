@@ -57,17 +57,24 @@ func labelsFromJSON(s string) []string {
 // `eventTimestamp` is currently informational; ordering is decided by
 // status priority, not wall-clock timestamps.
 func (db *DBWrapper) AddOrUpdateJob(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time) (bool, error) {
+	result, err := db.MutateWorkflowJob(ctx, workflowJob, eventTimestamp)
+	return result.Changed, err
+}
+
+// MutateWorkflowJob returns the state observed by the write transaction,
+// distinguishing attempt-only enrichment from lifecycle writes.
+func (db *DBWrapper) MutateWorkflowJob(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time) (JobMutationResult, error) {
 	incomingPrio, ok := models.JobStatusPriority(workflowJob.Status)
 	if !ok || workflowJob.RunAttempt < 0 {
 		// Defence in depth: handlers reject unknown statuses up-front, but
 		// callers (tests, future code paths) might not.
-		return false, nil
+		return JobMutationResult{}, nil
 	}
 
 	tx, err := db.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		time.Sleep(time.Millisecond * 100)
-		return false, fmt.Errorf("failed to start transaction: %w", err)
+		return JobMutationResult{}, fmt.Errorf("failed to start transaction: %w", err)
 	}
 
 	var existingStatus, existingConclusion string
@@ -76,7 +83,7 @@ func (db *DBWrapper) AddOrUpdateJob(ctx context.Context, workflowJob models.Work
 		Scan(&existingStatus, &existingConclusion, &existingAttempt, &existingRunID)
 	if err != nil && err != sql.ErrNoRows {
 		_ = tx.Rollback()
-		return false, fmt.Errorf("failed to load existing job status: %w", err)
+		return JobMutationResult{}, fmt.Errorf("failed to load existing job status: %w", err)
 	}
 
 	if err == nil {
@@ -84,7 +91,7 @@ func (db *DBWrapper) AddOrUpdateJob(ctx context.Context, workflowJob models.Work
 		// cannot replace its recorded identity or downgrade known evidence.
 		if existingRunID != workflowJob.RunID || (existingAttempt > 0 && workflowJob.RunAttempt > 0 && existingAttempt != workflowJob.RunAttempt) {
 			_ = tx.Rollback()
-			return false, nil
+			return JobMutationResult{}, nil
 		}
 		if workflowJob.RunAttempt == 0 {
 			workflowJob.RunAttempt = existingAttempt
@@ -100,24 +107,27 @@ func (db *DBWrapper) AddOrUpdateJob(ctx context.Context, workflowJob models.Work
 				(existing == workflowJob.Status && existingConclusion == workflowJob.Conclusion)) {
 			if _, err := tx.ExecContext(ctx, "UPDATE workflow_jobs SET run_attempt = ? WHERE id = ?", workflowJob.RunAttempt, workflowJob.ID); err != nil {
 				_ = tx.Rollback()
-				return false, err
+				return JobMutationResult{}, err
 			}
-			return true, tx.Commit()
+			if err := tx.Commit(); err != nil {
+				return JobMutationResult{}, err
+			}
+			return JobMutationResult{Changed: true, PreviousStatus: existing}, nil
 		}
 		switch {
 		case models.IsTerminalJobStatus(existing) && existing == workflowJob.Status:
 			// Idempotent replay of the final state — nothing to do.
 			_ = tx.Rollback()
-			return false, nil
+			return JobMutationResult{}, nil
 		case models.IsTerminalJobStatus(existing):
 			// Different terminal or any progression away from terminal:
 			// reject so the historical record is preserved.
 			_ = tx.Rollback()
-			return false, nil
+			return JobMutationResult{}, nil
 		case existingKnown && incomingPrio < existingPrio:
 			// Older lifecycle event arriving late — drop it.
 			_ = tx.Rollback()
-			return false, nil
+			return JobMutationResult{}, nil
 		}
 	}
 
@@ -142,14 +152,14 @@ func (db *DBWrapper) AddOrUpdateJob(ctx context.Context, workflowJob models.Work
 
 	if err != nil {
 		_ = tx.Rollback()
-		return false, fmt.Errorf("failed to execute upsert: %w", err)
+		return JobMutationResult{}, fmt.Errorf("failed to execute upsert: %w", err)
 	}
 
 	if err = tx.Commit(); err != nil {
-		return false, fmt.Errorf("failed to commit transaction: %w", err)
+		return JobMutationResult{}, fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
-	return true, nil
+	return JobMutationResult{Changed: true, LifecycleWrite: true, PreviousStatus: models.JobStatus(existingStatus)}, nil
 }
 
 // AddOrUpdateRun adds or updates a workflow run, enforcing the same

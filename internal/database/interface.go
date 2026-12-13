@@ -8,10 +8,19 @@ import (
 	"github.com/gateixeira/live-actions/models"
 )
 
+// JobMutationResult describes a committed job write. A metadata-only write
+// has Changed=true and LifecycleWrite=false.
+type JobMutationResult struct {
+	Changed bool
+	LifecycleWrite bool
+	PreviousStatus models.JobStatus
+}
+
 // DatabaseInterface defines the contract for database operations
 type DatabaseInterface interface {
 	// Workflow Jobs
 	AddOrUpdateJob(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time) (bool, error)
+	MutateWorkflowJob(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time) (JobMutationResult, error)
 	GetWorkflowJobByID(ctx context.Context, jobID int64) (models.WorkflowJob, error)
 	GetWorkflowJobsByRunID(ctx context.Context, runID int64) ([]models.WorkflowJob, error)
 	GetCurrentJobCounts(ctx context.Context) (int, int, error)

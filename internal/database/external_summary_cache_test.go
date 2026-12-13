@@ -128,3 +128,56 @@ func TestExternalSummaryCacheOneFlightAcrossInvalidations(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 2, next.Running)
 }
+
+type cacheWaitContext struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c cacheWaitContext) Done() <-chan struct{} {
+	select {
+	case c.waiting <- struct{}{}:
+	default:
+	}
+	return c.Context.Done()
+}
+
+func TestExternalSummaryCachePostInsertCallerWaitsForFreshFlight(t *testing.T) {
+	var c externalSummaryCache
+	key := externalSummaryKey{maxAge: time.Hour}
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int64
+	load := func(context.Context) (ExternalCheckSummary, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			close(started)
+			<-release
+		}
+		return ExternalCheckSummary{Running: n}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	first := make(chan ExternalCheckSummary, 1)
+	second := make(chan ExternalCheckSummary, 1)
+	errs := make(chan error, 2)
+	go func() {
+		v, err := c.get(ctx, key, load)
+		first <- v
+		errs <- err
+	}()
+	<-started
+	c.invalidate()
+	waiting := make(chan struct{}, 1)
+	go func() {
+		v, err := c.get(cacheWaitContext{ctx, waiting}, key, load)
+		second <- v
+		errs <- err
+	}()
+	<-waiting
+	close(release)
+	require.EqualValues(t, 1, (<-first).Running)
+	require.EqualValues(t, 2, (<-second).Running)
+	require.NoError(t, <-errs)
+	require.NoError(t, <-errs)
+	require.EqualValues(t, 2, calls.Load())
+}

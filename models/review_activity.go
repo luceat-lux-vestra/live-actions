@@ -99,8 +99,7 @@ func DecodeReviewActivity(eventType string, data []byte) (ReviewActivity, bool, 
 			if eventType == "pull_request_review" {
 				a.Kind = "review_published"
 			} else if hasReviewMarker(m.Body, "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->") ||
-				(hasReviewMarker(m.Body, "<!-- This is an auto-generated reply by CodeRabbit -->") &&
-					hasCodeRabbitRateLimitReply(body)) {
+				hasCodeRabbitRateLimitReply(m.Body) {
 				a.Kind = "rate_limit_observed"
 			} else if hasReviewMarker(m.Body, "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->") {
 				a.Kind = "progress_observed"
@@ -136,9 +135,13 @@ func DecodeReviewActivity(eventType string, data []byte) (ReviewActivity, bool, 
 // Recognize the standalone envelope marker, independent of the configured heading.
 // Require it before review content, rather than accepting a quoted example later.
 func hasReviewMarker(body, marker string) bool {
-	const reviewHeaderLines = 10
-	lines := strings.SplitN(body, "\n", reviewHeaderLines+1)
-	for _, line := range lines[:min(reviewHeaderLines, len(lines))] {
+	return reviewMarkerLine(strings.SplitN(body, "\n", reviewHeaderLines+1), marker) >= 0
+}
+
+const reviewHeaderLines = 10
+
+func reviewMarkerLine(lines []string, marker string) int {
+	for i, line := range lines[:min(reviewHeaderLines, len(lines))] {
 		// Markdown indented code is example content, not a marker envelope.
 		indent := 0
 		for _, ch := range line {
@@ -156,23 +159,29 @@ func hasReviewMarker(body, marker string) bool {
 		line = strings.TrimSpace(line)
 		// A fenced example is review content, not an envelope.
 		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
-			return false
+			return -1
 		}
 		if line == marker {
-			return true
+			return i
 		}
 	}
-	return false
+	return -1
 }
 
 func hasCodeRabbitRateLimitReply(body string) bool {
 	const marker = "<!-- This is an auto-generated reply by CodeRabbit -->"
-	for _, line := range strings.SplitN(body, "\n", 11)[:min(10, len(strings.SplitN(body, "\n", 11)))] {
-		if strings.TrimSpace(line) == marker {
-			// Only the first nonblank line after the envelope is a reply.
-			_, rest, ok := strings.Cut(body, marker)
-			return ok && strings.HasPrefix(strings.TrimLeft(rest, "\r\n"), "Your included review limit is currently reached")
+	lines := strings.SplitN(body, "\n", reviewHeaderLines+1)
+	index := reviewMarkerLine(lines, marker)
+	if index < 0 {
+		return false
+	}
+	// Read the actual reply after the accepted marker, never an example
+	// preceding it. Whitespace-only lines are not part of the reply.
+	for _, line := range strings.Split(strings.Join(lines[index+1:], "\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
 		}
+		return strings.HasPrefix(line, "Your included review limit is currently reached")
 	}
 	return false
 }

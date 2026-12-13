@@ -30,6 +30,7 @@ type externalSummaryFlightKey struct {
 }
 
 type externalSummaryFlight struct {
+	generation uint64
 	done chan struct{}
 	value ExternalCheckSummary
 	err error
@@ -66,6 +67,9 @@ func (c *externalSummaryCache) invalidate() {
 }
 
 func (c *externalSummaryCache) get(ctx context.Context, key externalSummaryKey, load func(context.Context) (ExternalCheckSummary, error)) (ExternalCheckSummary, error) {
+	c.mu.Lock()
+	minimumGeneration := c.generation
+	c.mu.Unlock()
 	for {
 		if err := ctx.Err(); err != nil {
 			return ExternalCheckSummary{}, err
@@ -75,8 +79,9 @@ func (c *externalSummaryCache) get(ctx context.Context, key externalSummaryKey, 
 			c.mu.Unlock()
 			return cloneExternalSummary(entry.value), nil
 		}
-		// One flight per scope, even across invalidations. A waiter may
-		// receive its valid snapshot; only current generations can cache it.
+		// One flight per scope. A caller must not consume a flight older
+		// than the generation it first observed. Later invalidations do
+		// not move that target, avoiding starvation under sustained writes.
 		flight := c.flights[key]
 		if flight == nil {
 			if len(c.flights) >= externalSummaryMaxFlights {
@@ -95,7 +100,7 @@ func (c *externalSummaryCache) get(ctx context.Context, key externalSummaryKey, 
 			if c.flights == nil {
 				c.flights = make(map[externalSummaryKey]*externalSummaryFlight)
 			}
-			flight = &externalSummaryFlight{done: make(chan struct{})}
+			flight = &externalSummaryFlight{generation: c.generation, done: make(chan struct{})}
 			c.flights[key] = flight
 			go c.refresh(externalSummaryFlightKey{scope: key, generation: c.generation}, flight, load)
 		}
@@ -104,6 +109,9 @@ func (c *externalSummaryCache) get(ctx context.Context, key externalSummaryKey, 
 		case <-ctx.Done():
 			return ExternalCheckSummary{}, ctx.Err()
 		case <-flight.done:
+			if flight.generation < minimumGeneration {
+				continue
+			}
 			if err := ctx.Err(); err != nil {
 				return ExternalCheckSummary{}, err
 			}

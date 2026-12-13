@@ -386,3 +386,27 @@ func TestLateJobAttemptEnrichesCompletedJobWithoutRegression(t *testing.T) {
 	require.Equal(t, "success", got.Conclusion)
 	require.False(t, got.CompletedAt.IsZero())
 }
+
+func TestStaleCleanupBeforeLateAttemptEnrichmentReturnsNoLifecycleWrite(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	job := newJob(1, models.JobStatusQueued)
+	job.RunID, job.CreatedAt = 41, now.Add(-2*time.Hour)
+	_, err := db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	marked, err := db.CleanupStaleJobs(ctx, time.Hour)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, marked)
+	job.Status, job.RunAttempt = models.JobStatusInProgress, 2
+	job.StartedAt = now
+	result, err := db.MutateWorkflowJob(ctx, job, now)
+	require.NoError(t, err)
+	require.True(t, result.Changed)
+	require.False(t, result.LifecycleWrite)
+	require.Equal(t, models.JobStatus("stale"), result.PreviousStatus)
+	got, err := db.GetWorkflowJobByID(ctx, job.ID)
+	require.NoError(t, err)
+	require.Equal(t, models.JobStatus("stale"), got.Status)
+	require.EqualValues(t, 2, got.RunAttempt)
+}
