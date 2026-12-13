@@ -92,7 +92,7 @@ func TestNativeStateFiltersAPIUnicode(t *testing.T) {
 	handler := NewAPIHandler(cfg, db)
 	router.GET("/api/external-checks", handler.ListCheckRunStates())
 	router.GET("/api/commit-statuses", handler.ListCommitStatusStates())
-	for _, value := range []string{"queued", strings.Repeat("界", nativeStateFilterLimit), strings.Repeat("😀", nativeStateFilterLimit)} {
+	for _, value := range []string{"queued", strings.Repeat("界", models.NativeStateFilterLimit), strings.Repeat("😀", models.NativeStateFilterLimit)} {
 		db.On("ListCheckRunStates", mock.Anything, models.CheckRunFilter{
 			Status: value, Limit: 26, ExcludeNativeActions: true,
 		}).Return([]models.CheckRunState{}, nil).Once()
@@ -105,7 +105,7 @@ func TestNativeStateFiltersAPIUnicode(t *testing.T) {
 			require.Equal(t, http.StatusOK, w.Code)
 		}
 	}
-	for _, value := range []string{strings.Repeat("界", nativeStateFilterLimit+1), strings.Repeat("a", nativeStateFilterLimit+1), string([]byte{0xff})} {
+	for _, value := range []string{strings.Repeat("界", models.NativeStateFilterLimit+1), strings.Repeat("a", models.NativeStateFilterLimit+1), string([]byte{0xff})} {
 		for _, endpoint := range []string{"/api/external-checks?status=", "/api/commit-statuses?state="} {
 			w := httptest.NewRecorder()
 			router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, endpoint+url.QueryEscape(value), nil))

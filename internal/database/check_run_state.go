@@ -90,7 +90,7 @@ func (db *DBWrapper) GetCheckRunState(ctx context.Context, repositoryID, checkRu
 // Limit may be 101 to permit a 100-row API page plus a next-page sentinel.
 func (db *DBWrapper) ListCheckRunStates(ctx context.Context, filter models.CheckRunFilter) ([]models.CheckRunState, error) {
 	if filter.RepositoryID < 0 || filter.AppID < -1 || filter.BeforeID < 0 ||
-		filter.Limit < 1 || filter.Limit > 101 || len(filter.Status) > 128 {
+		filter.Limit < 1 || filter.Limit > 101 || !models.ValidNativeStateFilter(filter.Status) {
 		return nil, fmt.Errorf("invalid check filters or pagination")
 	}
 	// Walk first observations in descending cursor order and project each

@@ -51,7 +51,7 @@ func (db *DBWrapper) StoreCommitStatusObservation(ctx context.Context, event mod
 // The stable first-observation cursor is independent of publication time.
 func (db *DBWrapper) ListCommitStatusStates(ctx context.Context, filter models.CommitStatusFilter) ([]models.CommitStatusState, error) {
 	if filter.RepositoryID < 0 || filter.BeforeID < 0 || filter.Limit < 1 || filter.Limit > 101 ||
-		!models.ValidCommitStatusContextFilter(filter.Context) || len(filter.State) > 128 {
+		!models.ValidCommitStatusContextFilter(filter.Context) || !models.ValidNativeStateFilter(filter.State) {
 		return nil, fmt.Errorf("invalid status filters or pagination")
 	}
 	// Walk stream anchors in cursor order and use the publication index to

@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
@@ -49,7 +48,7 @@ func (h *APIHandler) ListCheckRunStates() gin.HandlerFunc {
 		status := c.Query("status")
 		includeNative, nativeErr := strconv.ParseBool(c.DefaultQuery("include_native", "false"))
 		if repoErr != nil || appErr != nil || cursorErr != nil || limitErr != nil || nativeErr != nil ||
-			repositoryID < 0 || appID < -1 || beforeID < 0 || limit < 1 || limit > 100 || !validNativeStateFilter(status) {
+			repositoryID < 0 || appID < -1 || beforeID < 0 || limit < 1 || limit > 100 || !models.ValidNativeStateFilter(status) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid check filters or pagination"})
 			return
 		}
@@ -100,12 +99,4 @@ func (h *APIHandler) isPublicGitHub() bool {
 	}
 	host := h.config.Vars.GitHubHost
 	return strings.EqualFold(host, "github.com") || strings.EqualFold(host, "github.com:443")
-}
-
-// Native state filters accept unknown values while bounding their Unicode length.
-const nativeStateFilterLimit = 128
-
-func validNativeStateFilter(value string) bool {
-	return len(value) <= nativeStateFilterLimit*utf8.UTFMax &&
-		utf8.ValidString(value) && utf8.RuneCountInString(value) <= nativeStateFilterLimit
 }
