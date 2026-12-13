@@ -17,6 +17,7 @@ export interface WorkflowRun {
   run_started_at: string
   updated_at: string
   repository_name: string
+  run_attempt?: number
 }
 
 export interface WorkflowJob {
@@ -30,6 +31,7 @@ export interface WorkflowJob {
   started_at: string
   completed_at: string
   run_id: number
+  run_attempt?: number
 }
 
 export interface Pagination {

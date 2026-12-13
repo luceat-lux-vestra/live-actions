@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -51,10 +52,10 @@ func (s *reconciliationTestStore) ListRunReconciliationCandidates(_ context.Cont
 	return page, nil
 }
 
-func (s *reconciliationTestStore) CompleteReconciledRun(_ context.Context, _ database.RunReconciliationCandidate, conclusion string, _ time.Time, startedAt time.Time) (bool, error) {
+func (s *reconciliationTestStore) CompleteReconciledRun(_ context.Context, _ database.RunReconciliationCandidate, run models.WorkflowRun) (bool, error) {
 	s.completed++
-	s.result = conclusion
-	s.startedAt = startedAt
+	s.result = run.Conclusion
+	s.startedAt = run.RunStartedAt
 	return true, nil
 }
 
@@ -67,11 +68,14 @@ func TestRunReconcilerRepairsOnlyConfirmedCompletion(t *testing.T) {
 		want int
 	}{
 		{"completed", 200, `{"id":41,"status":"completed","conclusion":"failure","updated_at":"2026-01-01T01:00:00Z","run_started_at":"2026-01-01T00:30:00Z"}`, 1},
+		{"invalid optional link", 200, `{"id":41,"status":"completed","conclusion":"failure","updated_at":"2026-01-01T01:00:00Z","run_started_at":"2026-01-01T00:30:00Z","html_url":"https://example.org/owner/repo/actions/runs/41"}`, 1},
 		{"active", 200, `{"id":41,"status":"in_progress"}`, 0},
 		{"missing", 404, "", 0},
 		{"rate limited", 429, "", 0},
 		{"wrong ID", 200, `{"id":42,"status":"completed","conclusion":"success","updated_at":"2026-01-01T01:00:00Z"}`, 0},
 		{"malformed", 200, "{", 0},
+		{"trailing JSON", 200, `{"id":41,"status":"completed","conclusion":"success","updated_at":"2026-01-01T01:00:00Z"} {}`, 0},
+		{"oversize", 200, `{"id":41,"status":"completed","conclusion":"success","updated_at":"2026-01-01T01:00:00Z"}` + strings.Repeat(" ", maxReconciliationResponseBytes), 0},
 		{"no conclusion", 200, `{"id":41,"status":"completed","updated_at":"2026-01-01T01:00:00Z"}`, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

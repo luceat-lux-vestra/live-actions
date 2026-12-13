@@ -62,6 +62,7 @@ func TestWorkflowRunHandler_HandleEvent_Success(t *testing.T) {
 		},
 		WorkflowRun: models.WorkflowRun{
 			ID:           12345,
+			RunAttempt:   2,
 			Name:         "Test Workflow",
 			Status:       models.JobStatusInProgress, // This will be overridden by action
 			HtmlUrl:      "https://github.com/test/repo/actions/runs/12345",
@@ -78,6 +79,7 @@ func TestWorkflowRunHandler_HandleEvent_Success(t *testing.T) {
 	// Set up mock expectations - use MatchedBy for flexible comparison
 	mockDB.On("AddOrUpdateRun", mock.Anything, mock.MatchedBy(func(run models.WorkflowRun) bool {
 		return run.ID == 12345 &&
+			run.RunAttempt == 2 &&
 			run.Name == "Test Workflow" &&
 			run.Status == models.JobStatus("completed") &&
 			run.HtmlUrl == "https://github.com/test/repo/actions/runs/12345" &&

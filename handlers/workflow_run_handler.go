@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gateixeira/live-actions/internal/database"
+	"github.com/gateixeira/live-actions/internal/services"
 	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
 	"go.uber.org/zap"
@@ -34,7 +35,7 @@ func (h *WorkflowRunHandler) HandleEvent(eventData []byte, sequence *models.Even
 		logger.Logger.Debug("Raw event data",
 			zap.ByteString("data", eventData),
 			zap.String("delivery_id", sequence.DeliveryID))
-		return fmt.Errorf("invalid JSON payload: %w", err)
+		return fmt.Errorf("invalid JSON payload: %v: %w", err, services.ErrPermanent)
 	}
 
 	event.WorkflowRun.Status = models.JobStatus(event.Action)

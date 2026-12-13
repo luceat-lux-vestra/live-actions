@@ -125,7 +125,7 @@ that host. Repository rename or transfer redirects are followed only within
 the original HTTPS API origin, up to three redirects per request.
 Nonterminal responses, missing records, and API failures do not
 invent a completed status. A confirmed completion updates a local row only if
-its ID, nonterminal status, stored update and creation timestamps, and run URL
+its ID, nonterminal status, attempt, repository, stored update and creation timestamps, and run URL
 still match the selected snapshot. The authoritative completion must not be
 older than the stored update (or creation time when missing). It also restores
 the run start time if supplied and emits the existing workflow SSE update.
@@ -134,7 +134,14 @@ when the WebSocket transport is configured.
 
 This repairs workflow run records, not individual job records; runner
 metrics and the existing stale-job cleanup are unchanged. Existing run
-identity is run ID, so this does not redesign rerun-attempt tracking.
+identity remains run ID, with the latest known attempt persisted. Higher known
+attempts may supersede earlier terminal states; lower or missing attempts cannot
+overwrite a known attempt. Existing rows have unknown attempt (0), and reopening
+a legacy terminal row requires an explicit rerun number and a strictly newer
+native update timestamp. Per-attempt history and job grouping are unchanged.
+Confirmed repository names and validated run URLs are refreshed on reconciliation.
+
+Job IDs retain their native attempt metadata. The expanded job table labels earlier, current, newer and unknown attempt evidence, and does not infer a rerun duration from an original creation time. Retention preserves recent attempt activity; runner metrics remain job-based.
 
 ## GitHub Webhook Configuration
 

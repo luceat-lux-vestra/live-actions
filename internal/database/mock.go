@@ -22,6 +22,11 @@ func (m *MockDatabase) AddOrUpdateJob(ctx context.Context, workflowJob models.Wo
 	return args.Bool(0), args.Error(1)
 }
 
+func (m *MockDatabase) MutateWorkflowJob(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time) (JobMutationResult, error) {
+	args := m.Called(ctx, workflowJob, eventTimestamp)
+	return args.Get(0).(JobMutationResult), args.Error(1)
+}
+
 func (m *MockDatabase) AddOrUpdateRun(ctx context.Context, workflowRun models.WorkflowRun, eventTimestamp time.Time) (bool, error) {
 	args := m.Called(ctx, workflowRun, eventTimestamp)
 	return args.Bool(0), args.Error(1)
@@ -142,7 +147,9 @@ func (m *MockDatabase) ListRunReconciliationCandidates(ctx context.Context, cuto
 
 // CompleteReconciledRun returns the configured mock guarded-write result and
 // error for the supplied candidate and authoritative completion data.
-func (m *MockDatabase) CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, conclusion string, updatedAt, runStartedAt time.Time) (bool, error) {
-	args := m.Called(ctx, candidate, conclusion, updatedAt, runStartedAt)
+func (m *MockDatabase) CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, run models.WorkflowRun) (bool, error) {
+	args := m.Called(ctx, candidate, run)
 	return args.Bool(0), args.Error(1)
 }
+
+// StoreCheckRunObservation returns the configured result of an observation insert.
