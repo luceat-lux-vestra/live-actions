@@ -144,14 +144,26 @@ func (db *DBWrapper) StoreWebhookEvents(ctx context.Context, events []*models.Or
 
 func (db *DBWrapper) GetPendingEventsGrouped(ctx context.Context, limit int) ([]*models.OrderedEvent, error) {
 	query := `
+        WITH deferred AS MATERIALIZED (
+            SELECT ordering_key, event_type, github_timestamp, status_priority, delivery_id
+            FROM webhook_events WHERE status = 'pending' AND retry_after_ms > ?
+        )
         SELECT delivery_id, event_type, sequence_id, github_timestamp, received_at, 
                processed_at, raw_payload, ordering_key, status_priority
         FROM webhook_events 
-        WHERE status = 'pending' 
-        ORDER BY github_timestamp ASC, ordering_key ASC, status_priority ASC
+        WHERE status = 'pending' AND retry_after_ms <= ?
+          AND (event_type NOT IN ('workflow_job', 'workflow_run') OR NOT EXISTS (
+              SELECT 1 FROM deferred earlier
+              WHERE earlier.ordering_key = webhook_events.ordering_key
+                AND earlier.event_type = webhook_events.event_type
+                AND (earlier.github_timestamp, earlier.status_priority, earlier.delivery_id)
+                    < (webhook_events.github_timestamp, webhook_events.status_priority, webhook_events.delivery_id)
+          ))
+        ORDER BY github_timestamp ASC, ordering_key ASC, status_priority ASC, delivery_id ASC
         LIMIT ?`
 
-	rows, err := db.readDB.QueryContext(ctx, query, limit)
+	now := time.Now().UnixMilli()
+	rows, err := db.readDB.QueryContext(ctx, query, now, now, limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query pending events: %w", err)
 	}
@@ -199,18 +211,33 @@ func (db *DBWrapper) GetPendingEventsGrouped(ctx context.Context, limit int) ([]
 	return events, nil
 }
 
+// The age-specific replay path must bound the received-time range even
+// when the ordering or retry index looks cheaper to SQLite. This may sort
+// eligible rows; the grouped replay path retains its separate query plan.
+const pendingEventsByAgeQuery = `
+        WITH deferred AS MATERIALIZED (
+            SELECT ordering_key, event_type, github_timestamp, status_priority, delivery_id
+            FROM webhook_events WHERE status = 'pending' AND retry_after_ms > ?
+        )
+        SELECT delivery_id, event_type, sequence_id, github_timestamp, received_at, 
+               processed_at, raw_payload, ordering_key, status_priority
+        FROM webhook_events INDEXED BY idx_webhook_events_status_received_jd
+        WHERE status = 'pending' AND julianday(received_at) <= julianday(?) AND retry_after_ms <= ?
+          AND (event_type NOT IN ('workflow_job', 'workflow_run') OR NOT EXISTS (
+              SELECT 1 FROM deferred earlier
+              WHERE earlier.ordering_key = webhook_events.ordering_key
+                AND earlier.event_type = webhook_events.event_type
+                AND (earlier.github_timestamp, earlier.status_priority, earlier.delivery_id)
+                    < (webhook_events.github_timestamp, webhook_events.status_priority, webhook_events.delivery_id)
+          ))
+        ORDER BY github_timestamp ASC, ordering_key ASC, status_priority ASC, delivery_id ASC
+        LIMIT ?`
+
 func (db *DBWrapper) GetPendingEventsByAge(ctx context.Context, maxAge time.Duration, limit int) ([]*models.OrderedEvent, error) {
 	cutoff := time.Now().Add(-maxAge).Format(time.RFC3339Nano)
 
-	query := `
-        SELECT delivery_id, event_type, sequence_id, github_timestamp, received_at, 
-               processed_at, raw_payload, ordering_key, status_priority
-        FROM webhook_events 
-        WHERE status = 'pending' AND julianday(received_at) <= julianday(?)
-        ORDER BY github_timestamp ASC, ordering_key ASC, status_priority ASC
-        LIMIT ?`
-
-	rows, err := db.readDB.QueryContext(ctx, query, cutoff, limit)
+	now := time.Now().UnixMilli()
+	rows, err := db.readDB.QueryContext(ctx, pendingEventsByAgeQuery, now, cutoff, now, limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query pending events by age: %w", err)
 	}
@@ -275,6 +302,18 @@ func (db *DBWrapper) MarkEventFailed(ctx context.Context, deliveryID string) err
 		deliveryID)
 	if err != nil {
 		return fmt.Errorf("failed to mark event as failed: %w", err)
+	}
+	return nil
+}
+
+// DeferEventRetry keeps the original delivery and native timestamps intact.
+// The persisted eligibility time also prevents shutdown/restart retry loops.
+func (db *DBWrapper) DeferEventRetry(ctx context.Context, deliveryID string, retryAt time.Time) error {
+	_, err := db.writeDB.ExecContext(ctx,
+		"UPDATE webhook_events SET retry_after_ms = MAX(retry_after_ms, ?) WHERE delivery_id = ? AND status = 'pending'",
+		retryAt.UnixMilli(), deliveryID)
+	if err != nil {
+		return fmt.Errorf("failed to defer webhook retry: %w", err)
 	}
 	return nil
 }

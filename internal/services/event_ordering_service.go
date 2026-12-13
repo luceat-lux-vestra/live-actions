@@ -359,8 +359,17 @@ func (s *EventOrderingService) flushAll() {
 }
 
 func (s *EventOrderingService) processEvents(events []*models.OrderedEvent) {
+	blocked := make(map[string]bool)
 	for _, event := range events {
+		orderedWorkflow := event.Persisted && (event.EventType == "workflow_job" || event.EventType == "workflow_run")
+		key := event.EventType + ":" + event.OrderingKey
+		if orderedWorkflow && blocked[key] {
+			continue
+		}
 		if err := s.processFunc(event); err != nil {
+			if orderedWorkflow && !IsPermanent(err) {
+				blocked[key] = true
+			}
 			logger.Logger.Error("Failed to process event",
 				zap.String("event_type", event.EventType),
 				zap.String("delivery_id", event.Sequence.DeliveryID),
