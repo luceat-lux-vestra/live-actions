@@ -172,3 +172,31 @@ func TestExternalSummaryCacheSuccessorCompletesBeforePredecessor(t *testing.T) {
 	default:
 	}
 }
+
+func TestExternalSummaryShutdownCancelsAndJoinsFlights(t *testing.T) {
+	var cache externalSummaryCache
+	started := make(chan struct{}, 2)
+	finished := make(chan struct{}, 2)
+	results := make(chan error, 2)
+	load := func(ctx context.Context) (ExternalCheckSummary, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		finished <- struct{}{}
+		return ExternalCheckSummary{}, ctx.Err()
+	}
+	for _, id := range []int64{1, 2} {
+		go func() {
+			_, err := cache.get(context.Background(), externalSummaryKey{repositoryID: id}, load)
+			results <- err
+		}()
+	}
+	<-started
+	<-started
+	cache.stop()
+	require.Len(t, finished, 2)
+	require.ErrorIs(t, <-results, context.Canceled)
+	require.ErrorIs(t, <-results, context.Canceled)
+	_, err := cache.get(context.Background(), externalSummaryKey{repositoryID: 3}, load)
+	require.ErrorIs(t, err, context.Canceled)
+	cache.stop()
+}

@@ -63,7 +63,7 @@ export function ReviewEvidenceOverview(props: LiveProps) {
     <p className="text-xs text-gray-400">Observed messages and review submissions, not matched executions. A generic progress message is unclassified unless the provider is identified by supported evidence.</p>
     <Counts items={[
       { label: 'Requests', value: data?.requested }, { label: 'Progress signals', value: data?.progress_observed },
-      { label: 'Published reviews', value: data?.review_published }, { label: 'Rate limits', value: data?.rate_limit_observed },
+      { label: 'Review publication signals', value: data?.review_published }, { label: 'Rate limits', value: data?.rate_limit_observed },
       { label: 'Failure reports', value: data?.failure_reported }, { label: 'Other signals', value: data?.other },
     ]} />
     {current?.error && <RefreshWarning hasData={!!data} retry={retry} />}

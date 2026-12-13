@@ -79,6 +79,7 @@ func SetupAndRun(staticFS embed.FS) {
 	}()
 
 	db := database.NewDBWrapper(writeDB, readDB)
+	defer db.StopExternalQueries()
 
 	ctx := context.Background()
 

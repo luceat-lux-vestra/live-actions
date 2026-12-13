@@ -23,10 +23,12 @@ type checkOptionsCache struct {
 	value   models.CheckRunOptions
 	expires time.Time
 	flight  *checkOptionsFlight
+	stopped bool
 }
 
 type checkOptionsFlight struct {
-	done  chan struct{}
+	done   chan struct{}
+	cancel context.CancelFunc
 	value models.CheckRunOptions
 	err   error
 }
@@ -42,6 +44,10 @@ func (cache *checkOptionsCache) get(ctx context.Context, load func(context.Conte
 		return models.CheckRunOptions{}, err
 	}
 	cache.mu.Lock()
+	if cache.stopped {
+		cache.mu.Unlock()
+		return models.CheckRunOptions{}, context.Canceled
+	}
 	if time.Now().Before(cache.expires) {
 		value := cache.value
 		cache.mu.Unlock()
@@ -49,11 +55,12 @@ func (cache *checkOptionsCache) get(ctx context.Context, load func(context.Conte
 	}
 	flight := cache.flight
 	if flight == nil {
-		flight = &checkOptionsFlight{done: make(chan struct{})}
+		queryCtx, cancel := context.WithTimeout(context.Background(), checkOptionsQueryTimeout)
+		flight = &checkOptionsFlight{done: make(chan struct{}), cancel: cancel}
 		cache.flight = flight
 		// A disconnected caller must not cancel other clients' shared query.
 		// The query has its own deadline and errors are never cached.
-		go cache.refresh(flight, load)
+		go cache.refresh(queryCtx, flight, load)
 	}
 	cache.mu.Unlock()
 
@@ -68,19 +75,32 @@ func (cache *checkOptionsCache) get(ctx context.Context, load func(context.Conte
 	}
 }
 
-func (cache *checkOptionsCache) refresh(flight *checkOptionsFlight, load func(context.Context) (models.CheckRunOptions, error)) {
-	ctx, cancel := context.WithTimeout(context.Background(), checkOptionsQueryTimeout)
-	defer cancel()
+func (cache *checkOptionsCache) refresh(ctx context.Context, flight *checkOptionsFlight, load func(context.Context) (models.CheckRunOptions, error)) {
+	defer flight.cancel()
 	value, err := load(ctx)
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	flight.value, flight.err = value, err
-	if err == nil {
+	if err == nil && !cache.stopped {
 		cache.value = value
 		cache.expires = time.Now().Add(checkOptionsTTL)
 	}
 	cache.flight = nil
 	close(flight.done)
+}
+
+// stop prevents new discovery work and joins the current flight before DB close.
+func (cache *checkOptionsCache) stop() {
+	cache.mu.Lock()
+	cache.stopped = true
+	flight := cache.flight
+	if flight != nil {
+		flight.cancel()
+	}
+	cache.mu.Unlock()
+	if flight != nil {
+		<-flight.done
+	}
 }
 
 // GetCheckRunOptions discovers repository and app IDs from retained evidence.

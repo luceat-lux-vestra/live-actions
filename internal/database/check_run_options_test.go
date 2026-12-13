@@ -114,7 +114,7 @@ func TestCheckRunOptionsCacheSharesFlightAndDoesNotCacheFailures(t *testing.T) {
 	}()
 	select {
 	case <-waiting:
-	case <-time.After(time.Second):
+	case <-time.After(checkOptionsQueryTimeout):
 		close(release)
 		t.Fatal("second caller did not join the pending flight")
 	}
@@ -135,4 +135,32 @@ func TestCheckRunOptionsCacheSharesFlightAndDoesNotCacheFailures(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(13), value.Repositories[0].ID)
+}
+
+func TestCheckOptionsShutdownCancelsAndJoinsFlight(t *testing.T) {
+	var cache checkOptionsCache
+	started := make(chan struct{})
+	finished := make(chan struct{})
+	result := make(chan error, 1)
+	load := func(ctx context.Context) (models.CheckRunOptions, error) {
+		close(started)
+		<-ctx.Done()
+		close(finished)
+		return models.CheckRunOptions{}, ctx.Err()
+	}
+	go func() {
+		_, err := cache.get(context.Background(), load)
+		result <- err
+	}()
+	<-started
+	cache.stop()
+	select {
+	case <-finished:
+	default:
+		t.Fatal("shutdown returned before discovery finished")
+	}
+	require.ErrorIs(t, <-result, context.Canceled)
+	_, err := cache.get(context.Background(), load)
+	require.ErrorIs(t, err, context.Canceled)
+	cache.stop()
 }

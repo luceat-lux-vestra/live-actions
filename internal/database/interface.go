@@ -18,6 +18,9 @@ type JobMutationResult struct {
 
 // DatabaseInterface defines the contract for database operations
 type DatabaseInterface interface {
+	// StopExternalQueries cancels and joins cache-owned queries before closing the pools.
+	StopExternalQueries()
+
 	// Workflow Jobs
 	AddOrUpdateJob(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time) (bool, error)
 	MutateWorkflowJob(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time) (JobMutationResult, error)
@@ -114,4 +117,10 @@ type DBWrapper struct {
 // read connection pools. Both handles must point at the same database file.
 func NewDBWrapper(writeDB, readDB *sql.DB) DatabaseInterface {
 	return &DBWrapper{writeDB: writeDB, readDB: readDB}
+}
+
+// StopExternalQueries is idempotent; the server owns the cache lifetime.
+func (db *DBWrapper) StopExternalQueries() {
+	db.checkOptions.stop()
+	db.checkSummary.stop()
 }

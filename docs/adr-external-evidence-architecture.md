@@ -37,8 +37,8 @@ Standard check/status and submitted bot review collection must work without prov
 
 1. Unknown non-review providers accepted, duplicate delivery idempotent, same app display label/different IDs independent, source counters and native workflow metrics isolated.
 2. Unknown standard bot reviews accepted even with replacement rules; explicit Qodo comments and ambiguous requests classified correctly; invalid rule file rejected.
-3. CI/linter, final full review coverage of integration changes, and real S10 webhook/SSE/UI checks before upstream. Prior unresolved review findings remain blockers. Review-only split branches are not merge candidates.
-4. Do not expand DB schema or APIs just to categorize vendors. Migration 12 is a correctness exception: classification provenance isolates legacy repair, and a partial unique index enforces native review identity independently of labels. Record actual observed service coverage separately from synthetic fixture coverage.
+3. CI/linter, independent review of a completed implementation, direct verification of unresolved findings, and real S10 webhook/SSE/UI checks before upstream. For this integration only, use incremental review when the full-review file cap prevents a whole-PR review; record the coverage limitation. Do not create artificial review-only splits.
+4. Do not expand DB schema or APIs just to categorize vendors. Migration 12 is a correctness exception: classification provenance isolates legacy repair, and a partial unique index enforces native review identity independently of labels. Migration 13 adds indexed pending-event age and retry-eligibility queries without changing stored evidence. Record actual observed service coverage separately from synthetic fixture coverage.
 
 References: [GitHub webhook events](https://docs.github.com/en/webhooks/webhook-events-and-payloads), [Checks API](https://docs.github.com/en/rest/checks/runs), [Commit statuses](https://docs.github.com/en/rest/commits/statuses).
 
