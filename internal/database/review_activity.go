@@ -23,8 +23,16 @@ func (db *DBWrapper) StoreReviewActivity(ctx context.Context, a models.ReviewAct
 
 // ListReviewActivity pages by immutable local observation ID, not inferred lifecycle order.
 func (db *DBWrapper) ListReviewActivity(ctx context.Context, beforeID int64, limit int) ([]models.ReviewActivity, error) {
-	rows, err := db.readDB.QueryContext(ctx, `SELECT id, repository_id, repository_name, pr_number, provider, actor, kind, mode, event_type, source_id, occurred_at_ms, received_at_ms
-		FROM review_activity WHERE (? = 0 OR id < ?) ORDER BY id DESC LIMIT ?`, beforeID, beforeID, limit)
+	query := `SELECT id, repository_id, repository_name, pr_number, provider, actor, kind, mode, event_type, source_id, occurred_at_ms, received_at_ms
+		FROM review_activity`
+	var args []any
+	if beforeID != 0 {
+		query += ` WHERE id < ?`
+		args = append(args, beforeID)
+	}
+	query += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := db.readDB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -70,4 +71,35 @@ func TestSubmittedReviewIdentityIgnoresAliasChanges(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Equal(t, "First alias", rows[0].Provider)
 	require.Equal(t, now, rows[0].ReceivedAt)
+}
+
+func TestReviewActivityCursorPages(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	a := models.ReviewActivity{
+		Repository: models.CheckRepository{ID: 1, FullName: "owner/repo"},
+		PR: 2, Provider: "Unclassified", Actor: "owner", Kind: "requested",
+		EventType: "issue_comment", OccurredAt: now, ReceivedAt: now,
+	}
+	for _, sourceID := range []int64{10, 20, 30, 40, 50} {
+		a.SourceID = sourceID
+		ok, err := db.StoreReviewActivity(ctx, a, strconv.FormatInt(sourceID, 10))
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+
+	var cursor int64
+	for _, expected := range [][]int64{{50, 40}, {30, 20}, {10}, {}} {
+		rows, err := db.ListReviewActivity(ctx, cursor, 2)
+		require.NoError(t, err)
+		require.Len(t, rows, len(expected))
+		for i, row := range rows {
+			require.Equal(t, expected[i], row.SourceID)
+			if cursor != 0 {
+				require.Less(t, row.ID, cursor)
+			}
+			cursor = row.ID
+		}
+	}
 }
