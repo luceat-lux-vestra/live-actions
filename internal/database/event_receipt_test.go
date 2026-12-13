@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -72,4 +73,23 @@ func TestDeferredWorkflowReplayPreservesKeyOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, events, 2)
 	require.Equal(t, "completed", events[0].Sequence.DeliveryID)
+}
+
+func TestPendingEventsByAgeUsesIndexedNormalizedRange(t *testing.T) {
+	db := newTestDB(t).(*DBWrapper)
+	ctx := context.Background()
+	now := time.Now()
+	rows, err := db.readDB.QueryContext(ctx, "EXPLAIN QUERY PLAN "+pendingEventsByAgeQuery,
+		now.UnixMilli(), now.Add(-time.Minute).Format(time.RFC3339Nano), now.UnixMilli(), 10)
+	require.NoError(t, err)
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		require.NoError(t, rows.Scan(&id, &parent, &unused, &detail))
+		plan = append(plan, detail)
+	}
+	require.NoError(t, rows.Err())
+	require.Contains(t, strings.Join(plan, "\n"), "idx_webhook_events_status_received_jd")
 }

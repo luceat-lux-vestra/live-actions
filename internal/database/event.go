@@ -211,17 +211,17 @@ func (db *DBWrapper) GetPendingEventsGrouped(ctx context.Context, limit int) ([]
 	return events, nil
 }
 
-func (db *DBWrapper) GetPendingEventsByAge(ctx context.Context, maxAge time.Duration, limit int) ([]*models.OrderedEvent, error) {
-	cutoff := time.Now().Add(-maxAge).Format(time.RFC3339Nano)
-
-	query := `
+// The age-specific replay path must bound the received-time range even
+// when the ordering or retry index looks cheaper to SQLite. This may sort
+// eligible rows; the grouped replay path retains its separate query plan.
+const pendingEventsByAgeQuery = `
         WITH deferred AS MATERIALIZED (
             SELECT ordering_key, event_type, github_timestamp, status_priority, delivery_id
             FROM webhook_events WHERE status = 'pending' AND retry_after_ms > ?
         )
         SELECT delivery_id, event_type, sequence_id, github_timestamp, received_at, 
                processed_at, raw_payload, ordering_key, status_priority
-        FROM webhook_events 
+        FROM webhook_events INDEXED BY idx_webhook_events_status_received_jd
         WHERE status = 'pending' AND julianday(received_at) <= julianday(?) AND retry_after_ms <= ?
           AND (event_type NOT IN ('workflow_job', 'workflow_run') OR NOT EXISTS (
               SELECT 1 FROM deferred earlier
@@ -233,8 +233,12 @@ func (db *DBWrapper) GetPendingEventsByAge(ctx context.Context, maxAge time.Dura
         ORDER BY github_timestamp ASC, ordering_key ASC, status_priority ASC, delivery_id ASC
         LIMIT ?`
 
+func (db *DBWrapper) GetPendingEventsByAge(ctx context.Context, maxAge time.Duration, limit int) ([]*models.OrderedEvent, error) {
+	cutoff := time.Now().Add(-maxAge).Format(time.RFC3339Nano)
+
+
 	now := time.Now().UnixMilli()
-	rows, err := db.readDB.QueryContext(ctx, query, now, cutoff, now, limit)
+	rows, err := db.readDB.QueryContext(ctx, pendingEventsByAgeQuery, now, cutoff, now, limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query pending events by age: %w", err)
 	}
