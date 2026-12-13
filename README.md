@@ -138,7 +138,7 @@ identity remains run ID, with the latest known attempt persisted. Higher known
 attempts may supersede earlier terminal states; lower or missing attempts cannot
 overwrite a known attempt. Existing rows have unknown attempt (0), and reopening
 a legacy terminal row requires an explicit rerun number and a strictly newer
-native update timestamp. Per-attempt history and job grouping are unchanged.
+recorded native update timestamp (creation time alone is insufficient). Matching terminal replays may enrich an unknown attempt without replacing the historical outcome. Per-attempt history and job grouping are unchanged.
 Confirmed repository names and validated run URLs are refreshed on reconciliation.
 
 Job IDs retain their native attempt metadata. The expanded job table labels earlier, current, newer and unknown attempt evidence, and does not infer a rerun duration from an original creation time. Retention preserves recent attempt activity; runner metrics remain job-based.

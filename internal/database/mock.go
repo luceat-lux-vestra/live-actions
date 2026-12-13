@@ -152,4 +152,3 @@ func (m *MockDatabase) CompleteReconciledRun(ctx context.Context, candidate RunR
 	return args.Bool(0), args.Error(1)
 }
 
-// StoreCheckRunObservation returns the configured result of an observation insert.
