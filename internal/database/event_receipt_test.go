@@ -45,7 +45,7 @@ func TestDeferredWorkflowReplayPreservesKeyOrder(t *testing.T) {
 	ctx := context.Background()
 	receipt := time.Now().Add(-time.Hour)
 	for _, tc := range []struct {
-		id, key string
+		id, key  string
 		priority int
 	}{
 		{"queued", "job_1", 1},
