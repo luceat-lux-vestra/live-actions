@@ -44,6 +44,9 @@ func (db *DBWrapper) StoreCheckRunObservation(ctx context.Context, event models.
 		return false, fmt.Errorf("store check observation: %w", err)
 	}
 	count, err := result.RowsAffected()
+	if err == nil && count > 0 {
+		db.checkSummary.invalidate()
+	}
 	return count > 0, err
 }
 
@@ -72,7 +75,7 @@ func (db *DBWrapper) ListCheckRunObservations(ctx context.Context, repositoryID,
 			return nil, fmt.Errorf("scan check observation: %w", err)
 		}
 		observation.ReceivedAt = time.UnixMilli(receivedAt).UTC()
-		observation.Event, err = models.DecodeCheckRunEvent([]byte(snapshot))
+		observation.Event, err = models.DecodeStoredCheckRunEvent([]byte(snapshot))
 		if err != nil {
 			return nil, fmt.Errorf("decode stored check observation: %w", err)
 		}

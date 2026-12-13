@@ -9,6 +9,9 @@ import (
 )
 
 // nativeTimeLayout is fixed-width UTC with nanosecond precision for lexical ordering.
+// New writes are restricted to four-digit UTC years. Migration 8 prefixes
+// historical year-10000 keys with ~ so they sort beyond the supported range;
+// native snapshots and ordinary in-range history keys remain unchanged.
 const nativeTimeLayout = "2006-01-02T15:04:05.000000000Z"
 
 // checkEvidenceColumns and checkEvidenceOrder are shared by detail and list
@@ -55,7 +58,7 @@ func scanCheckState(row checkStateScanner) (models.CheckRunState, error) {
 	}
 	state.Observation.ReceivedAt = time.UnixMilli(receivedAt).UTC()
 	state.LastReceivedAt = time.UnixMilli(lastReceivedAt).UTC()
-	state.Observation.Event, err = models.DecodeCheckRunEvent([]byte(snapshot))
+	state.Observation.Event, err = models.DecodeStoredCheckRunEvent([]byte(snapshot))
 	if err != nil {
 		return models.CheckRunState{}, fmt.Errorf("decode check state: %w", err)
 	}
@@ -90,12 +93,24 @@ func (db *DBWrapper) GetCheckRunState(ctx context.Context, repositoryID, checkRu
 // Limit may be 101 to permit a 100-row API page plus a next-page sentinel.
 func (db *DBWrapper) ListCheckRunStates(ctx context.Context, filter models.CheckRunFilter) ([]models.CheckRunState, error) {
 	if filter.RepositoryID < 0 || filter.AppID < -1 || filter.BeforeID < 0 ||
-		filter.Limit < 1 || filter.Limit > 101 || len(filter.Status) > 128 {
+		filter.Limit < 1 || filter.Limit > 101 || !models.ValidNativeStateFilter(filter.Status) {
 		return nil, fmt.Errorf("invalid check filters or pagination")
 	}
 	// Walk first observations in descending cursor order and project each
 	// candidate using its indexed identity. Avoid ranking the entire retained
 	// history on every refresh; selective filters may still require a scan.
+	// Compose only fixed SQL fragments; values remain bound parameters.
+	where := "1=1"
+	args := make([]any, 0, 8)
+	if filter.RepositoryID != 0 {
+		where += " AND first.repository_id = ?"
+		args = append(args, filter.RepositoryID)
+	}
+	if filter.BeforeID != 0 {
+		where += " AND first.id < ?"
+		args = append(args, filter.BeforeID)
+	}
+	args = append(args, filter.Status, filter.Status, filter.ExcludeNativeActions, filter.AppID, filter.AppID, filter.Limit)
 	rows, err := db.readDB.QueryContext(ctx, `
 		WITH evidence AS NOT MATERIALIZED (
 			SELECT `+checkEvidenceColumns+` FROM check_run_observations
@@ -107,8 +122,7 @@ func (db *DBWrapper) ListCheckRunStates(ctx context.Context, filter models.Check
 				WHERE candidate.repository_id = first.repository_id AND candidate.check_run_id = first.check_run_id
 				ORDER BY `+checkEvidenceOrder+` LIMIT 1
 			)
-			WHERE (? = 0 OR first.repository_id = ?)
-				AND (? = 0 OR first.id < ?)
+			WHERE `+where+`
 				AND NOT EXISTS (
 					SELECT 1 FROM check_run_observations earlier
 					WHERE earlier.repository_id = first.repository_id AND earlier.check_run_id = first.check_run_id
@@ -129,8 +143,7 @@ func (db *DBWrapper) ListCheckRunStates(ctx context.Context, filter models.Check
 				WHERE other.repository_id = chosen.repository_id AND other.check_run_id = chosen.check_run_id),
 			(`+checkUncertaintyQuery+`), chosen.first_id
 		FROM page chosen ORDER BY chosen.first_id DESC`,
-		filter.RepositoryID, filter.RepositoryID, filter.BeforeID, filter.BeforeID,
-		filter.Status, filter.Status, filter.ExcludeNativeActions, filter.AppID, filter.AppID, filter.Limit)
+		args...)
 	if err != nil {
 		return nil, fmt.Errorf("list check states: %w", err)
 	}

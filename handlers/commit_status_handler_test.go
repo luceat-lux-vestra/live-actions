@@ -24,8 +24,8 @@ func TestCommitStatusIngestAndAPI(t *testing.T) {
 	h.handlers["status"].(*CommitStatusHandler).notify = func() {}
 	defer h.Shutdown()
 	payload := []byte(`{"id":41,"repository":{"id":12,"full_name":"owner/repo"},"sha":"0123456789012345678901234567890123456789","context":"ci/custom","state":"success","created_at":"2026-12-11T12:00:00Z"}`)
-	require.Equal(t, http.StatusAccepted, h.Ingest("status", "delivery", payload).Status)
-	require.Equal(t, http.StatusBadRequest, h.Ingest("status", "bad", []byte("{}")).Status)
+	require.Equal(t, http.StatusAccepted, h.Ingest(context.Background(), "status", "delivery", payload).Status)
+	require.Equal(t, http.StatusBadRequest, h.Ingest(context.Background(), "status", "bad", []byte("{}")).Status)
 	router.GET("/api/commit-statuses", NewAPIHandler(cfg, db).ListCommitStatusStates())
 	require.Eventually(t, func() bool {
 		w := httptest.NewRecorder()

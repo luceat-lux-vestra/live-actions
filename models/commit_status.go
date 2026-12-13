@@ -33,6 +33,19 @@ type StatusSender struct {
 // DecodeCommitStatusEvent validates identity and native creation time.
 // Unknown state values remain intact for forward compatibility.
 func DecodeCommitStatusEvent(data []byte) (CommitStatusEvent, error) {
+	event, err := DecodeStoredCommitStatusEvent(data)
+	if err != nil {
+		return CommitStatusEvent{}, err
+	}
+	if !validExternalTimestamp(&event.CreatedAt) || !validExternalTimestamp(event.UpdatedAt) {
+		return CommitStatusEvent{}, fmt.Errorf("invalid status timestamp range or timezone")
+	}
+	return event, nil
+}
+
+// DecodeStoredCommitStatusEvent permits historical timestamps written before
+// strict range validation. New publications must use DecodeCommitStatusEvent.
+func DecodeStoredCommitStatusEvent(data []byte) (CommitStatusEvent, error) {
 	var event CommitStatusEvent
 	if err := json.Unmarshal(data, &event); err != nil {
 		return CommitStatusEvent{}, fmt.Errorf("invalid status payload: %w", err)

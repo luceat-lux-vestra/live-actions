@@ -3,7 +3,10 @@ package database
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,7 +54,7 @@ func TestExternalChecksUpgradeExistingDatabase(t *testing.T) {
 
 	var versions int
 	require.NoError(t, r.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&versions))
-	require.Equal(t, 4, versions)
+	require.Equal(t, 8, versions)
 	db := NewDBWrapper(w, r)
 	ctx := context.Background()
 	running, queued, err := db.GetCurrentJobCounts(ctx)
@@ -83,4 +86,124 @@ func TestExternalChecksUpgradeExistingDatabase(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, running)
 	require.Zero(t, queued)
+}
+
+func TestLegacyOrderingKeyMigrationPreservesSnapshotsAndOrder(t *testing.T) {
+	logger.InitLogger("error")
+	filename := filepath.Join(t.TempDir(), "legacy-ordering.db")
+	legacy, err := sql.Open("sqlite", filename)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = legacy.Close() })
+
+	// Build a real pre-migration database, rather than deleting a version
+	// marker from an already upgraded schema. Later migrations can leave
+	// MAX(version) above the removed marker and skip the correction.
+	_, err = legacy.Exec(`CREATE TABLE schema_migrations (
+		version INTEGER PRIMARY KEY,
+		applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+	)`)
+	require.NoError(t, err)
+	entries, err := migrationsFS.ReadDir("migrations")
+	require.NoError(t, err)
+	targetVersion := 0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".up.sql") {
+			continue
+		}
+		var version int
+		_, err := fmt.Sscanf(entry.Name(), "%06d_", &version)
+		require.NoError(t, err)
+		if strings.HasSuffix(entry.Name(), "_legacy_ordering_keys.up.sql") {
+			targetVersion = version
+			break
+		}
+		data, err := migrationsFS.ReadFile("migrations/" + entry.Name())
+		require.NoError(t, err)
+		_, err = legacy.Exec(string(data))
+		require.NoError(t, err)
+		_, err = legacy.Exec("INSERT INTO schema_migrations (version) VALUES (?)", version)
+		require.NoError(t, err)
+	}
+	require.Positive(t, targetVersion, "legacy ordering migration must exist")
+	var currentVersion int
+	require.NoError(t, legacy.QueryRow("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&currentVersion))
+	require.Less(t, currentVersion, targetVersion)
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	earlier, err := time.Parse(time.RFC3339Nano, "9999-12-31T23:30:00Z")
+	require.NoError(t, err)
+	later, err := time.Parse(time.RFC3339Nano, "9999-12-31T23:00:00.123456789-01:00")
+	require.NoError(t, err)
+	require.True(t, later.After(earlier))
+	require.Equal(t, 10000, later.UTC().Year())
+
+	for n, stamp := range []time.Time{now, earlier, later} {
+		check := checkObservationEvent(12, 41, "completed", "completed")
+		check.CheckRun.CompletedAt = &stamp
+		check.CheckRun.Conclusion = "success"
+		if n == 2 {
+			check.CheckRun.Conclusion = "failure"
+		}
+		snapshot, err := json.Marshal(check)
+		require.NoError(t, err)
+		_, err = legacy.Exec(`INSERT INTO check_run_observations
+			(repository_id, check_run_id, delivery_id, received_at_ms, snapshot, event_time)
+			VALUES (12, 41, ?, ?, ?, ?)`, n, now.UnixMilli(), string(snapshot), stamp.UTC().Format(nativeTimeLayout))
+		require.NoError(t, err)
+		status := models.CommitStatusEvent{
+			ID: int64(n + 1), Repository: check.Repository, SHA: check.CheckRun.HeadSHA,
+			Context: "ci/legacy", State: check.CheckRun.Conclusion, CreatedAt: stamp,
+		}
+		statusSnapshot, err := json.Marshal(status)
+		require.NoError(t, err)
+		_, err = legacy.Exec(`INSERT INTO commit_status_observations
+			(repository_id, status_id, commit_sha, context_key, delivery_id, created_at, received_at_ms, snapshot)
+			VALUES (12, ?, ?, 'ci/legacy', ?, ?, ?, ?)`, status.ID, status.SHA, n, stamp.UTC().Format(nativeTimeLayout), now.UnixMilli(), string(statusSnapshot))
+		require.NoError(t, err)
+	}
+	var checkSnapshot, statusSnapshot string
+	require.NoError(t, legacy.QueryRow("SELECT snapshot FROM check_run_observations WHERE delivery_id = '2'").Scan(&checkSnapshot))
+	require.NoError(t, legacy.QueryRow("SELECT snapshot FROM commit_status_observations WHERE status_id = 3").Scan(&statusSnapshot))
+	require.NoError(t, legacy.Close())
+	w, r, err := InitDB(filename)
+	require.NoError(t, err)
+	db := NewDBWrapper(w, r).(*DBWrapper)
+	t.Cleanup(func() {
+		db.StopExternalQueries()
+		_ = r.Close()
+		_ = w.Close()
+	})
+	// InitDB uses the real runner to upgrade from the historical schema.
+	// A subsequent run must not apply the ordering correction again.
+	require.NoError(t, RunMigrations(w))
+	var applied int
+	require.NoError(t, r.QueryRow("SELECT COUNT(*) FROM schema_migrations WHERE version = ?", targetVersion).Scan(&applied))
+	require.Equal(t, 1, applied)
+	var key, snapshot string
+	require.NoError(t, db.readDB.QueryRow("SELECT event_time, snapshot FROM check_run_observations WHERE delivery_id = '2'").Scan(&key, &snapshot))
+	require.Equal(t, "~"+later.UTC().Format(nativeTimeLayout), key)
+	require.Equal(t, checkSnapshot, snapshot)
+	require.NoError(t, db.readDB.QueryRow("SELECT created_at, snapshot FROM commit_status_observations WHERE status_id = 3").Scan(&key, &snapshot))
+	require.Equal(t, "~"+later.UTC().Format(nativeTimeLayout), key)
+	require.Equal(t, statusSnapshot, snapshot)
+
+	chosen, err := db.GetCheckRunState(ctx, 12, 41)
+	require.NoError(t, err)
+	require.Equal(t, "failure", chosen.Observation.Event.CheckRun.Conclusion)
+	require.False(t, chosen.OrderingUncertain)
+	list, err := db.ListCheckRunStates(ctx, models.CheckRunFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	require.Equal(t, chosen, list[0])
+	history, err := db.GetExternalCheckHistory(ctx, 12, 0, false, now.Add(-time.Hour), now.Add(time.Hour), time.Hour)
+	require.NoError(t, err)
+	require.Zero(t, history.Completed)
+	statuses, err := db.ListCommitStatusStates(ctx, models.CommitStatusFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, statuses, 1)
+	require.EqualValues(t, 3, statuses[0].Event.ID)
+	summary, err := db.SummarizeCommitStatuses(ctx, 12, "", now)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, summary.Failure)
 }

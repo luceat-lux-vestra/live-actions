@@ -105,7 +105,31 @@ The UI updates in real time via Server-Sent Events — no manual refresh needed.
 | `GITHUB_EVENTS` | `workflow_run,workflow_job` | Comma-separated event types for the WebSocket subscription (use `*` for all). |
 | `GITHUB_HOST` | `github.com` | GitHub host. Use your `<customer>.ghe.com` subdomain for Enterprise Cloud with data residency, or your GHES hostname for GitHub Enterprise Server. |
 
-## External Checks
+## Review activity
+
+Review classification uses the ordered declarative registry in [models/review_activity_rules.yaml](models/review_activity_rules.yaml). The bundled registry is the default. Set `REVIEW_ACTIVITY_RULES_FILE` to the path of a complete replacement YAML registry and restart to change rules without rebuilding. Invalid files fail startup; rules are loaded once, not hot-reloaded. Comment rules declare actor type, optional exact logins, event/action, optional exact body/header/standalone marker/reply prefix and the evidence label. Submitted-review alias rules must use actor_type: Bot, a nonempty exact actors list, event: pull_request_review, actions: [submitted], provider, and kind: review_published; omit mode and all body selectors. First matching rule wins. Put provider-specific rules before generic fallbacks. A standard submitted bot review is publication evidence even when the bot is not registered or a replacement rule file omits it (its actual actor login is displayed). See [architecture decision](docs/adr-external-evidence-architecture.md). Qodo progress and review headings are classified only for its verified webhook actor; PR summaries and arbitrary comments are not review completions. Multiple observed signals can belong to one review execution, so counts are evidence counts, not distinct execution counts.
+
+The Review activity tab records recognized standalone review commands and
+observed bot progress, published reviews, rate-limit notices and explicit failures from PR
+comments and submitted reviews. Subscribe to `issue_comment` and
+`pull_request_review` in addition to existing events. No extra API token or
+review bot modification is required. The view shows timestamped evidence,
+not an authoritative execution status: responses are not attributed to
+individual requests, review publication does not mean the code passed, and
+unrecognized provider messages remain unknown. Generic preparation and unmarked failure messages are
+shown with an unclassified provider and the actual bot actor. No historical backfill.
+Shared /review and /review -i commands are classified as Unclassified requests, not as PR-Agent or Qodo executions. Only classified metadata is retained in the review activity table, under
+the existing retention policy; comment bodies do not enter the spill queue.
+WebSocket ingestion distinguishes queue saturation (`ws_queue_full`) from other
+unavailability (`ws_unavailable`), including synchronous persistence failures.
+
+## External Dashboard
+
+Commit statuses have separate latest-publication counters (including stale pending). Review activity shows a rolling 24-hour evidence count and latest observed signals by repository, PR, provider classification and actor. Neither is a verified execution count or added to check-run totals.
+
+The External Activity chart shows observed check completions and native failure conclusions over a selectable period (1h, 1d, 1w, 30d). Average timestamp duration is calculated only from valid non-skipped start/end pairs, with sample counts. Missing timestamps and webhook history are not reconstructed. The chart does not represent provider runner demand or concurrent executions.
+
+The Check overview counts retained check identities across the selected repository and app, independently of table pagination. Observed running and pending counts are not verified provider execution counts. Aged nonterminal observations are marked stale using the independent `EXTERNAL_CHECK_STALE_HOURS` setting (default 24). Unknown or ambiguous nonterminal observations are excluded from running. Commit statuses and review activity remain separate evidence views; they are not added to these counts.
 
 The External Checks page displays observed GitHub Check Runs and legacy commit
 statuses independently from the workflow dashboard. No provider-specific
@@ -280,3 +304,5 @@ While GitHub offers [Actions Usage Metrics](https://docs.github.com/en/enterpris
 - **Metrics Reconciliation Delays**: Slight delays possible due to webhook processing.
 - **GitHub Webhook Reliability**: GitHub may occasionally fail to send events for completed workflow runs.
 - **Event Ordering**: GitHub does not guarantee webhook event order; reordering is handled on a best-effort basis.
+
+Before upgrading the database, keep a backup. Restore the pre-upgrade backup before downgrading to a binary that does not support the new schema.

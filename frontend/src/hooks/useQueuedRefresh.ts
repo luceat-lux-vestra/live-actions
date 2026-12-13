@@ -21,6 +21,11 @@ export function useQueuedRefresh(
     const controller = new AbortController()
     let busy = false
     let queued = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const scheduleFallback = () => {
+      clearTimeout(timer)
+      if (!controller.signal.aborted) timer = setTimeout(request, 30_000)
+    }
     async function run() {
       if (controller.signal.aborted) return
       if (busy) {
@@ -35,15 +40,19 @@ export function useQueuedRefresh(
         } while (queued && !controller.signal.aborted)
       } finally {
         busy = false
+        // Poll only after an idle interval. Live invalidations and retries
+        // already refreshed the data; do not schedule a redundant batch.
+        scheduleFallback()
       }
     }
-    const request = () => { void run() }
+    const request = () => {
+      clearTimeout(timer)
+      void run()
+    }
     requestRef.current = request
     request()
-    // Recover missed invalidations and retention-driven removals.
-    const timer = setInterval(request, 30_000)
     return () => {
-      clearInterval(timer)
+      clearTimeout(timer)
       controller.abort()
       requestRef.current = null
     }

@@ -8,7 +8,11 @@ import (
 	"time"
 )
 
+const defaultExternalCheckStaleHours = 24
+
 type Vars struct {
+	ReviewActivityRulesFile string
+	ExternalCheckStaleHours int
 	WebhookSecret          string
 	Port                   string
 	DatabasePath           string
@@ -54,15 +58,22 @@ func NewConfig() (*Config, error) {
 		return nil, err
 	}
 
+	externalCheckStaleHours, err := getPositiveDurationEnvOrDefault("EXTERNAL_CHECK_STALE_HOURS", defaultExternalCheckStaleHours, time.Hour)
+	if err != nil {
+		return nil, err
+	}
+
 	vars := Vars{
+		ReviewActivityRulesFile: os.Getenv("REVIEW_ACTIVITY_RULES_FILE"),
+		ExternalCheckStaleHours: externalCheckStaleHours,
 		WebhookSecret:          os.Getenv("WEBHOOK_SECRET"),
 		Port:                   getEnvOrDefault("PORT", "8080"),
 		DatabasePath:           getEnvOrDefault("DATABASE_PATH", "./data/live-actions.db"),
 		LogLevel:               getEnvOrDefault("LOG_LEVEL", "info"),
 		TLSEnabled:             getEnvOrDefault("TLS_ENABLED", "false") == "true",
 		Environment:            getEnvOrDefault("ENVIRONMENT", "development"),
-		DataRetentionDays:      dataRetentionDays,       // Default 1 month
-		CleanupIntervalHours:   cleanupIntervalHours,    // Daily cleanup
+		DataRetentionDays:      dataRetentionDays,      // Default 1 month
+		CleanupIntervalHours:   cleanupIntervalHours,   // Daily cleanup
 		StaleJobThresholdHours: staleJobThresholdHours, // Jobs queued/in_progress longer than this are considered stale
 
 		WebhookTransport: getEnvOrDefault("WEBHOOK_TRANSPORT", "http"),
@@ -186,4 +197,13 @@ func (c *Config) GetCleanupInterval() time.Duration {
 // GetStaleJobThreshold returns the stale job threshold as a time.Duration
 func (c *Config) GetStaleJobThreshold() time.Duration {
 	return time.Duration(c.Vars.StaleJobThresholdHours) * time.Hour
+}
+
+// GetExternalCheckStaleThreshold is an observation freshness policy, independent of runner cleanup.
+func (c *Config) GetExternalCheckStaleThreshold() time.Duration {
+	hours := defaultExternalCheckStaleHours
+	if c != nil && c.Vars.ExternalCheckStaleHours > 0 {
+		hours = c.Vars.ExternalCheckStaleHours
+	}
+	return time.Duration(hours) * time.Hour
 }

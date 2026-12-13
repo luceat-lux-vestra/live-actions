@@ -216,3 +216,81 @@ export interface CommitStatusStatesResponse {
   statuses: CommitStatusState[]
   next_before_id: number
 }
+
+export interface ReviewActivity {
+  id: number
+  repository: { id: number; full_name: string }
+  pr: number
+  provider: string
+  actor: string
+  kind: string
+  mode: string
+  event_type: string
+  source_id: number
+  occurred_at: string
+  received_at: string
+}
+
+export interface ReviewActivityResponse {
+  activity: ReviewActivity[]
+  next_before_id: number
+}
+
+export interface ExternalActiveCheck {
+  repository_id: number
+  check_run_id: number
+  repository: string
+  name: string
+  provider: string
+  native_status: string
+  category: 'running' | 'pending' | 'stale' | 'unknown'
+  started_at: string | null
+  observed_at: string
+}
+
+export interface ExternalCheckSummary {
+  running: number
+  pending: number
+  stale: number
+  unknown: number
+  completed: number
+  active: ExternalActiveCheck[]
+}
+
+export interface ExternalCheckHistoryPoint {
+  timestamp: number
+  completed: number
+  failed: number
+}
+
+export interface ExternalCheckHistory {
+  from: string
+  until: string
+  bucket_seconds: number
+  completed: number
+  failed: number
+  duration_samples: number
+  avg_duration_seconds: number | null
+  points: ExternalCheckHistoryPoint[]
+}
+
+export interface CommitStatusSummary {
+  pending: number
+  stale: number
+  success: number
+  failure: number
+  error: number
+  unknown: number
+}
+
+export interface ReviewActivitySummary {
+  from: string
+  until: string
+  requested: number
+  progress_observed: number
+  review_published: number
+  rate_limit_observed: number
+  failure_reported: number
+  other: number
+  latest: ReviewActivity[]
+}
