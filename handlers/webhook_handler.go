@@ -332,14 +332,7 @@ func (h *WebhookHandler) processOrderedEventContext(ctx context.Context, event *
 	}
 
 	if event.Persisted {
-		// Scheduled replay has a detached delivery context; final drain retains
-		// its shared deadline. Bound outcome writes in either case.
-		ctx, cancel := context.WithTimeout(ctx, replayOutcomeWriteTimeout)
-		defer cancel()
-		if err := h.db.MarkEventProcessed(ctx, event.Sequence.DeliveryID); err != nil {
-			h.recordReplayFailure(ctx, event, err)
-			return err
-		}
+		return h.recordReplaySuccess(ctx, event)
 	}
 	return nil
 }
@@ -352,6 +345,22 @@ func (h *WebhookHandler) Shutdown() {
 }
 
 const replayOutcomeWriteTimeout = 5 * time.Second
+
+// recordReplaySuccess reserves part of the available outcome-write budget for
+// deferring the delivery if the completion write fails. Both writes inherit
+// the final drain deadline when present.
+func (h *WebhookHandler) recordReplaySuccess(parent context.Context, event *models.OrderedEvent) error {
+	outcomeCtx, cancel := context.WithTimeout(parent, replayOutcomeWriteTimeout)
+	defer cancel()
+	deadline, _ := outcomeCtx.Deadline()
+	markCtx, cancelMark := context.WithDeadline(outcomeCtx, deadline.Add(-time.Until(deadline)/2))
+	err := h.db.MarkEventProcessed(markCtx, event.Sequence.DeliveryID)
+	cancelMark()
+	if err != nil {
+		h.recordReplayFailure(outcomeCtx, event, err)
+	}
+	return err
+}
 
 func (h *WebhookHandler) recordReplayFailure(parent context.Context, event *models.OrderedEvent, cause error) {
 	ctx, cancel := context.WithTimeout(parent, replayOutcomeWriteTimeout)
