@@ -1,4 +1,4 @@
-.PHONY: build build-frontend run test clean docker-build docker-run lint fmt fmt-imports vet check test-coverage clean-coverage all
+.PHONY: build build-frontend build-backend run test clean docker-build docker-run lint fmt fmt-imports vet check test-coverage clean-coverage all
 
 # Go related variables
 BINARY_NAME=live-actions
@@ -25,8 +25,12 @@ GOLINT=golangci-lint
 build-frontend:
 	cd frontend && npm ci && npm run build
 
-# Build the application
+# Build the application (including frontend assets)
 build: build-frontend
+	$(MAKE) build-backend
+
+# Build Go binary with already-built frontend assets
+build-backend:
 	$(GOBUILD) $(LDFLAGS) -o $(BINARY_NAME) $(MAIN_PACKAGE)
 
 # Run the application
