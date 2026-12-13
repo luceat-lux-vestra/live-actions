@@ -49,6 +49,28 @@ describe('ExternalChecks', () => {
     vi.resetAllMocks()
   })
 
+
+  it('preserves the full Unicode code-point limit in both native state filters', async () => {
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await screen.findByText('Quality Gate')
+    const value = '😀'.repeat(128)
+    const status = screen.getByLabelText('Native status')
+    expect(status).toHaveAttribute('maxLength', '256')
+    fireEvent.change(status, { target: { value: value + '界' } })
+    expect(status).toHaveValue(value)
+    fireEvent.click(screen.getByRole('button', { name: 'Apply status' }))
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(expect.objectContaining({ status: value }), expect.any(AbortSignal)))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    await screen.findByText('custom/quality')
+    const state = screen.getByLabelText('Native state')
+    expect(state).toHaveAttribute('maxLength', '256')
+    fireEvent.change(state, { target: { value: value + '界' } })
+    expect(state).toHaveValue(value)
+    fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }))
+    await waitFor(() => expect(getCommitStatusStates).toHaveBeenLastCalledWith(expect.objectContaining({ state: value }), expect.any(AbortSignal)))
+  })
+
   it('does not refresh check data when another evidence stream changes', async () => {
     const { rerender } = render(<ExternalChecks ready connected refreshSignal={0} statusRefreshSignal={0} reviewRefreshSignal={0} />)
     expect(await screen.findByText('Quality Gate')).toBeInTheDocument()

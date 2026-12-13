@@ -8,6 +8,7 @@ import type { CheckRunOption, CheckRunOptions, CheckRunState, CheckRunStatesResp
 
 // Match the API's Unicode code-point limit (HTML maxLength counts UTF-16).
 const contextCharacterLimit = 512
+const nativeStateCharacterLimit = 128
 
 const emptyOptions: CheckRunOptions = { repositories: [], providers: [], truncated: false }
 const filterClass = 'rounded-lg border border-gray-700 bg-gray-800 px-3 py-2 text-sm text-gray-200'
@@ -157,7 +158,7 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
         }} />
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Native status
-          <input value={statusInput} onChange={(e) => setStatusInput(e.target.value)} maxLength={128} placeholder="All statuses" className={filterClass} />
+          <input value={statusInput} onChange={(e) => setStatusInput(Array.from(e.target.value).slice(0, nativeStateCharacterLimit).join(''))} maxLength={nativeStateCharacterLimit * 2} placeholder="All statuses" className={filterClass} />
         </label>
         <button type="submit" className={buttonClass}>Apply status</button>
         <label className="flex items-center gap-2 text-sm text-gray-400">
@@ -306,7 +307,7 @@ function CommitStatuses({ ready, refreshSignal, connected }: LiveCheckProps) {
         </label>
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Native state
-          <input value={stateInput} onChange={(e) => setStateInput(e.target.value)} maxLength={128} placeholder="All states" className={filterClass} />
+          <input value={stateInput} onChange={(e) => setStateInput(Array.from(e.target.value).slice(0, nativeStateCharacterLimit).join(''))} maxLength={nativeStateCharacterLimit * 2} placeholder="All states" className={filterClass} />
         </label>
         <button type="submit" className={buttonClass}>Apply filters</button>
         <button type="button" className={buttonClass} onClick={() => {
