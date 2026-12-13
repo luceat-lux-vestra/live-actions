@@ -236,7 +236,6 @@ const pendingEventsByAgeQuery = `
 func (db *DBWrapper) GetPendingEventsByAge(ctx context.Context, maxAge time.Duration, limit int) ([]*models.OrderedEvent, error) {
 	cutoff := time.Now().Add(-maxAge).Format(time.RFC3339Nano)
 
-
 	now := time.Now().UnixMilli()
 	rows, err := db.readDB.QueryContext(ctx, pendingEventsByAgeQuery, now, cutoff, now, limit)
 	if err != nil {

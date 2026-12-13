@@ -1,2 +1,1 @@
 DROP INDEX IF EXISTS idx_webhook_events_status_retry_after;
-DROP INDEX IF EXISTS idx_webhook_events_status_received_jd;
