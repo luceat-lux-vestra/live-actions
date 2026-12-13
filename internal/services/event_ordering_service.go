@@ -396,5 +396,6 @@ func (s *EventOrderingService) processEvents(ctx context.Context, events []*mode
 			zap.String("delivery_id", event.Sequence.DeliveryID),
 			zap.String("ordering_key", event.OrderingKey),
 			zap.Int("status_priority", event.StatusPriority))
-	}	return processed
+	}
+	return processed
 }
