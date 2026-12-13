@@ -1,0 +1,166 @@
+# Ordered, first-match rules. Use an external copy to customize without rebuilding.
+# Requests and publications are evidence, not matched executions.
+version: 1
+rules:
+  - id: "coderabbit-full"
+    actor_type: "User"
+    event: "issue_comment"
+    actions: ["created"]
+    exact_body: "@coderabbitai full review"
+    provider: "CodeRabbit"
+    kind: "requested"
+    mode: "full"
+  - id: "coderabbit-incremental"
+    actor_type: "User"
+    event: "issue_comment"
+    actions: ["created"]
+    exact_body: "@coderabbitai review"
+    provider: "CodeRabbit"
+    kind: "requested"
+    mode: "incremental"
+  - id: "shared-review"
+    actor_type: "User"
+    event: "issue_comment"
+    actions: ["created"]
+    exact_body: "/review"
+    provider: "Unclassified"
+    kind: "requested"
+    mode: "unspecified"
+  - id: "shared-incremental"
+    actor_type: "User"
+    event: "issue_comment"
+    actions: ["created"]
+    exact_body: "/review -i"
+    provider: "Unclassified"
+    kind: "requested"
+    mode: "incremental"
+  - id: "shared-agentic-review"
+    actor_type: "User"
+    event: "issue_comment"
+    actions: ["created"]
+    exact_body: "/agentic_review"
+    provider: "Unclassified"
+    kind: "requested"
+    mode: "unspecified"
+  - id: "coderabbit-review-limit"
+    actor_type: "Bot"
+    actors: ["coderabbitai[bot]"]
+    event: "issue_comment"
+    actions: ["created","edited"]
+    header: "<!-- coderabbit-ai-generated:v1 -->"
+    marker: "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->"
+    provider: "CodeRabbit"
+    kind: "rate_limit_observed"
+  - id: "coderabbit-command-limit"
+    actor_type: "Bot"
+    actors: ["coderabbitai[bot]"]
+    event: "issue_comment"
+    actions: ["created","edited"]
+    header: "<!-- coderabbit-ai-generated:v1 -->"
+    marker: "<!-- This is an auto-generated reply by CodeRabbit -->"
+    reply_prefix: "Your included review limit is currently reached"
+    provider: "CodeRabbit"
+    kind: "rate_limit_observed"
+  - id: "coderabbit-progress"
+    actor_type: "Bot"
+    actors: ["coderabbitai[bot]"]
+    event: "issue_comment"
+    actions: ["created","edited"]
+    header: "<!-- coderabbit-ai-generated:v1 -->"
+    marker: "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->"
+    provider: "CodeRabbit"
+    kind: "progress_observed"
+  - id: "qodo-progress"
+    actor_type: "Bot"
+    actors: ["qodo-code-review[bot]"]
+    event: "issue_comment"
+    actions: ["created","edited"]
+    header: "<h3>Qodo is busy working</h3>"
+    provider: "Qodo"
+    kind: "progress_observed"
+  - id: "qodo-review-comment"
+    actor_type: "Bot"
+    actors: ["qodo-code-review[bot]"]
+    event: "issue_comment"
+    actions: ["created","edited"]
+    header: "<h3>Code Review by Qodo</h3>"
+    provider: "Qodo"
+    kind: "review_published"
+  - id: "pr-agent-failure"
+    actor_type: "Bot"
+    event: "issue_comment"
+    actions: ["created","edited"]
+    exact_body: "Failed to review PR\n\n<!-- pr-agent:review:failure -->"
+    provider: "PR-Agent"
+    kind: "failure_reported"
+  - id: "pr-agent-full"
+    actor_type: "Bot"
+    event: "issue_comment"
+    actions: ["created","edited"]
+    marker: "<!-- pr-agent:review:full -->"
+    mode: "full"
+    provider: "PR-Agent"
+    kind: "review_published"
+  - id: "pr-agent-incremental"
+    actor_type: "Bot"
+    event: "issue_comment"
+    actions: ["created","edited"]
+    marker: "<!-- pr-agent:review:incremental -->"
+    mode: "incremental"
+    provider: "PR-Agent"
+    kind: "review_published"
+  - id: "generic-progress"
+    actor_type: "Bot"
+    event: "issue_comment"
+    actions: ["created","edited"]
+    exact_body: "Preparing review..."
+    provider: "Unclassified"
+    kind: "progress_observed"
+  - id: "generic-failure"
+    actor_type: "Bot"
+    event: "issue_comment"
+    actions: ["created","edited"]
+    exact_body: "Failed to review PR"
+    provider: "Unclassified"
+    kind: "failure_reported"
+  - id: "coderabbit-submitted"
+    actor_type: "Bot"
+    actors: ["coderabbitai[bot]"]
+    event: "pull_request_review"
+    actions: ["submitted"]
+    provider: "CodeRabbit"
+    kind: "review_published"
+  - id: "qodo-submitted"
+    actor_type: "Bot"
+    actors: ["qodo-code-review[bot]"]
+    event: "pull_request_review"
+    actions: ["submitted"]
+    provider: "Qodo"
+    kind: "review_published"
+  - id: "heydeer-submitted"
+    actor_type: "Bot"
+    actors: ["heydeer[bot]"]
+    event: "pull_request_review"
+    actions: ["submitted"]
+    provider: "HeyDeer"
+    kind: "review_published"
+  - id: "greptile-submitted"
+    actor_type: "Bot"
+    actors: ["greptile-apps[bot]"]
+    event: "pull_request_review"
+    actions: ["submitted"]
+    provider: "Greptile"
+    kind: "review_published"
+  - id: "cubic-submitted"
+    actor_type: "Bot"
+    actors: ["cubic-dev-ai[bot]"]
+    event: "pull_request_review"
+    actions: ["submitted"]
+    provider: "cubic"
+    kind: "review_published"
+  - id: "other-bot-submitted"
+    actor_type: "Bot"
+    event: "pull_request_review"
+    actions: ["submitted"]
+    provider: "$actor"
+    kind: "review_published"

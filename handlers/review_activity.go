@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
 	"github.com/gateixeira/live-actions/pkg/metrics"
 	"github.com/gin-gonic/gin"
@@ -29,7 +28,7 @@ func (h *WebhookHandler) ingestReviewActivity(parent context.Context, eventType,
 		}
 		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, outcome).Inc()
 	}()
-	a, recognized, err := models.DecodeReviewActivity(eventType, data)
+	a, recognized, err := h.reviewClassifier.Decode(eventType, data)
 	if err != nil {
 		logger.Logger.Warn("Invalid review activity", zap.String("event_type", eventType),
 			zap.String("delivery_id", deliveryID), zap.Error(err))

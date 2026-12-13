@@ -18,6 +18,7 @@ import (
 	"github.com/gateixeira/live-actions/internal/middleware"
 	"github.com/gateixeira/live-actions/internal/services"
 	"github.com/gateixeira/live-actions/internal/services/ghws"
+	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
 	pkgmetrics "github.com/gateixeira/live-actions/pkg/metrics"
 	"github.com/gin-gonic/gin"
@@ -47,6 +48,11 @@ func SetupAndRun(staticFS embed.FS) {
 
 	if cfg.IsProduction() {
 		gin.SetMode(gin.ReleaseMode)
+	}
+
+	classifier, err := models.LoadReviewClassifier(cfg.Vars.ReviewActivityRulesFile)
+	if err != nil {
+		logger.Logger.Fatal("Invalid review activity rules", zap.Error(err))
 	}
 
 	// Ensure data directory exists for SQLite
@@ -81,7 +87,7 @@ func SetupAndRun(staticFS embed.FS) {
 
 	handlers.InitSSEHandler()
 	sseHandler := handlers.GetSSEHandler()
-	webhookHandler := handlers.NewWebhookHandler(cfg, db)
+	webhookHandler := handlers.NewWebhookHandler(cfg, db, classifier)
 	apiHandler := handlers.NewAPIHandler(cfg, db)
 	metricsHandler := handlers.NewMetricsHandler()
 

@@ -11,6 +11,7 @@ import (
 const defaultExternalCheckStaleHours = 24
 
 type Vars struct {
+	ReviewActivityRulesFile string
 	ExternalCheckStaleHours int
 	WebhookSecret          string
 	Port                   string
@@ -85,6 +86,7 @@ func NewConfig() (*Config, error) {
 	}
 
 	vars := Vars{
+		ReviewActivityRulesFile: os.Getenv("REVIEW_ACTIVITY_RULES_FILE"),
 		ExternalCheckStaleHours: externalCheckStaleHours,
 		WebhookSecret:          os.Getenv("WEBHOOK_SECRET"),
 		Port:                   getEnvOrDefault("PORT", "8080"),

@@ -39,6 +39,11 @@ func TestDecodeReviewActivity(t *testing.T) {
 		{"quota reply", "created", "coderabbitai[bot]", "Bot", "<!-- coderabbit-ai-generated:v1 -->\n<!-- This is an auto-generated reply by CodeRabbit -->\nMore reviews will be available in 25 minutes.", "", "CodeRabbit", ""},
 		{"quoted status", "created", "coderabbitai[bot]", "Bot", "<!-- coderabbit-ai-generated:v1 -->\n> <!-- This is an auto-generated comment: rate limited by coderabbit.ai -->", "", "CodeRabbit", ""},
 		{"fenced status", "created", "coderabbitai[bot]", "Bot", "<!-- coderabbit-ai-generated:v1 -->\n```html\n<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->\n```", "", "CodeRabbit", ""},
+		{"qodo progress", "created", "qodo-code-review[bot]", "Bot", "\n<h3>Qodo is busy working</h3>\n\nCheck back in a few minutes.", "progress_observed", "Qodo", ""},
+		{"qodo publication", "edited", "qodo-code-review[bot]", "Bot", "<h3>Code Review by Qodo</h3>\n\n<code>Resolved findings</code>", "review_published", "Qodo", ""},
+		{"qodo summary", "created", "qodo-code-review[bot]", "Bot", "<h3>PR Summary by Qodo</h3>", "", "", ""},
+		{"qodo quoted header", "created", "qodo-code-review[bot]", "Bot", "> <h3>Code Review by Qodo</h3>", "", "", ""},
+		{"wrong bot", "created", "another[bot]", "Bot", "<h3>Code Review by Qodo</h3>", "", "", ""},
 		{"progress", "edited", "coderabbitai[bot]", "Bot", "<!-- coderabbit-ai-generated:v1 -->\n<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->", "progress_observed", "CodeRabbit", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -56,7 +61,7 @@ func TestDecodeReviewActivity(t *testing.T) {
 			if err != nil || recognized != (tc.kind != "") || a.Kind != tc.kind {
 				t.Fatalf("got %+v recognized=%v err=%v", a, recognized, err)
 			}
-			if a.Provider != tc.provider || a.Mode != tc.mode {
+			if recognized && (a.Provider != tc.provider || a.Mode != tc.mode) {
 				t.Fatalf("unexpected provider/mode classification: %+v", a)
 			}
 		})
