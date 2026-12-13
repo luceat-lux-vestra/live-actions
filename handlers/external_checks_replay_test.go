@@ -9,6 +9,7 @@ import (
 	"github.com/gateixeira/live-actions/internal/database"
 	"github.com/gateixeira/live-actions/internal/services"
 	"github.com/gateixeira/live-actions/models"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -83,4 +84,37 @@ func TestExternalChecksTransientReplayRemainsPending(t *testing.T) {
 	events, err = db.GetPendingEventsGrouped(ctx, 10)
 	require.NoError(t, err)
 	require.Empty(t, events)
+}
+
+func TestReplayCompletionTimeoutReservesRetryBudget(t *testing.T) {
+	_, _ = setupWebhookTest()
+	db := new(database.MockDatabase)
+	h := &WebhookHandler{db: db}
+	event := &models.OrderedEvent{Sequence: models.EventSequence{DeliveryID: "retry"}, Persisted: true}
+	parent, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	parentDeadline, _ := parent.Deadline()
+	var markCtx context.Context
+	var markDeadline time.Time
+	db.On("MarkEventProcessed", mock.Anything, "retry").Run(func(args mock.Arguments) {
+		markCtx = args.Get(0).(context.Context)
+		var ok bool
+		markDeadline, ok = markCtx.Deadline()
+		require.True(t, ok)
+		require.True(t, markDeadline.Before(parentDeadline))
+	}).Return(context.DeadlineExceeded).Once()
+	db.On("DeferEventRetry", mock.Anything, "retry", mock.Anything).Run(func(args mock.Arguments) {
+		retryCtx := args.Get(0).(context.Context)
+		require.ErrorIs(t, markCtx.Err(), context.Canceled)
+		require.NoError(t, retryCtx.Err())
+		retryDeadline, ok := retryCtx.Deadline()
+		require.True(t, ok)
+		require.True(t, retryDeadline.After(markDeadline))
+		require.False(t, retryDeadline.After(parentDeadline))
+		retryAt := args.Get(2).(time.Time)
+		require.True(t, retryAt.After(time.Now()))
+	}).Return(nil).Once()
+
+	require.ErrorIs(t, h.recordReplaySuccess(parent, event), context.DeadlineExceeded)
+	db.AssertExpectations(t)
 }
