@@ -98,3 +98,20 @@ func TestSubmittedBotReviewsUseRegistryOrActor(t *testing.T) {
 		}
 	}
 }
+
+func TestCustomRegistryCannotDisableStandardBotReviews(t *testing.T) {
+	c, err := ParseReviewClassifier([]byte(customReviewRules))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte(`{"action":"submitted","sender":{"login":"new-bot[bot]","type":"Bot"},"repository":{"id":1,"full_name":"owner/repo"},"pull_request":{"number":2},"review":{"id":3,"user":{"login":"new-bot[bot]","type":"Bot"},"submitted_at":"2026-12-12T00:00:00Z"}}`)
+	a, recognized, err := c.Decode("pull_request_review", data)
+	if err != nil || !recognized || a.Provider != "new-bot[bot]" || a.Kind != "review_published" {
+		t.Fatalf("standard evidence lost: %+v recognized=%v err=%v", a, recognized, err)
+	}
+	invalid := strings.Replace(customReviewRules, "issue_comment", "pull_request_review", 1)
+	invalid = strings.Replace(invalid, "created", "submitted", 1)
+	if _, err := ParseReviewClassifier([]byte(invalid)); err == nil {
+		t.Fatal("standard review aliases must not inspect comment text")
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
 	"github.com/gateixeira/live-actions/pkg/metrics"
 	"github.com/gin-gonic/gin"

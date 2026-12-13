@@ -130,6 +130,9 @@ func (r reviewRule) validate() error {
 	default:
 		return errors.New("unsupported mode")
 	}
+	if r.Event == "pull_request_review" && (r.ActorType != "Bot" || r.Kind != "review_published" || r.Mode != "" || len(r.Actors) == 0 || r.ExactBody != "" || r.Header != "" || r.Marker != "" || r.ReplyPrefix != "") {
+		return errors.New("submitted review rules may only alias specific bot actors")
+	}
 	if r.ActorType == "User" {
 		if r.Kind != "requested" || r.Event != "issue_comment" || len(r.Actions) != 1 || r.Actions[0] != "created" || r.ExactBody == "" {
 			return errors.New("user rules must match an exact newly created request")

@@ -78,3 +78,46 @@ func TestReviewEvidenceSummaryDoesNotMatchRequestsToBotSignals(t *testing.T) {
 	require.Equal(t, "Unclassified", got.Latest[2].Provider)
 	require.EqualValues(t, 2, got.Latest[3].SourceID)
 }
+
+func TestExternalEvidenceAcceptsUnregisteredNonReviewServices(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	// Labels are representative synthetic fixtures, not a provider allowlist.
+	for i, name := range []string{"Custom CI", "Quality", "Security", "Coverage", "Deploy preview", "Custom service"} {
+		id := int64(i + 101)
+		check := checkObservationEvent(12, id, "created", "queued")
+		check.CheckRun.Name = name
+		check.CheckRun.App = &models.CheckApp{ID: id, Slug: fmt.Sprintf("unknown-app-%d", id), Name: "Same display name"}
+		added, err := db.StoreCheckRunObservation(ctx, check, fmt.Sprintf("check-%d", id), now)
+		require.NoError(t, err)
+		require.True(t, added)
+		added, err = db.StoreCheckRunObservation(ctx, check, fmt.Sprintf("check-%d", id), now)
+		require.NoError(t, err)
+		require.False(t, added)
+		status := models.CommitStatusEvent{
+			ID: id, Repository: check.Repository, SHA: check.CheckRun.HeadSHA,
+			Context: fmt.Sprintf("external/%d", id), State: "pending", CreatedAt: now,
+		}
+		added, err = db.StoreCommitStatusObservation(ctx, status, fmt.Sprintf("status-%d", id), now)
+		require.NoError(t, err)
+		require.True(t, added)
+		summary, err := db.SummarizeExternalChecks(ctx, 12, id, true, now.Add(-time.Hour))
+		require.NoError(t, err)
+		require.EqualValues(t, 1, summary.Pending)
+	}
+	options, err := db.GetCheckRunOptions(ctx)
+	require.NoError(t, err)
+	require.Len(t, options.Providers, 6)
+	checks, err := db.SummarizeExternalChecks(ctx, 12, 0, true, now.Add(-time.Hour))
+	require.NoError(t, err)
+	require.EqualValues(t, 6, checks.Pending)
+	statuses, err := db.SummarizeCommitStatuses(ctx, 12, "", now.Add(-time.Hour))
+	require.NoError(t, err)
+	require.EqualValues(t, 6, statuses.Pending)
+	// A source-specific status publication does not manufacture a workflow job.
+	running, queued, err := db.GetCurrentJobCounts(ctx)
+	require.NoError(t, err)
+	require.Zero(t, running)
+	require.Zero(t, queued)
+}

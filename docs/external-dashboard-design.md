@@ -120,3 +120,7 @@ Final validation: summary callers use a fixed minimum generation observed on ent
 ## Declarative review classification
 
 GitHub envelope validation and rule matching are provider-independent. The bundled YAML registry is replaceable at startup via REVIEW_ACTIVITY_RULES_FILE. The engine validates version, fields, supported evidence types, exact user requests and bot event selectors. No vendor-specific branches or message strings live in classifier Go code. Ordered first-match rules use exact body, first nonblank header, standalone marker within ten lines, and optional immediate reply prefix. Unknown submitted bot reviews use the actor identity; arbitrary unknown comments are ignored. Review summaries and inline findings are not inferred to be new completed executions. Confirmed observed fixtures: CodeRabbit, Qodo and PR-Agent comments; cubic, HeyDeer and Greptile submitted reviews. Existing shared-command evidence and migration 11 remain unchanged; previously ignored comments are not backfilled.
+
+## Final architecture decision
+
+See [ADR: Provider-neutral external evidence architecture](adr-external-evidence-architecture.md), which supersedes any implication that the rule registry is a prerequisite for standard events. Deployment and alert streams are deferred; review publication is collected independently of rule registration. Non-review service acceptance is tested with synthetic unknown app fixtures, not claimed as verified production coverage.

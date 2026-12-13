@@ -158,9 +158,3 @@ rules:
     actions: ["submitted"]
     provider: "cubic"
     kind: "review_published"
-  - id: "other-bot-submitted"
-    actor_type: "Bot"
-    event: "pull_request_review"
-    actions: ["submitted"]
-    provider: "$actor"
-    kind: "review_published"

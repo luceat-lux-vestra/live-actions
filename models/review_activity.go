@@ -96,6 +96,11 @@ func (c *ReviewClassifier) Decode(eventType string, data []byte) (ReviewActivity
 		}
 	}
 	c.classify(&a, e.Action, m.User, m.Body)
+	// A submitted bot review is standard GitHub evidence even when no
+	// optional rule matches. The actor login is the fallback identity.
+	if a.Kind == "" && eventType == "pull_request_review" && m.User.Type == "Bot" {
+		a.Provider, a.Kind = m.User.Login, "review_published"
+	}
 	if a.Kind == "" {
 		return a, false, nil
 	}
