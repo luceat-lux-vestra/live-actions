@@ -9,6 +9,9 @@ import (
 )
 
 // nativeTimeLayout is fixed-width UTC with nanosecond precision for lexical ordering.
+// New writes are restricted to four-digit UTC years. Migration 14 prefixes
+// historical year-10000 keys with ~ so they sort beyond the supported range;
+// native snapshots and ordinary in-range history keys remain unchanged.
 const nativeTimeLayout = "2006-01-02T15:04:05.000000000Z"
 
 // checkEvidenceColumns and checkEvidenceOrder are shared by detail and list

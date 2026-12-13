@@ -200,7 +200,7 @@ cleanup. The existing `DATA_RETENTION_DAYS` policy also applies to these records
 
 ### **Local Development with ngrok**
 
-For local development and testing:
+For local development with public or synthetic test data only. The following tunnel exposes the entire unauthenticated dashboard; do not use it with nonpublic repositories or retained private metadata. For production, expose only the signed webhook route and protect all read routes as described in [SECURITY.md](SECURITY.md).
 
 ```bash
 # Start the app
@@ -343,4 +343,4 @@ While GitHub offers [Actions Usage Metrics](https://docs.github.com/en/enterpris
 - **GitHub Webhook Reliability**: GitHub may occasionally fail to send events for completed workflow runs.
 - **Event Ordering**: GitHub does not guarantee webhook event order; reordering is handled on a best-effort basis.
 
-For upgrades to schema 12, back up the database before deployment. Rolling back to a binary that reapplies the old unscoped shared-command repair requires restoring that backup; a binary-only downgrade against the upgraded volume is not supported.
+Before upgrading to the current schema (14), back up the database. Rolling back to a binary that reapplies the old unscoped shared-command repair requires restoring that backup; a binary-only downgrade against the upgraded volume is not supported.

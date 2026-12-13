@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 	"time"
@@ -51,7 +52,7 @@ func TestExternalChecksUpgradeExistingDatabase(t *testing.T) {
 
 	var versions int
 	require.NoError(t, r.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&versions))
-	require.Equal(t, 13, versions)
+	require.Equal(t, 14, versions)
 	for _, name := range []string{"idx_webhook_events_status_received_jd", "idx_webhook_events_status_retry_after"} {
 		var count int
 		require.NoError(t, r.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?", name).Scan(&count))
@@ -240,4 +241,76 @@ func TestSubmittedReviewIdentityMigrationPreservesEarliest(t *testing.T) {
 	require.Equal(t, 1, count)
 	require.Equal(t, "Original alias", provider)
 	require.Equal(t, 20, received)
+}
+
+func TestLegacyOrderingKeyMigrationPreservesSnapshotsAndOrder(t *testing.T) {
+	db := newTestDB(t).(*DBWrapper)
+	ctx := context.Background()
+	// Recreate the pre-migration state of the actual schema, then use the
+	// normal migration runner instead of testing an isolated SQL statement.
+	_, err := db.writeDB.Exec("DELETE FROM schema_migrations WHERE version = 14")
+	require.NoError(t, err)
+	now := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	earlier, err := time.Parse(time.RFC3339Nano, "9999-12-31T23:30:00Z")
+	require.NoError(t, err)
+	later, err := time.Parse(time.RFC3339Nano, "9999-12-31T23:00:00.123456789-01:00")
+	require.NoError(t, err)
+	require.True(t, later.After(earlier))
+	require.Equal(t, 10000, later.UTC().Year())
+
+	for n, stamp := range []time.Time{now, earlier, later} {
+		check := checkObservationEvent(12, 41, "completed", "completed")
+		check.CheckRun.CompletedAt = &stamp
+		check.CheckRun.Conclusion = "success"
+		if n == 2 {
+			check.CheckRun.Conclusion = "failure"
+		}
+		snapshot, err := json.Marshal(check)
+		require.NoError(t, err)
+		_, err = db.writeDB.Exec(`INSERT INTO check_run_observations
+			(repository_id, check_run_id, delivery_id, received_at_ms, snapshot, event_time)
+			VALUES (12, 41, ?, ?, ?, ?)`, n, now.UnixMilli(), string(snapshot), stamp.UTC().Format(nativeTimeLayout))
+		require.NoError(t, err)
+		status := models.CommitStatusEvent{
+			ID: int64(n + 1), Repository: check.Repository, SHA: check.CheckRun.HeadSHA,
+			Context: "ci/legacy", State: check.CheckRun.Conclusion, CreatedAt: stamp,
+		}
+		statusSnapshot, err := json.Marshal(status)
+		require.NoError(t, err)
+		_, err = db.writeDB.Exec(`INSERT INTO commit_status_observations
+			(repository_id, status_id, commit_sha, context_key, delivery_id, created_at, received_at_ms, snapshot)
+			VALUES (12, ?, ?, 'ci/legacy', ?, ?, ?, ?)`, status.ID, status.SHA, n, stamp.UTC().Format(nativeTimeLayout), now.UnixMilli(), string(statusSnapshot))
+		require.NoError(t, err)
+	}
+	var checkSnapshot, statusSnapshot string
+	require.NoError(t, db.readDB.QueryRow("SELECT snapshot FROM check_run_observations WHERE delivery_id = '2'").Scan(&checkSnapshot))
+	require.NoError(t, db.readDB.QueryRow("SELECT snapshot FROM commit_status_observations WHERE status_id = 3").Scan(&statusSnapshot))
+	require.NoError(t, RunMigrations(db.writeDB))
+	require.NoError(t, RunMigrations(db.writeDB))
+	var key, snapshot string
+	require.NoError(t, db.readDB.QueryRow("SELECT event_time, snapshot FROM check_run_observations WHERE delivery_id = '2'").Scan(&key, &snapshot))
+	require.Equal(t, "~"+later.UTC().Format(nativeTimeLayout), key)
+	require.Equal(t, checkSnapshot, snapshot)
+	require.NoError(t, db.readDB.QueryRow("SELECT created_at, snapshot FROM commit_status_observations WHERE status_id = 3").Scan(&key, &snapshot))
+	require.Equal(t, "~"+later.UTC().Format(nativeTimeLayout), key)
+	require.Equal(t, statusSnapshot, snapshot)
+
+	chosen, err := db.GetCheckRunState(ctx, 12, 41)
+	require.NoError(t, err)
+	require.Equal(t, "failure", chosen.Observation.Event.CheckRun.Conclusion)
+	require.False(t, chosen.OrderingUncertain)
+	list, err := db.ListCheckRunStates(ctx, models.CheckRunFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	require.Equal(t, chosen, list[0])
+	history, err := db.GetExternalCheckHistory(ctx, 12, 0, false, now.Add(-time.Hour), now.Add(time.Hour), time.Hour)
+	require.NoError(t, err)
+	require.Zero(t, history.Completed)
+	statuses, err := db.ListCommitStatusStates(ctx, models.CommitStatusFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, statuses, 1)
+	require.EqualValues(t, 3, statuses[0].Event.ID)
+	summary, err := db.SummarizeCommitStatuses(ctx, 12, "", now)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, summary.Failure)
 }

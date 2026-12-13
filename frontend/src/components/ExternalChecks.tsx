@@ -10,6 +10,10 @@ import type { CheckRunOption, CheckRunOptions, CheckRunState, CheckRunStatesResp
 const contextCharacterLimit = 512
 const nativeStateCharacterLimit = 128
 
+function exceedsCharacterLimit(value: string, limit: number): boolean {
+  return Array.from(value).length > limit
+}
+
 const emptyOptions: CheckRunOptions = { repositories: [], providers: [], truncated: false }
 const filterClass = 'rounded-lg border border-gray-700 bg-gray-800 px-3 py-2 text-sm text-gray-200'
 const buttonClass = 'rounded-lg border border-gray-700 px-3 py-2 text-sm text-gray-200 disabled:opacity-40'
@@ -84,6 +88,7 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
   const [status, setStatus] = useState('')
   const [includeNative, setIncludeNative] = useState(false)
   const [statusInput, setStatusInput] = useState('')
+  const statusTooLong = exceedsCharacterLimit(statusInput, nativeStateCharacterLimit)
   const [cursors, setCursors] = useState(['0'])
   const [retry, setRetry] = useState(0)
   const [options, setOptions] = useState(emptyOptions)
@@ -145,6 +150,7 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
       </p>
       <form className="flex flex-wrap items-end gap-3" onSubmit={(e) => {
         e.preventDefault()
+        if (statusTooLong) return
         setStatus(statusInput.trim())
         setCursors(['0'])
       }}>
@@ -158,9 +164,10 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
         }} />
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Native status
-          <input value={statusInput} onChange={(e) => setStatusInput(Array.from(e.target.value).slice(0, nativeStateCharacterLimit).join(''))} maxLength={nativeStateCharacterLimit * 2} placeholder="All statuses" className={filterClass} />
+          <input value={statusInput} onChange={(e) => setStatusInput(e.target.value)} aria-invalid={statusTooLong} maxLength={nativeStateCharacterLimit * 2} placeholder="All statuses" className={filterClass} />
         </label>
-        <button type="submit" className={buttonClass}>Apply status</button>
+        <button type="submit" disabled={statusTooLong} className={buttonClass}>Apply status</button>
+        {statusTooLong && <p role="alert" className="text-xs text-amber-400">Native status must contain at most {nativeStateCharacterLimit} characters.</p>}
         <label className="flex items-center gap-2 text-sm text-gray-400">
           <input type="checkbox" checked={includeNative} onChange={(e) => {
             setIncludeNative(e.target.checked); setCursors(['0'])
@@ -252,6 +259,8 @@ function CommitStatuses({ ready, refreshSignal, connected }: LiveCheckProps) {
   const [contextInput, setContextInput] = useState('')
   const [contextName, setContextName] = useState('')
   const [stateInput, setStateInput] = useState('')
+  const contextTooLong = exceedsCharacterLimit(contextInput, contextCharacterLimit)
+  const stateTooLong = exceedsCharacterLimit(stateInput, nativeStateCharacterLimit)
   const [stateFilter, setStateFilter] = useState('')
   const [cursors, setCursors] = useState(['0'])
   const [retry, setRetry] = useState(0)
@@ -296,6 +305,7 @@ function CommitStatuses({ ready, refreshSignal, connected }: LiveCheckProps) {
       </p>
       <form className="flex flex-wrap items-end gap-3" onSubmit={(e) => {
         e.preventDefault()
+        if (contextTooLong || stateTooLong) return
         setContextName(contextInput.trim() ? contextInput : ''); setStateFilter(stateInput.trim()); setCursors(['0'])
       }}>
         <FilterSelect label="Repository" value={repositoryId} options={options.repositories} onChange={(value) => {
@@ -303,13 +313,15 @@ function CommitStatuses({ ready, refreshSignal, connected }: LiveCheckProps) {
         }} />
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Context
-          <input value={contextInput} onChange={(e) => setContextInput(Array.from(e.target.value).slice(0, contextCharacterLimit).join(''))} maxLength={contextCharacterLimit * 2} placeholder="All contexts (exact match)" className={filterClass} />
+          <input value={contextInput} onChange={(e) => setContextInput(e.target.value)} aria-invalid={contextTooLong} maxLength={contextCharacterLimit * 2} placeholder="All contexts (exact match)" className={filterClass} />
         </label>
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Native state
-          <input value={stateInput} onChange={(e) => setStateInput(Array.from(e.target.value).slice(0, nativeStateCharacterLimit).join(''))} maxLength={nativeStateCharacterLimit * 2} placeholder="All states" className={filterClass} />
+          <input value={stateInput} onChange={(e) => setStateInput(e.target.value)} aria-invalid={stateTooLong} maxLength={nativeStateCharacterLimit * 2} placeholder="All states" className={filterClass} />
         </label>
-        <button type="submit" className={buttonClass}>Apply filters</button>
+        <button type="submit" disabled={contextTooLong || stateTooLong} className={buttonClass}>Apply filters</button>
+        {contextTooLong && <p role="alert" className="text-xs text-amber-400">Context must contain at most {contextCharacterLimit} characters.</p>}
+        {stateTooLong && <p role="alert" className="text-xs text-amber-400">Native state must contain at most {nativeStateCharacterLimit} characters.</p>}
         <button type="button" className={buttonClass} onClick={() => {
           setRepositoryId('0'); setContextInput(''); setContextName(''); setStateInput(''); setStateFilter(''); setCursors(['0'])
         }}>Clear filters</button>
