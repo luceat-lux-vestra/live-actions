@@ -512,3 +512,50 @@ func TestSameStatusJobAttemptEnrichmentAcceptsStartTime(t *testing.T) {
 	require.EqualValues(t, 2, got.RunAttempt)
 	require.True(t, now.Equal(got.StartedAt))
 }
+
+func TestAcceptedJobCompletionPreservesOrUpdatesStartTime(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		supplied bool
+	}{
+		{name: "omitted"},
+		{name: "explicit", supplied: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newTestDB(t)
+			ctx := context.Background()
+			now := time.Now().UTC().Truncate(time.Second)
+			job := newJob(1, models.JobStatusInProgress)
+			job.RunID, job.RunAttempt, job.StartedAt = 41, 2, now
+			_, err := db.AddOrUpdateJob(ctx, job, now)
+			require.NoError(t, err)
+
+			job.Status, job.Conclusion = models.JobStatusCompleted, "success"
+			job.CompletedAt, job.StartedAt = now.Add(time.Minute), time.Time{}
+			want := now
+			if tc.supplied {
+				want = now.Add(time.Second)
+				job.StartedAt = want
+			}
+			result, err := db.MutateWorkflowJob(ctx, job, job.CompletedAt)
+			require.NoError(t, err)
+			require.True(t, result.Changed)
+			require.True(t, result.LifecycleWrite)
+			got, err := db.GetWorkflowJobByID(ctx, job.ID)
+			require.NoError(t, err)
+			require.True(t, want.Equal(got.StartedAt))
+			require.True(t, job.CompletedAt.Equal(got.CompletedAt))
+			require.Equal(t, models.JobStatusCompleted, got.Status)
+			require.Equal(t, "success", got.Conclusion)
+			require.EqualValues(t, 2, got.RunAttempt)
+
+			job.StartedAt = time.Time{}
+			result, err = db.MutateWorkflowJob(ctx, job, job.CompletedAt)
+			require.NoError(t, err)
+			require.False(t, result.Changed)
+			got, err = db.GetWorkflowJobByID(ctx, job.ID)
+			require.NoError(t, err)
+			require.True(t, want.Equal(got.StartedAt))
+		})
+	}
+}
