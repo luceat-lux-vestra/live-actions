@@ -136,3 +136,29 @@ func TestExactBodySelectorWhitespace(t *testing.T) {
 		t.Fatal("canonical exact_body must match trimmed comments exactly")
 	}
 }
+
+func TestMarkerSelectorRejectsCodeFences(t *testing.T) {
+	for _, selector := range []string{"```", "```review", "~~~", "~~~review"} {
+		data, err := json.Marshal(selector)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rules := strings.Replace(customReviewRules, `header: "Review finished"`, "marker: "+string(data), 1)
+		if _, err := ParseReviewClassifier([]byte(rules)); err == nil || !strings.Contains(err.Error(), "marker") {
+			t.Errorf("expected invalid marker for %q, got %v", selector, err)
+		}
+	}
+	rules := strings.Replace(customReviewRules, `header: "Review finished"`, `marker: "<!-- review -->"`, 1)
+	c, err := ParseReviewClassifier([]byte(rules))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.rules[0].matches("<!-- review -->\nfinished") {
+		t.Fatal("standalone marker must match")
+	}
+	for _, fence := range []string{"```", "~~~"} {
+		if c.rules[0].matches(fence+"\n<!-- review -->\n"+fence) {
+			t.Errorf("marker inside %q fence must not match", fence)
+		}
+	}
+}

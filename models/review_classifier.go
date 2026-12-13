@@ -148,6 +148,9 @@ func (r reviewRule) validate() error {
 			return errors.New("header, marker and reply prefix must be single unindented lines")
 		}
 	}
+	if isReviewFence(r.Marker) {
+		return errors.New("marker must not start with a code fence")
+	}
 	if r.ReplyPrefix != "" && r.Marker == "" {
 		return errors.New("reply_prefix requires a standalone marker")
 	}
@@ -224,7 +227,7 @@ func reviewMarkerLine(lines []string, marker string) int {
 			continue
 		}
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+		if isReviewFence(line) {
 			return -1
 		}
 		if line == marker {
@@ -232,4 +235,8 @@ func reviewMarkerLine(lines []string, marker string) int {
 		}
 	}
 	return -1
+}
+
+func isReviewFence(line string) bool {
+	return strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~")
 }
