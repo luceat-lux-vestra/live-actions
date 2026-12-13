@@ -140,6 +140,9 @@ func (r reviewRule) validate() error {
 	} else if r.Kind == "requested" {
 		return errors.New("bot observations cannot be request rules")
 	}
+	if strings.TrimSpace(r.ExactBody) != r.ExactBody {
+		return errors.New("exact_body must not contain leading or trailing whitespace")
+	}
 	for _, line := range []string{r.Header, r.Marker, r.ReplyPrefix} {
 		if strings.ContainsAny(line, "\r\n") || strings.TrimSpace(line) != line {
 			return errors.New("header, marker and reply prefix must be single unindented lines")
