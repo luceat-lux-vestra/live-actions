@@ -98,11 +98,21 @@ function RunRow({ run, refresh }: { run: WorkflowRun; refresh: number }) {
 
   useEffect(() => {
     if (!expanded) return
+    let cancelled = false
     setLoading(true) // eslint-disable-line react-hooks/set-state-in-effect
     getWorkflowJobs(run.id)
-      .then((r) => setJobs(r.workflow_jobs ?? []))
-      .catch((err) => { console.error('Failed to load jobs', err); setJobs([]) })
-      .finally(() => setLoading(false))
+      .then((r) => {
+        if (!cancelled) setJobs(r.workflow_jobs ?? [])
+      })
+      .catch((err) => {
+        if (cancelled) return
+        console.error('Failed to load jobs', err)
+        setJobs([])
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => { cancelled = true }
   }, [expanded, run.id, run.run_attempt, refresh])
 
   return (

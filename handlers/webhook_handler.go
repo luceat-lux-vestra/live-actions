@@ -299,6 +299,10 @@ func (h *WebhookHandler) Handle() gin.HandlerFunc {
 const persistedEventRetryDelay = 30 * time.Second
 
 func (h *WebhookHandler) processOrderedEvent(event *models.OrderedEvent) error {
+	return h.processOrderedEventContext(context.Background(), event)
+}
+
+func (h *WebhookHandler) processOrderedEventContext(ctx context.Context, event *models.OrderedEvent) error {
 	// On the happy path the event arrives straight from the in-memory ingest
 	// channel and was never written to webhook_events; only spilled events
 	// (event.Persisted == true) need MarkEventProcessed/MarkEventFailed.
@@ -309,7 +313,7 @@ func (h *WebhookHandler) processOrderedEvent(event *models.OrderedEvent) error {
 		logger.Logger.Warn("No handler registered for event type", zap.String("event_type", event.EventType))
 		err := fmt.Errorf("event type %s: %w", event.EventType, services.ErrPermanent)
 		if event.Persisted {
-			h.recordReplayFailure(event, err)
+			h.recordReplayFailure(ctx, event, err)
 		}
 		return err
 	}
@@ -322,14 +326,14 @@ func (h *WebhookHandler) processOrderedEvent(event *models.OrderedEvent) error {
 			zap.String("event_type", event.EventType),
 			zap.String("delivery_id", event.Sequence.DeliveryID))
 		if event.Persisted {
-			h.recordReplayFailure(event, err)
+			h.recordReplayFailure(ctx, event, err)
 		}
 		return fmt.Errorf("failed to handle event: %w", err)
 	}
 
 	if event.Persisted {
-		if err := h.db.MarkEventProcessed(context.TODO(), event.Sequence.DeliveryID); err != nil {
-			h.recordReplayFailure(event, err)
+		if err := h.db.MarkEventProcessed(ctx, event.Sequence.DeliveryID); err != nil {
+			h.recordReplayFailure(ctx, event, err)
 			return err
 		}
 	}
@@ -343,8 +347,8 @@ func (h *WebhookHandler) Shutdown() {
 	}
 }
 
-func (h *WebhookHandler) recordReplayFailure(event *models.OrderedEvent, cause error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func (h *WebhookHandler) recordReplayFailure(parent context.Context, event *models.OrderedEvent, cause error) {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	var err error
 	if services.IsPermanent(cause) {

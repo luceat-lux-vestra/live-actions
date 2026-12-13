@@ -525,7 +525,7 @@ func TestEventOrderingService_processEvents(t *testing.T) {
 			service := NewEventOrderingService(mockDB, wrappedProcessFunc)
 
 			// Call processEvents directly
-			service.processEvents(tt.events)
+			service.processEvents(context.Background(), tt.events)
 
 			// Give some time for processing to complete
 			time.Sleep(50 * time.Millisecond)
@@ -706,6 +706,29 @@ func TestPersistedReplaySkipsLaterSameKeyAfterTransientFailure(t *testing.T) {
 	for _, event := range events {
 		event.Persisted = true
 	}
-	s.processEvents(events)
+	assert.Equal(t, 2, s.processEvents(context.Background(), events))
 	assert.Equal(t, []string{"queued", "unrelated"}, processed)
+}
+
+func TestReplayStopsStartingDeliveriesWhenContextEnds(t *testing.T) {
+	setupTestLoggerForEventOrdering()
+	defer logger.SyncLogger()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var processed []string
+	s := NewEventOrderingServiceWithContext(new(database.MockDatabase), func(got context.Context, event *models.OrderedEvent) error {
+		assert.Equal(t, ctx, got)
+		processed = append(processed, event.Sequence.DeliveryID)
+		cancel()
+		return context.Canceled
+	})
+	events := []*models.OrderedEvent{
+		createTestEvent("first", "workflow_job", "job_1", 1),
+		createTestEvent("second", "workflow_job", "job_2", 1),
+	}
+	for _, event := range events {
+		event.Persisted = true
+	}
+	assert.Equal(t, 1, s.processEvents(ctx, events))
+	assert.Equal(t, []string{"first"}, processed)
 }

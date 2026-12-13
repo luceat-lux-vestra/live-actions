@@ -34,7 +34,7 @@ func NewWebhookHandler(config *config.Config, db database.DatabaseInterface, cla
 		wh.reviewClassifier = classifier[0]
 	}
 
-	wh.orderingService = services.NewEventOrderingService(db, wh.processOrderedEvent)
+	wh.orderingService = services.NewEventOrderingServiceWithContext(db, wh.processOrderedEventContext)
 
 	wh.RegisterHandler(NewWorkflowJobHandler(config, db))
 	wh.RegisterHandler(NewWorkflowRunHandler(db))

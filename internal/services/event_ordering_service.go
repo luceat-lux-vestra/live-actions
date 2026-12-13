@@ -54,7 +54,7 @@ const (
 
 type EventOrderingService struct {
 	db          database.DatabaseInterface
-	processFunc func(*models.OrderedEvent) error
+	processFunc func(context.Context, *models.OrderedEvent) error
 
 	// flush worker (replays persisted events through processFunc)
 	flushInterval time.Duration
@@ -75,7 +75,15 @@ type EventOrderingService struct {
 	cancel context.CancelFunc
 }
 
+// NewEventOrderingService adapts a processor that does not require a context.
 func NewEventOrderingService(db database.DatabaseInterface, processFunc func(*models.OrderedEvent) error) *EventOrderingService {
+	return NewEventOrderingServiceWithContext(db, func(_ context.Context, event *models.OrderedEvent) error {
+		return processFunc(event)
+	})
+}
+
+// NewEventOrderingServiceWithContext passes the replay lifetime to the processor.
+func NewEventOrderingServiceWithContext(db database.DatabaseInterface, processFunc func(context.Context, *models.OrderedEvent) error) *EventOrderingService {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &EventOrderingService{
 		db:              db,
@@ -206,7 +214,7 @@ func (s *EventOrderingService) ingestWorker() {
 	}
 
 	process := func(ev *models.OrderedEvent) {
-		err := s.processFunc(ev)
+		err := s.processFunc(context.Background(), ev)
 		if err == nil {
 			return
 		}
@@ -318,8 +326,7 @@ func (s *EventOrderingService) flushReadyEvents() {
 		logger.Logger.Debug("Processing batch of pending events",
 			zap.Int("count", len(events)),
 			zap.Int("iteration", i))
-		s.processEvents(events)
-		processed += len(events)
+		processed += s.processEvents(s.ctx, events)
 
 		// Stop early when the backlog is drained or our time slice is up.
 		if len(events) < s.batchSize || time.Now().After(deadline) {
@@ -351,22 +358,27 @@ func (s *EventOrderingService) flushAll() {
 		}
 		logger.Logger.Debug("Processing all pending events",
 			zap.Int("count", len(events)))
-		s.processEvents(events)
+		s.processEvents(ctx, events)
 		if len(events) < 1000 {
 			return
 		}
 	}
 }
 
-func (s *EventOrderingService) processEvents(events []*models.OrderedEvent) {
+func (s *EventOrderingService) processEvents(ctx context.Context, events []*models.OrderedEvent) int {
 	blocked := make(map[string]bool)
+	processed := 0
 	for _, event := range events {
+		if ctx.Err() != nil {
+			break
+		}
 		orderedWorkflow := event.Persisted && (event.EventType == "workflow_job" || event.EventType == "workflow_run")
 		key := event.EventType + ":" + event.OrderingKey
 		if orderedWorkflow && blocked[key] {
 			continue
 		}
-		if err := s.processFunc(event); err != nil {
+		processed++
+		if err := s.processFunc(ctx, event); err != nil {
 			if orderedWorkflow && !IsPermanent(err) {
 				blocked[key] = true
 			}
@@ -385,4 +397,5 @@ func (s *EventOrderingService) processEvents(events []*models.OrderedEvent) {
 			zap.String("ordering_key", event.OrderingKey),
 			zap.Int("status_priority", event.StatusPriority))
 	}
+	return processed
 }

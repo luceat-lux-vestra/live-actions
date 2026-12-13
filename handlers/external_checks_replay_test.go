@@ -77,6 +77,9 @@ func TestExternalChecksTransientReplayRemainsPending(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, events, 1)
 	require.ErrorIs(t, h.processOrderedEvent(events[0]), services.ErrPermanent)
+	var status string
+	require.NoError(t, r.QueryRowContext(ctx, "SELECT status FROM webhook_events WHERE delivery_id = ?", "permanent").Scan(&status))
+	require.Equal(t, "failed", status)
 	events, err = db.GetPendingEventsGrouped(ctx, 10)
 	require.NoError(t, err)
 	require.Empty(t, events)

@@ -410,3 +410,71 @@ func TestStaleCleanupBeforeLateAttemptEnrichmentReturnsNoLifecycleWrite(t *testi
 	require.Equal(t, models.JobStatus("stale"), got.Status)
 	require.EqualValues(t, 2, got.RunAttempt)
 }
+
+func TestLegacyTerminalRunWithoutRecordedUpdateCannotReopen(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	run := newRun(1, models.JobStatusCompleted)
+	run.CreatedAt, run.UpdatedAt, run.Conclusion = now.Add(-time.Hour), time.Time{}, "success"
+	changed, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+	run.RunAttempt, run.Status, run.UpdatedAt, run.Conclusion = 2, models.JobStatusInProgress, now, ""
+	changed, err = db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	require.False(t, changed)
+	runs, _, err := db.GetWorkflowRunsPaginated(ctx, 1, 10, "", "")
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.Equal(t, models.JobStatusCompleted, runs[0].Status)
+	require.Equal(t, "success", runs[0].Conclusion)
+	require.Zero(t, runs[0].RunAttempt)
+}
+
+func TestMatchingLegacyRerunCompletionEnrichesAttempt(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	run := newRun(1, models.JobStatusCompleted)
+	run.UpdatedAt, run.Conclusion = now, "success"
+	_, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	job := newJob(1, models.JobStatusQueued)
+	job.RunID, job.RunAttempt = run.ID, 1
+	_, err = db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	run.RunAttempt = 2
+	changed, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+	runs, _, err := db.GetWorkflowRunsPaginated(ctx, 1, 10, "", "")
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.EqualValues(t, 2, runs[0].RunAttempt)
+	require.Equal(t, "success", runs[0].Conclusion)
+	require.True(t, now.Equal(runs[0].UpdatedAt))
+	runs, _, err = db.GetWorkflowRunsPaginated(ctx, 1, 10, "", "queued")
+	require.NoError(t, err)
+	require.Empty(t, runs)
+}
+
+func TestSameStatusJobAttemptEnrichmentPreservesLifecycle(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	job := newJob(1, models.JobStatusInProgress)
+	job.RunID, job.StartedAt = 41, now
+	_, err := db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	job.RunAttempt, job.StartedAt = 2, time.Time{}
+	result, err := db.MutateWorkflowJob(ctx, job, now)
+	require.NoError(t, err)
+	require.True(t, result.Changed)
+	require.False(t, result.LifecycleWrite)
+	got, err := db.GetWorkflowJobByID(ctx, job.ID)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, got.RunAttempt)
+	require.True(t, now.Equal(got.StartedAt))
+	require.Equal(t, models.JobStatusInProgress, got.Status)
+}

@@ -105,7 +105,7 @@ func (db *DBWrapper) MutateWorkflowJob(ctx context.Context, workflowJob models.W
 		// The job ID and parent run identify the same job even when its
 		// lifecycle event arrives late. Enrich only missing attempt metadata.
 		// Conflicting terminal outcomes remain rejected.
-		if blocked && existingAttempt == 0 && workflowJob.RunAttempt > 0 &&
+		if (blocked || existing == workflowJob.Status) && existingAttempt == 0 && workflowJob.RunAttempt > 0 &&
 			(!models.IsTerminalJobStatus(workflowJob.Status) ||
 				(existing == workflowJob.Status && existingConclusion == workflowJob.Conclusion)) {
 			if _, err := tx.ExecContext(ctx, "UPDATE workflow_jobs SET run_attempt = ? WHERE id = ?", workflowJob.RunAttempt, workflowJob.ID); err != nil {
@@ -197,14 +197,14 @@ func (db *DBWrapper) AddOrUpdateRun(ctx context.Context, workflowRun models.Work
 			return false, nil
 		}
 		// Only matching terminal evidence at the same native update instant
-		// can establish attempt 1 on a migrated terminal row. Never rewrite
+		// can establish a known attempt on a migrated terminal row. Never rewrite
 		// the historical outcome or times while enriching that metadata.
 		recordedUpdate := parseTime(existingUpdated.String)
-		if existingAttempt == 0 && workflowRun.RunAttempt == 1 &&
+		if existingAttempt == 0 && workflowRun.RunAttempt > 0 &&
 			models.IsTerminalRunStatus(existing) && existing == workflowRun.Status &&
 			existingConclusion == workflowRun.Conclusion && !recordedUpdate.IsZero() &&
 			workflowRun.UpdatedAt.Equal(recordedUpdate) {
-			if _, err := tx.ExecContext(ctx, "UPDATE workflow_runs SET run_attempt = 1 WHERE id = ?", workflowRun.ID); err != nil {
+			if _, err := tx.ExecContext(ctx, "UPDATE workflow_runs SET run_attempt = ? WHERE id = ?", workflowRun.RunAttempt, workflowRun.ID); err != nil {
 				_ = tx.Rollback()
 				return false, err
 			}
@@ -224,6 +224,11 @@ func (db *DBWrapper) AddOrUpdateRun(ctx context.Context, workflowRun models.Work
 				return false, nil
 			}
 			newAttempt = workflowRun.RunAttempt > 1 && !observed.IsZero() && workflowRun.UpdatedAt.After(observed)
+			// A creation timestamp cannot establish when a legacy terminal
+			// outcome occurred. Require its recorded native update time.
+			if models.IsTerminalRunStatus(existing) && recordedUpdate.IsZero() {
+				newAttempt = false
+			}
 		}
 		if !newAttempt && (models.IsTerminalRunStatus(existing) || (existingKnown && incomingPrio < existingPrio)) {
 			_ = tx.Rollback()
