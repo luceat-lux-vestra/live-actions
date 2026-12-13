@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,12 +99,47 @@ func TestExternalChecksUpgradeExistingDatabase(t *testing.T) {
 }
 
 func TestLegacyOrderingKeyMigrationPreservesSnapshotsAndOrder(t *testing.T) {
-	db := newTestDB(t).(*DBWrapper)
-	ctx := context.Background()
-	// Recreate the pre-migration state of the actual schema, then use the
-	// normal migration runner instead of testing an isolated SQL statement.
-	_, err := db.writeDB.Exec("DELETE FROM schema_migrations WHERE version = 8")
+	logger.InitLogger("error")
+	filename := filepath.Join(t.TempDir(), "legacy-ordering.db")
+	legacy, err := sql.Open("sqlite", filename)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = legacy.Close() })
+
+	// Build a real pre-migration database, rather than deleting a version
+	// marker from an already upgraded schema. Later migrations can leave
+	// MAX(version) above the removed marker and skip the correction.
+	_, err = legacy.Exec(`CREATE TABLE schema_migrations (
+		version INTEGER PRIMARY KEY,
+		applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+	)`)
+	require.NoError(t, err)
+	entries, err := migrationsFS.ReadDir("migrations")
+	require.NoError(t, err)
+	targetVersion := 0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".up.sql") {
+			continue
+		}
+		var version int
+		_, err := fmt.Sscanf(entry.Name(), "%06d_", &version)
+		require.NoError(t, err)
+		if strings.HasSuffix(entry.Name(), "_legacy_ordering_keys.up.sql") {
+			targetVersion = version
+			break
+		}
+		data, err := migrationsFS.ReadFile("migrations/" + entry.Name())
+		require.NoError(t, err)
+		_, err = legacy.Exec(string(data))
+		require.NoError(t, err)
+		_, err = legacy.Exec("INSERT INTO schema_migrations (version) VALUES (?)", version)
+		require.NoError(t, err)
+	}
+	require.Positive(t, targetVersion, "legacy ordering migration must exist")
+	var currentVersion int
+	require.NoError(t, legacy.QueryRow("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&currentVersion))
+	require.Less(t, currentVersion, targetVersion)
+
+	ctx := context.Background()
 	now := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
 	earlier, err := time.Parse(time.RFC3339Nano, "9999-12-31T23:30:00Z")
 	require.NoError(t, err)
@@ -120,7 +157,7 @@ func TestLegacyOrderingKeyMigrationPreservesSnapshotsAndOrder(t *testing.T) {
 		}
 		snapshot, err := json.Marshal(check)
 		require.NoError(t, err)
-		_, err = db.writeDB.Exec(`INSERT INTO check_run_observations
+		_, err = legacy.Exec(`INSERT INTO check_run_observations
 			(repository_id, check_run_id, delivery_id, received_at_ms, snapshot, event_time)
 			VALUES (12, 41, ?, ?, ?, ?)`, n, now.UnixMilli(), string(snapshot), stamp.UTC().Format(nativeTimeLayout))
 		require.NoError(t, err)
@@ -130,16 +167,29 @@ func TestLegacyOrderingKeyMigrationPreservesSnapshotsAndOrder(t *testing.T) {
 		}
 		statusSnapshot, err := json.Marshal(status)
 		require.NoError(t, err)
-		_, err = db.writeDB.Exec(`INSERT INTO commit_status_observations
+		_, err = legacy.Exec(`INSERT INTO commit_status_observations
 			(repository_id, status_id, commit_sha, context_key, delivery_id, created_at, received_at_ms, snapshot)
 			VALUES (12, ?, ?, 'ci/legacy', ?, ?, ?, ?)`, status.ID, status.SHA, n, stamp.UTC().Format(nativeTimeLayout), now.UnixMilli(), string(statusSnapshot))
 		require.NoError(t, err)
 	}
 	var checkSnapshot, statusSnapshot string
-	require.NoError(t, db.readDB.QueryRow("SELECT snapshot FROM check_run_observations WHERE delivery_id = '2'").Scan(&checkSnapshot))
-	require.NoError(t, db.readDB.QueryRow("SELECT snapshot FROM commit_status_observations WHERE status_id = 3").Scan(&statusSnapshot))
-	require.NoError(t, RunMigrations(db.writeDB))
-	require.NoError(t, RunMigrations(db.writeDB))
+	require.NoError(t, legacy.QueryRow("SELECT snapshot FROM check_run_observations WHERE delivery_id = '2'").Scan(&checkSnapshot))
+	require.NoError(t, legacy.QueryRow("SELECT snapshot FROM commit_status_observations WHERE status_id = 3").Scan(&statusSnapshot))
+	require.NoError(t, legacy.Close())
+	w, r, err := InitDB(filename)
+	require.NoError(t, err)
+	db := NewDBWrapper(w, r).(*DBWrapper)
+	t.Cleanup(func() {
+		db.StopExternalQueries()
+		_ = r.Close()
+		_ = w.Close()
+	})
+	// InitDB uses the real runner to upgrade from the historical schema.
+	// A subsequent run must not apply the ordering correction again.
+	require.NoError(t, RunMigrations(w))
+	var applied int
+	require.NoError(t, r.QueryRow("SELECT COUNT(*) FROM schema_migrations WHERE version = ?", targetVersion).Scan(&applied))
+	require.Equal(t, 1, applied)
 	var key, snapshot string
 	require.NoError(t, db.readDB.QueryRow("SELECT event_time, snapshot FROM check_run_observations WHERE delivery_id = '2'").Scan(&key, &snapshot))
 	require.Equal(t, "~"+later.UTC().Format(nativeTimeLayout), key)
