@@ -326,7 +326,9 @@ func (s *EventOrderingService) flushReadyEvents() {
 		logger.Logger.Debug("Processing batch of pending events",
 			zap.Int("count", len(events)),
 			zap.Int("iteration", i))
-		processed += s.processEvents(s.ctx, events)
+		// Cancellation stops admission, but an already-started delivery must
+		// have a chance to persist its outcome before the final drain.
+		processed += s.processEventsWithContext(s.ctx, context.WithoutCancel(s.ctx), events)
 
 		// Stop early when the backlog is drained or our time slice is up.
 		if len(events) < s.batchSize || time.Now().After(deadline) {
@@ -359,6 +361,10 @@ func (s *EventOrderingService) flushAll() {
 		logger.Logger.Debug("Processing all pending events",
 			zap.Int("count", len(events)))
 		s.processEvents(ctx, events)
+		if ctx.Err() != nil {
+			logger.Logger.Warn("flushAll deadline reached; unprocessed events remain eligible for later replay")
+			return
+		}
 		if len(events) < 1000 {
 			return
 		}
@@ -366,10 +372,16 @@ func (s *EventOrderingService) flushAll() {
 }
 
 func (s *EventOrderingService) processEvents(ctx context.Context, events []*models.OrderedEvent) int {
+	return s.processEventsWithContext(ctx, ctx, events)
+}
+
+// Separate admission from the lifetime of a delivery that has already started.
+// Final drain passes the same deadline-bound context for both.
+func (s *EventOrderingService) processEventsWithContext(admissionCtx, deliveryCtx context.Context, events []*models.OrderedEvent) int {
 	blocked := make(map[string]bool)
 	processed := 0
 	for _, event := range events {
-		if ctx.Err() != nil {
+		if admissionCtx.Err() != nil {
 			break
 		}
 		orderedWorkflow := event.Persisted && (event.EventType == "workflow_job" || event.EventType == "workflow_run")
@@ -378,7 +390,7 @@ func (s *EventOrderingService) processEvents(ctx context.Context, events []*mode
 			continue
 		}
 		processed++
-		if err := s.processFunc(ctx, event); err != nil {
+		if err := s.processFunc(deliveryCtx, event); err != nil {
 			if orderedWorkflow && !IsPermanent(err) {
 				blocked[key] = true
 			}
