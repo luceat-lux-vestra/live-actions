@@ -732,3 +732,29 @@ func TestReplayStopsStartingDeliveriesWhenContextEnds(t *testing.T) {
 	assert.Equal(t, 1, s.processEvents(ctx, events))
 	assert.Equal(t, []string{"first"}, processed)
 }
+
+func TestScheduledReplayCompletesInFlightOutcomeOnStop(t *testing.T) {
+	setupTestLoggerForEventOrdering()
+	defer logger.SyncLogger()
+	mockDB := new(database.MockDatabase)
+	events := []*models.OrderedEvent{
+		createTestEvent("first", "workflow_job", "job_1", 1),
+		createTestEvent("second", "workflow_job", "job_2", 1),
+	}
+	for _, event := range events {
+		event.Persisted = true
+	}
+	mockDB.On("GetPendingEventsByAge", mock.Anything, 10*time.Second, 500).Return(events, nil).Once()
+	var attempted []string
+	var s *EventOrderingService
+	s = NewEventOrderingServiceWithContext(mockDB, func(ctx context.Context, event *models.OrderedEvent) error {
+		attempted = append(attempted, event.Sequence.DeliveryID)
+		s.cancel()
+		assert.NoError(t, ctx.Err(), "admitted delivery can still persist its outcome")
+		return nil
+	})
+	defer s.cancel()
+	s.flushReadyEvents()
+	assert.Equal(t, []string{"first"}, attempted)
+	mockDB.AssertExpectations(t)
+}

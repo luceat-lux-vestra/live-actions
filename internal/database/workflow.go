@@ -103,12 +103,17 @@ func (db *DBWrapper) MutateWorkflowJob(ctx context.Context, workflowJob models.W
 		existingPrio, existingKnown := models.JobStatusPriority(existing)
 		blocked := models.IsTerminalJobStatus(existing) || (existingKnown && incomingPrio < existingPrio)
 		// The job ID and parent run identify the same job even when its
-		// lifecycle event arrives late. Enrich only missing attempt metadata.
+		// lifecycle event arrives late. Enrich missing attempt metadata; accept
+		// supplied start evidence only for the same nonterminal status.
 		// Conflicting terminal outcomes remain rejected.
 		if (blocked || existing == workflowJob.Status) && existingAttempt == 0 && workflowJob.RunAttempt > 0 &&
 			(!models.IsTerminalJobStatus(workflowJob.Status) ||
 				(existing == workflowJob.Status && existingConclusion == workflowJob.Conclusion)) {
-			if _, err := tx.ExecContext(ctx, "UPDATE workflow_jobs SET run_attempt = ? WHERE id = ?", workflowJob.RunAttempt, workflowJob.ID); err != nil {
+			var startedAt interface{}
+			if !blocked {
+				startedAt = formatNullableTime(workflowJob.StartedAt)
+			}
+			if _, err := tx.ExecContext(ctx, "UPDATE workflow_jobs SET run_attempt = ?, started_at = COALESCE(?, started_at) WHERE id = ?", workflowJob.RunAttempt, startedAt, workflowJob.ID); err != nil {
 				_ = tx.Rollback()
 				return JobMutationResult{}, err
 			}
@@ -144,7 +149,7 @@ func (db *DBWrapper) MutateWorkflowJob(ctx context.Context, workflowJob models.W
 			html_url = excluded.html_url,
 			conclusion = excluded.conclusion,
 			created_at = excluded.created_at,
-			started_at = excluded.started_at,
+			started_at = CASE WHEN workflow_jobs.status = excluded.status THEN COALESCE(excluded.started_at, workflow_jobs.started_at) ELSE excluded.started_at END,
 			completed_at = excluded.completed_at,
 			updated_at = datetime('now'),
 			run_id = excluded.run_id,

@@ -91,5 +91,5 @@ func TestPendingEventsByAgeUsesIndexedNormalizedRange(t *testing.T) {
 		plan = append(plan, detail)
 	}
 	require.NoError(t, rows.Err())
-	require.Regexp(t, `SEARCH .*USING INDEX idx_webhook_events_status_received_jd \(status=\? AND <expr><=\?\)|SEARCH .*USING INDEX idx_webhook_events_status_received_jd \(status=\? AND <expr><\?\)`, strings.Join(plan, "\n"))
+	require.Regexp(t, `SEARCH .*USING INDEX idx_webhook_events_status_received_jd \(status=\? AND <expr><=?\?\)`, strings.Join(plan, "\n"))
 }

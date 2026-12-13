@@ -332,6 +332,10 @@ func (h *WebhookHandler) processOrderedEventContext(ctx context.Context, event *
 	}
 
 	if event.Persisted {
+		// Scheduled replay has a detached delivery context; final drain retains
+		// its shared deadline. Bound outcome writes in either case.
+		ctx, cancel := context.WithTimeout(ctx, replayOutcomeWriteTimeout)
+		defer cancel()
 		if err := h.db.MarkEventProcessed(ctx, event.Sequence.DeliveryID); err != nil {
 			h.recordReplayFailure(ctx, event, err)
 			return err
@@ -347,8 +351,10 @@ func (h *WebhookHandler) Shutdown() {
 	}
 }
 
+const replayOutcomeWriteTimeout = 5 * time.Second
+
 func (h *WebhookHandler) recordReplayFailure(parent context.Context, event *models.OrderedEvent, cause error) {
-	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, replayOutcomeWriteTimeout)
 	defer cancel()
 	var err error
 	if services.IsPermanent(cause) {
