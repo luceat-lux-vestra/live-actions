@@ -149,7 +149,7 @@ func (db *DBWrapper) MutateWorkflowJob(ctx context.Context, workflowJob models.W
 			html_url = excluded.html_url,
 			conclusion = excluded.conclusion,
 			created_at = excluded.created_at,
-			started_at = CASE WHEN workflow_jobs.status = excluded.status THEN COALESCE(excluded.started_at, workflow_jobs.started_at) ELSE excluded.started_at END,
+			started_at = COALESCE(excluded.started_at, workflow_jobs.started_at),
 			completed_at = excluded.completed_at,
 			updated_at = datetime('now'),
 			run_id = excluded.run_id,
