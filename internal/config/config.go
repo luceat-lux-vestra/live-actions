@@ -61,13 +61,19 @@ func NewConfig() (*Config, error) {
 		return nil, err
 	}
 
-	runReconciliationInterval, err := getPositiveDurationEnvOrDefault("RUN_RECONCILIATION_INTERVAL_MINUTES", 15, time.Minute)
-	if err != nil {
-		return nil, err
-	}
-	runReconciliationMinAge, err := getPositiveDurationEnvOrDefault("RUN_RECONCILIATION_MIN_AGE_MINUTES", 60, time.Minute)
-	if err != nil {
-		return nil, err
+	// Reconciliation is optional; an inactive feature must not prevent
+	// webhook-only startup because of unused interval settings.
+	runReconciliationToken := os.Getenv("RUN_RECONCILIATION_TOKEN")
+	runReconciliationInterval, runReconciliationMinAge := 15, 60
+	if runReconciliationToken != "" {
+		runReconciliationInterval, err = getPositiveDurationEnvOrDefault("RUN_RECONCILIATION_INTERVAL_MINUTES", 15, time.Minute)
+		if err != nil {
+			return nil, err
+		}
+		runReconciliationMinAge, err = getPositiveDurationEnvOrDefault("RUN_RECONCILIATION_MIN_AGE_MINUTES", 60, time.Minute)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	vars := Vars{
@@ -81,7 +87,7 @@ func NewConfig() (*Config, error) {
 		CleanupIntervalHours:   cleanupIntervalHours,   // Daily cleanup
 		StaleJobThresholdHours: staleJobThresholdHours, // Jobs queued/in_progress longer than this are considered stale
 
-		RunReconciliationToken:           os.Getenv("RUN_RECONCILIATION_TOKEN"),
+		RunReconciliationToken:           runReconciliationToken,
 		RunReconciliationIntervalMinutes: runReconciliationInterval,
 		RunReconciliationMinAgeMinutes:   runReconciliationMinAge,
 
