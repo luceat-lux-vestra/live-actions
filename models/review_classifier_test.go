@@ -115,3 +115,24 @@ func TestCustomRegistryCannotDisableStandardBotReviews(t *testing.T) {
 		t.Fatal("standard review aliases must not inspect comment text")
 	}
 }
+
+func TestExactBodySelectorWhitespace(t *testing.T) {
+	for _, selector := range []string{"/review ", " /review", " ", "\t/review", "/review\n"} {
+		data, err := json.Marshal(selector)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rules := strings.Replace(customReviewRules, `header: "Review finished"`, "exact_body: "+string(data), 1)
+		if _, err := ParseReviewClassifier([]byte(rules)); err == nil || !strings.Contains(err.Error(), "exact_body") {
+			t.Errorf("expected invalid exact_body for %q, got %v", selector, err)
+		}
+	}
+	rules := strings.Replace(customReviewRules, `header: "Review finished"`, `exact_body: "/review"`, 1)
+	c, err := ParseReviewClassifier([]byte(rules))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.rules[0].matches(" \t/review\n") || c.rules[0].matches("/review extra") {
+		t.Fatal("canonical exact_body must match trimmed comments exactly")
+	}
+}
