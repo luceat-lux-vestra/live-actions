@@ -477,4 +477,38 @@ func TestSameStatusJobAttemptEnrichmentPreservesLifecycle(t *testing.T) {
 	require.EqualValues(t, 2, got.RunAttempt)
 	require.True(t, now.Equal(got.StartedAt))
 	require.Equal(t, models.JobStatusInProgress, got.Status)
+
+	// The same enrichment delivery can be replayed after the attempt is known.
+	_, err = db.MutateWorkflowJob(ctx, job, now)
+	require.NoError(t, err)
+	got, err = db.GetWorkflowJobByID(ctx, job.ID)
+	require.NoError(t, err)
+	require.True(t, now.Equal(got.StartedAt))
+
+	// A newly supplied start time is still accepted for the same status.
+	job.StartedAt = now.Add(time.Second)
+	_, err = db.MutateWorkflowJob(ctx, job, now)
+	require.NoError(t, err)
+	got, err = db.GetWorkflowJobByID(ctx, job.ID)
+	require.NoError(t, err)
+	require.True(t, job.StartedAt.Equal(got.StartedAt))
+}
+
+func TestSameStatusJobAttemptEnrichmentAcceptsStartTime(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	job := newJob(1, models.JobStatusInProgress)
+	job.RunID, job.StartedAt = 41, time.Time{}
+	_, err := db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	job.RunAttempt, job.StartedAt = 2, now
+	result, err := db.MutateWorkflowJob(ctx, job, now)
+	require.NoError(t, err)
+	require.True(t, result.Changed)
+	require.False(t, result.LifecycleWrite)
+	got, err := db.GetWorkflowJobByID(ctx, job.ID)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, got.RunAttempt)
+	require.True(t, now.Equal(got.StartedAt))
 }
