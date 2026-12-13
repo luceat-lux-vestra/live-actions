@@ -9,7 +9,7 @@ Live Actions monitors GitHub-observable activity, not the internal execution sta
 
 | Source | Identity | Interpretation |
 |---|---|---|
-| Workflow | repository/run/job/attempt | existing native semantics |
+| Workflow | run ID and job ID; attempt is metadata | latest known run attempt supersedes the run row; no per-attempt run history |
 | Check run | repository ID + check ID; app ID for discovery/filter | retained representative, native state, unknown/stale distinguished |
 | Commit status | repository ID + SHA + case-insensitive context | latest publication; sender is actor, context is not verified vendor |
 | Submitted bot review | repository/PR/review ID | publication evidence even with empty body or no matching rule |
@@ -38,6 +38,10 @@ Standard check/status and submitted bot review collection must work without prov
 1. Unknown non-review providers accepted, duplicate delivery idempotent, same app display label/different IDs independent, source counters and native workflow metrics isolated.
 2. Unknown standard bot reviews accepted even with replacement rules; explicit Qodo comments and ambiguous requests classified correctly; invalid rule file rejected.
 3. CI/linter, final full review coverage of integration changes, and real S10 webhook/SSE/UI checks before upstream. Prior unresolved review findings remain blockers. Review-only split branches are not merge candidates.
-4. Do not expand DB schema or APIs just to categorize vendors. Record actual observed service coverage separately from synthetic fixture coverage.
+4. Do not expand DB schema or APIs just to categorize vendors. Migration 12 is a correctness exception: classification provenance isolates legacy repair, and a partial unique index enforces native review identity independently of labels. Record actual observed service coverage separately from synthetic fixture coverage.
 
 References: [GitHub webhook events](https://docs.github.com/en/webhooks/webhook-events-and-payloads), [Checks API](https://docs.github.com/en/rest/checks/runs), [Commit statuses](https://docs.github.com/en/rest/commits/statuses).
+
+## Upgrade and rollback boundary
+
+Schema 12 preserves intentional new classifier labels on restart. Previously stored observations have legacy provenance (version 0), and only those rows are eligible for historical shared-command repair. Existing duplicate submitted reviews are reduced to their earliest stored observation. Older binaries that rerun the unscoped migration 11 repair are not safe against a post-upgrade volume; restore the pre-upgrade database backup before rolling back to such a binary. The raw historical command text is unavailable and cannot be reconstructed.

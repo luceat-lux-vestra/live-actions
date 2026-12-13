@@ -51,7 +51,7 @@ func TestExternalChecksUpgradeExistingDatabase(t *testing.T) {
 
 	var versions int
 	require.NoError(t, r.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&versions))
-	require.Equal(t, 11, versions)
+	require.Equal(t, 12, versions)
 	var legacyAttempt int64
 	require.NoError(t, r.QueryRow("SELECT run_attempt FROM workflow_runs WHERE id = 1").Scan(&legacyAttempt))
 	require.Zero(t, legacyAttempt)
@@ -170,4 +170,69 @@ func TestSharedReviewCommandsRepairAfterBinaryRollback(t *testing.T) {
 	rowsAgain, err := db.ListReviewActivity(context.Background(), 0, 10)
 	require.NoError(t, err)
 	require.Equal(t, rows, rowsAgain)
+}
+
+func TestCustomReviewLabelsSurviveRestartAndLegacyRepair(t *testing.T) {
+	logger.InitLogger("error")
+	filename := filepath.Join(t.TempDir(), "classified-review.db")
+	w, r, err := InitDB(filename)
+	require.NoError(t, err)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	db := NewDBWrapper(w, r)
+	a := models.ReviewActivity{
+		Repository: models.CheckRepository{ID: 1, FullName: "owner/repo"},
+		PR: 2, Provider: "PR-Agent", Actor: "owner", Kind: "requested",
+		Mode: "incremental", EventType: "issue_comment", SourceID: 3,
+		OccurredAt: now, ReceivedAt: now,
+	}
+	added, err := db.StoreReviewActivity(context.Background(), a, "custom")
+	require.NoError(t, err)
+	require.True(t, added)
+	// Simulate an older writer that omits the new provenance column.
+	_, err = w.Exec(`INSERT INTO review_activity
+		(repository_id, repository_name, pr_number, provider, actor, kind, mode,
+		 event_type, source_id, occurred_at_ms, received_at_ms, delivery_id)
+		VALUES (1, 'owner/repo', 2, 'PR-Agent', 'owner', 'requested', 'incremental',
+		 'issue_comment', 4, ?, ?, 'legacy')`, now.UnixMilli(), now.UnixMilli())
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+	require.NoError(t, w.Close())
+	w, r, err = InitDB(filename)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Close(); _ = w.Close() })
+	rows, err := NewDBWrapper(w, r).ListReviewActivity(context.Background(), 0, 10)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	require.Equal(t, "Unclassified", rows[0].Provider)
+	require.Equal(t, "PR-Agent", rows[1].Provider)
+	require.EqualValues(t, 3, rows[1].SourceID)
+}
+
+func TestSubmittedReviewIdentityMigrationPreservesEarliest(t *testing.T) {
+	logger.InitLogger("error")
+	w, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "review-identity.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = w.Close() })
+	schema, err := migrationsFS.ReadFile("migrations/000005_review_activity.up.sql")
+	require.NoError(t, err)
+	_, err = w.Exec(string(schema))
+	require.NoError(t, err)
+	for i, provider := range []string{"Original alias", "Later alias"} {
+		_, err = w.Exec(`INSERT INTO review_activity
+			(repository_id, repository_name, pr_number, provider, actor, kind, mode,
+			 event_type, source_id, occurred_at_ms, received_at_ms, delivery_id)
+			VALUES (1, 'owner/repo', 2, ?, 'bot[bot]', 'review_published', '',
+			 'pull_request_review', 3, 10, ?, ?)`, provider, i+20, i+1)
+		require.NoError(t, err)
+	}
+	migration, err := migrationsFS.ReadFile("migrations/000012_review_evidence_identity.up.sql")
+	require.NoError(t, err)
+	_, err = w.Exec(string(migration))
+	require.NoError(t, err)
+	var count, received int
+	var provider string
+	require.NoError(t, w.QueryRow("SELECT COUNT(*), provider, received_at_ms FROM review_activity").Scan(&count, &provider, &received))
+	require.Equal(t, 1, count)
+	require.Equal(t, "Original alias", provider)
+	require.Equal(t, 20, received)
 }

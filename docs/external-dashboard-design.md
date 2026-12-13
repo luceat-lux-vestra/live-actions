@@ -124,3 +124,5 @@ GitHub envelope validation and rule matching are provider-independent. The bundl
 ## Final architecture decision
 
 See [ADR: Provider-neutral external evidence architecture](adr-external-evidence-architecture.md), which supersedes any implication that the rule registry is a prerequisite for standard events. Deployment and alert streams are deferred; review publication is collected independently of rule registration. Non-review service acceptance is tested with synthetic unknown app fixtures, not claimed as verified production coverage.
+
+Migration 12 adds classifier-write provenance and a partial native-review identity constraint. The current writer records version 1; legacy-only repair uses a separate SQL resource and never modifies current classifications. Binary-only rollback to versions with unscoped migration 11 repair is unsafe; restore the pre-upgrade backup. See ADR upgrade boundary.

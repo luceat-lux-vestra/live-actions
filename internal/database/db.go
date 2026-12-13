@@ -18,6 +18,9 @@ import (
 //go:embed migrations/*.up.sql
 var migrationsFS embed.FS
 
+//go:embed repair_legacy_review_commands.sql
+var legacyReviewRepairSQL string
+
 // connPragmas are applied to every new connection in both the write and read
 // pools via the DSN. Pragmas in SQLite are connection-scoped (except
 // journal_mode, which is persistent), so encoding them in the DSN guarantees
@@ -207,18 +210,15 @@ func RunMigrations(db *sql.DB) error {
 }
 
 // repairSharedReviewCommands is safe on both new and previously migrated
-// volumes. Use the same correction as migration 11, including deduplication.
+// volumes. Only writes using the legacy default provenance are eligible.
+// Keep this operational query separate from immutable migration files.
 func repairSharedReviewCommands(db *sql.DB) error {
-	data, err := migrationsFS.ReadFile("migrations/000011_shared_review_commands.up.sql")
-	if err != nil {
-		return fmt.Errorf("read shared review correction: %w", err)
-	}
 	tx, err := db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin shared review correction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(string(data)); err != nil {
+	if _, err := tx.Exec(legacyReviewRepairSQL); err != nil {
 		return fmt.Errorf("repair shared review commands: %w", err)
 	}
 	return tx.Commit()
