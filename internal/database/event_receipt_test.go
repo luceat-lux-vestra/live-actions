@@ -53,7 +53,7 @@ func TestDeferredWorkflowReplayPreservesKeyOrder(t *testing.T) {
 		{"unrelated", "job_2", 3},
 	} {
 		ev := &models.OrderedEvent{
-			Sequence: models.EventSequence{DeliveryID: tc.id, Timestamp: receipt, ReceivedAt: receipt},
+			Sequence:  models.EventSequence{DeliveryID: tc.id, Timestamp: receipt, ReceivedAt: receipt},
 			EventType: "workflow_job", RawPayload: []byte("{}"), OrderingKey: tc.key, StatusPriority: tc.priority,
 		}
 		require.NoError(t, db.StoreWebhookEvent(ctx, ev))
