@@ -22,7 +22,8 @@ type MetricsUpdateService struct {
 	mutex    sync.RWMutex
 	publish  func(models.MetricsUpdateEvent)
 	refresh  chan struct{}
-	last     *models.MetricsUpdateEvent
+	last     models.MetricsUpdateEvent
+	hasLast  bool
 }
 
 func NewMetricsUpdateService(db database.DatabaseInterface, interval time.Duration, ctx context.Context, publish func(models.MetricsUpdateEvent)) *MetricsUpdateService {
@@ -92,12 +93,12 @@ func (s *MetricsUpdateService) refreshCounts() {
 }
 
 func (s *MetricsUpdateService) publishCounts(counts models.MetricsUpdateEvent, committedChange bool) {
-	previous := s.last
-	s.last = &counts
+	previous, hadLast := s.last, s.hasLast
+	s.last, s.hasLast = counts, true
 	if s.publish == nil {
 		return
 	}
-	if committedChange || previous == nil || previous.Epoch != counts.Epoch ||
+	if committedChange || !hadLast || previous.Epoch != counts.Epoch ||
 		previous.RunningJobs != counts.RunningJobs || previous.QueuedJobs != counts.QueuedJobs ||
 		previous.RunningRuns != counts.RunningRuns || previous.QueuedRuns != counts.QueuedRuns {
 		s.publish(counts)

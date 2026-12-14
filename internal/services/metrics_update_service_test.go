@@ -62,3 +62,33 @@ func TestCommittedCountRefreshUsesBoundedMailboxAndSkipsHistory(t *testing.T) {
 	db.AssertNotCalled(t, "InsertMetricsSnapshot", mock.Anything, mock.Anything, mock.Anything)
 	db.AssertNotCalled(t, "GetCurrentJobCountsByLabel", mock.Anything)
 }
+
+func TestMetricsServiceRefreshesBeforeNextSample(t *testing.T) {
+	setupTestLogger()
+	db := new(database.MockDatabase)
+	first := models.MetricsUpdateEvent{Epoch: "server", Revision: 1}
+	second := models.MetricsUpdateEvent{RunningJobs: 2, RunningRuns: 1, Epoch: "server", Revision: 2}
+	db.On("ObserveJobCounts", mock.Anything).Return(first, nil).Once()
+	db.On("ObserveJobCounts", mock.Anything).Return(second, nil).Once()
+	db.On("GetCurrentJobCountsByLabel", mock.Anything).Return([]database.LabelJobCount{}, nil).Once()
+	db.On("InsertMetricsSnapshot", mock.Anything, 0, 0).Return(nil).Once()
+	published := make(chan models.MetricsUpdateEvent, 2)
+	service := NewMetricsUpdateService(db, time.Hour, context.Background(), func(update models.MetricsUpdateEvent) {
+		published <- update
+	})
+	go service.Start()
+	defer service.Stop()
+	receive := func(expected models.MetricsUpdateEvent) {
+		t.Helper()
+		select {
+		case update := <-published:
+			require.Equal(t, expected, update)
+		case <-time.After(time.Second):
+			t.Fatal("count update did not arrive before the next periodic sample")
+		}
+	}
+	receive(first)
+	service.RequestCountRefresh()
+	receive(second)
+	db.AssertExpectations(t)
+}

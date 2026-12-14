@@ -4,13 +4,14 @@ import { StatusBadge } from './StatusBadge'
 import type { WorkflowRun, WorkflowJob, WorkflowRunsResponse } from '../api/types'
 import { getWorkflowRuns, getWorkflowJobs } from '../api/client'
 import { useQueuedRefresh } from '../hooks/useQueuedRefresh'
+import { useClientClockLabel } from '../hooks/useClientClock'
 
 const MAX_TEXT_LEN = 50
 function truncate(text: string): string {
   return text.length > MAX_TEXT_LEN ? text.slice(0, MAX_TEXT_LEN) + '…' : text
 }
 
-function duration(start?: string, end?: string, status?: string): string {
+function duration(now: number, start?: string, end?: string, status?: string): string {
   // Go serializes a missing time.Time as year one, not an empty string.
   // Never turn missing or contradictory timestamps into a runtime.
   const timestamp = (value?: string) => {
@@ -19,7 +20,7 @@ function duration(start?: string, end?: string, status?: string): string {
     return Number.isFinite(parsed) ? parsed : null
   }
   const s = timestamp(start)
-  const e = status === 'in_progress' ? Date.now() : timestamp(end)
+  const e = status === 'in_progress' ? now : timestamp(end)
   if (s === null || e === null || e < s) return '-'
   const ms = e - s
   if (ms < 1000) return '< 1s'
@@ -32,9 +33,9 @@ function duration(start?: string, end?: string, status?: string): string {
   return `${hr}h ${min % 60}m`
 }
 
-function relativeTime(dateStr: string): string {
-  const now = Date.now()
-  const then = new Date(dateStr).getTime()
+function relativeTime(now: number, dateStr: string): string {
+  const then = Date.parse(dateStr)
+  if (!Number.isFinite(then) || dateStr.startsWith('0001-01-01T00:00:00')) return '-'
   const diffMs = now - then
   const seconds = Math.floor(diffMs / 1000)
   if (seconds < 60) return 'just now'
@@ -44,6 +45,14 @@ function relativeTime(dateStr: string): string {
   if (hours < 24) return `${hours}h ago`
   const days = Math.floor(hours / 24)
   return `${days}d ago`
+}
+
+function DurationLabel({ start, end, status }: { start?: string; end?: string; status: string }) {
+  return <>{useClientClockLabel(now => duration(now, start, end, status), status === 'in_progress')}</>
+}
+
+function CreatedLabel({ date }: { date: string }) {
+  return <>{useClientClockLabel(now => relativeTime(now, date), true)}</>
 }
 
 function JobRow({ job, currentAttempt }: { job: WorkflowJob; currentAttempt?: number }) {
@@ -86,7 +95,7 @@ function JobRow({ job, currentAttempt }: { job: WorkflowJob; currentAttempt?: nu
         </div>
       </td>
       <td className="py-2 px-3 text-sm tabular-nums text-gray-400">
-        {duration(job.started_at, job.completed_at, job.status)}
+        <DurationLabel start={job.started_at} end={job.completed_at} status={job.status} />
       </td>
     </tr>
   )
@@ -146,10 +155,10 @@ function RunRow({ run, refresh, connected }: { run: WorkflowRun; refresh: number
           <StatusBadge status={run.status} conclusion={run.conclusion} />
         </td>
         <td className="py-3 px-3 text-sm tabular-nums text-gray-400">
-          {duration(run.run_started_at, run.updated_at, run.status)}
+          <DurationLabel start={run.run_started_at} end={run.updated_at} status={run.status} />
         </td>
         <td className="py-3 px-3 text-sm text-gray-500">
-          {relativeTime(run.created_at)}
+          <CreatedLabel date={run.created_at} />
         </td>
       </tr>
       {expanded && (

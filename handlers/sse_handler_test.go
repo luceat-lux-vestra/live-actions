@@ -319,15 +319,15 @@ func TestSendMetricsUpdate(t *testing.T) {
 		Timestamp:   time.Now().Format(time.RFC3339),
 	}
 
-	// Send metrics update (coalesced; flushed within ~defaultCoalesceInterval)
+	// Absolute count snapshots bypass the invalidation coalescer.
 	SendMetricsUpdate(testUpdate)
 
 	select {
 	case event := <-sub.ch:
 		assert.Equal(t, "metrics_update", event.Type)
 		assert.Equal(t, testUpdate, event.Data)
-	case <-time.After(1 * time.Second):
-		t.Fatal("Metrics update event was not received")
+	default:
+		t.Fatal("Metrics update was not published immediately")
 	}
 }
 

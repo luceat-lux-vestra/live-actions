@@ -88,7 +88,12 @@ func SetupAndRun(staticFS embed.FS) {
 
 	handlers.InitSSEHandler()
 	sseHandler := handlers.GetSSEHandler()
-	webhookHandler := handlers.NewWebhookHandlerWithCountRefresh(cfg, db, classifier, metricsService.RequestCountRefresh)
+	webhookHandler := handlers.NewWebhookHandlerWithCountRefresh(cfg, db, classifier, func() {
+		// Without a connected viewer the periodic sample is sufficient.
+		if sseHandler.SubscriberCount() > 0 {
+			metricsService.RequestCountRefresh()
+		}
+	})
 	apiHandler := handlers.NewAPIHandler(cfg, db)
 	metricsHandler := handlers.NewMetricsHandler()
 
