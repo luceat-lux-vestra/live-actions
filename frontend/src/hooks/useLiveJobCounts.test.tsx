@@ -111,12 +111,15 @@ describe('ordered live job counts', () => {
     expect(result.current.counts?.running).toBe(0)
   })
 
-  it('rejects a delayed initial REST count from before the active stream opened', () => {
+  it('uses a delayed initial REST count only as provisional display before the first active stream snapshot', () => {
     const { result } = renderHook(useLiveJobCounts)
     const initial = result.current.captureRESTContext()
     act(() => result.current.beginStream())
     act(() => result.current.acceptREST(rest('old', 99, 9), initial))
-    expect(result.current.counts).toBeNull()
+    expect(result.current.counts?.running).toBe(9)
+    expect(result.current.captureRESTContext().observation).toBeNull()
+    act(() => result.current.acceptREST(rest('old', 100, 10), initial))
+    expect(result.current.counts?.running).toBe(9)
     act(() => result.current.acceptSSE(sse('new', 1, 0)))
     act(() => result.current.acceptSSE(sse('new', 2, 2)))
     expect(result.current.counts?.running).toBe(2)
@@ -159,5 +162,18 @@ describe('ordered live job counts', () => {
     act(() => result.current.acceptREST(rest('a', 3, 3), before))
     act(() => result.current.acceptREST(rest('old', 90, 9), before))
     expect(result.current.counts?.running).toBe(4)
+  })
+
+  it('seeds blank cards from a legacy initial response without granting it stream authority', () => {
+    const { result } = renderHook(useLiveJobCounts)
+    const initial = result.current.captureRESTContext()
+    const legacy = { ...rest('old', 1, 3), job_counts_epoch: undefined, job_counts_revision: undefined }
+    act(() => result.current.beginStream())
+    act(() => result.current.acceptREST(legacy, initial))
+    expect(result.current.counts?.running).toBe(3)
+    expect(result.current.captureRESTContext().observation).toBeNull()
+    act(() => result.current.acceptSSE(sse('new', 1, 0)))
+    act(() => result.current.acceptREST(legacy, initial))
+    expect(result.current.counts?.running).toBe(0)
   })
 })

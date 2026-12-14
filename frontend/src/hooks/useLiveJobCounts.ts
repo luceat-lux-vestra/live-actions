@@ -112,6 +112,12 @@ export function useLiveJobCounts() {
           data.job_counts_epoch === previous.epoch &&
           validRevision(data.job_counts_revision) && data.job_counts_revision > previous.revision) {
         publish({ ...values, epoch: previous.epoch, revision: data.job_counts_revision })
+      } else if ((data.job_counts_epoch === undefined && data.job_counts_revision === undefined) ||
+          (validEpoch(data.job_counts_epoch) && validRevision(data.job_counts_revision))) {
+        // Seed an otherwise blank card, including on a legacy server that
+        // cannot emit ordered counts. This is display-only: no epoch,
+        // legacy-mode or stream-opening authority is granted.
+        setCounts(current => current ?? values)
       }
       return
     }

@@ -250,4 +250,30 @@ describe('native metrics refresh', () => {
       error.mockRestore()
     }
   })
+
+  it('displays initial legacy counts even when reconnect chart refresh fails', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const initial = deferred<unknown>()
+      getMetrics.mockReturnValueOnce(initial.promise).mockRejectedValue(new Error('chart unavailable'))
+      useSSE.mockReturnValue({ connected: false })
+      const { rerender } = render(<App />)
+      await waitFor(() => expect(getMetrics).toHaveBeenCalledTimes(1))
+      const callbacks = useSSE.mock.lastCall![0]
+      act(() => { callbacks.onStreamOpen() })
+      useSSE.mockReturnValue({ connected: true })
+      rerender(<App />)
+      await act(async () => {
+        initial.resolve({ current_metrics: { running_jobs: 3, queued_jobs: 1 } })
+      })
+      await screen.findByText(/Metrics refresh failed/)
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('3:1')
+      act(() => {
+        callbacks.onMetricsUpdate({ running_jobs: 0, queued_jobs: 0, running_runs: 0, queued_runs: 0, epoch: 'new', revision: 1 })
+      })
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('0:0')
+    } finally {
+      error.mockRestore()
+    }
+  })
 })
