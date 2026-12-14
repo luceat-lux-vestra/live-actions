@@ -53,7 +53,7 @@ export default function App() {
 
   // Counts use ordered SSE snapshots, with REST for reconciliation.
   // Charts remain on the existing 30s REST cadence.
-  const { counts, currentObservation, beginStream, acceptSSE, acceptREST } = useLiveJobCounts()
+  const { counts, captureRESTContext, beginStream, acceptSSE, acceptREST } = useLiveJobCounts()
   const [workflowRefresh, bumpWorkflowRefresh] = useThrottledLive(0, { intervalMs: 5_000 })
   const workflowRefreshTickRef = useRef(0)
   const [checkRefresh, bumpCheckRefresh] = useThrottledLive(0)
@@ -85,11 +85,11 @@ export default function App() {
   }, [ready, repoLoadAttempt])
 
   const loadMetrics = useCallback(async (signal: AbortSignal) => {
-    const observationAtStart = currentObservation()
+    const countRequest = captureRESTContext()
     try {
       const data = await getMetrics(period, signal)
       if (signal.aborted) return
-      acceptREST(data, observationAtStart)
+      acceptREST(data, countRequest)
       setMetricsSnapshot({ period, data })
       setMetricsFailedPeriod(null)
     } catch (err) {
@@ -97,7 +97,7 @@ export default function App() {
       console.error('Failed to load metrics', err)
       setMetricsFailedPeriod(period)
     }
-  }, [period, currentObservation, acceptREST])
+  }, [period, captureRESTContext, acceptREST])
 
   const { connected } = useSSE({
     onStreamOpen: beginStream,

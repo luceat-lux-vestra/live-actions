@@ -221,4 +221,33 @@ describe('native metrics refresh', () => {
       error.mockRestore()
     }
   })
+
+  it('does not let a pre-reconnect initial REST response block the new stream', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const initial = deferred<unknown>()
+      getMetrics.mockReturnValueOnce(initial.promise).mockRejectedValue(new Error('chart unavailable'))
+      useSSE.mockReturnValue({ connected: false })
+      const { rerender } = render(<App />)
+      await waitFor(() => expect(getMetrics).toHaveBeenCalledTimes(1))
+      const callbacks = useSSE.mock.lastCall![0]
+      act(() => { callbacks.onStreamOpen() })
+      useSSE.mockReturnValue({ connected: true })
+      rerender(<App />)
+      await act(async () => {
+        initial.resolve({
+          current_metrics: { running_jobs: 9, queued_jobs: 8 },
+          job_counts_epoch: 'old', job_counts_revision: 90,
+        })
+      })
+      await screen.findByText(/Metrics refresh failed/)
+      act(() => {
+        callbacks.onMetricsUpdate({ running_jobs: 2, queued_jobs: 1, running_runs: 1, queued_runs: 1, epoch: 'new', revision: 1 })
+      })
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('2:1')
+      expect(screen.getByTestId('run-counts')).toHaveTextContent('1:1')
+    } finally {
+      error.mockRestore()
+    }
+  })
 })

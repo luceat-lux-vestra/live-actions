@@ -13,6 +13,11 @@ interface Observation extends Counts {
   revision: number
 }
 
+interface RESTContext {
+  observation: Observation | null
+  streamGeneration: number
+}
+
 function validCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
@@ -43,8 +48,13 @@ export function useLiveJobCounts() {
   const pending = useRef<Observation | null>(null)
   const legacyMode = useRef(false)
   const streamStart = useRef<{ observation: Observation | null } | null>(null)
-  const currentObservation = useCallback(() => latest.current, [])
+  const streamGeneration = useRef(0)
+  const captureRESTContext = useCallback((): RESTContext => ({
+    observation: latest.current,
+    streamGeneration: streamGeneration.current,
+  }), [])
   const beginStream = useCallback(() => {
+    streamGeneration.current += 1
     // The first snapshot on a newly opened, active EventSource can
     // establish the server epoch without depending on chart availability.
     streamStart.current = { observation: latest.current }
@@ -90,7 +100,11 @@ export function useLiveJobCounts() {
     publish(next)
   }, [publish])
 
-  const acceptREST = useCallback((data: MetricsResponse, observationAtStart: Observation | null) => {
+  const acceptREST = useCallback((data: MetricsResponse, request: RESTContext) => {
+    // A request begun before this stream opened cannot establish its
+    // epoch or legacy mode. The reconnect refresh will reconcile it.
+    if (request.streamGeneration !== streamGeneration.current) return
+    const observationAtStart = request.observation
     const values = readCounts(data.current_metrics ?? {})
     if (!values) return
     const previous = latest.current
@@ -115,5 +129,5 @@ export function useLiveJobCounts() {
     publish(next)
   }, [display, publish])
 
-  return { counts, currentObservation, beginStream, acceptSSE, acceptREST }
+  return { counts, captureRESTContext, beginStream, acceptSSE, acceptREST }
 }
