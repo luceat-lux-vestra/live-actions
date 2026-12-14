@@ -112,23 +112,35 @@ describe('native metrics refresh', () => {
     vi.resetAllMocks()
   })
 
-  it('treats stale SSE counts as invalidation only and coalesces bursts', async () => {
+  it('applies fresh SSE immediately, ignores older SSE and does not refetch chart per event', async () => {
     vi.useFakeTimers()
-    getMetrics.mockResolvedValue({ current_metrics: { running_jobs: 0, queued_jobs: 0 } })
+    getMetrics.mockResolvedValue({
+      current_metrics: { running_jobs: 0, queued_jobs: 0 },
+      job_counts_epoch: 'server-a', job_counts_revision: 10,
+    })
     render(<App />)
     await act(async () => {})
     expect(screen.getByTestId('job-counts')).toHaveTextContent('0:0')
     const callbacks = useSSE.mock.lastCall![0]
     act(() => {
-      for (let i = 0; i < 20; i++) callbacks.onMetricsUpdate({ running_jobs: 9, queued_jobs: 7 })
+      callbacks.onMetricsUpdate({ running_jobs: 3, queued_jobs: 1, epoch: 'server-a', revision: 11 })
     })
-    expect(screen.getByTestId('job-counts')).toHaveTextContent('0:0')
+    expect(screen.getByTestId('job-counts')).toHaveTextContent('3:1')
+    act(() => {
+      for (let i = 0; i < 20; i++) callbacks.onMetricsUpdate({
+        running_jobs: 9, queued_jobs: 7, epoch: 'server-a', revision: 9,
+      })
+    })
+    expect(screen.getByTestId('job-counts')).toHaveTextContent('3:1')
     expect(getMetrics).toHaveBeenCalledTimes(1)
     await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
-    // The idle fallback and throttled SSE invalidation can coincide; neither
-    // may publish the obsolete event payload.
-    expect(getMetrics.mock.calls.length).toBeGreaterThanOrEqual(2)
-    expect(getMetrics.mock.calls.length).toBeLessThanOrEqual(3)
+    expect(getMetrics).toHaveBeenCalledTimes(2)
+    expect(screen.getByTestId('job-counts')).toHaveTextContent('3:1')
+    getMetrics.mockResolvedValue({
+      current_metrics: { running_jobs: 0, queued_jobs: 0 },
+      job_counts_epoch: 'server-a', job_counts_revision: 12,
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
     expect(screen.getByTestId('job-counts')).toHaveTextContent('0:0')
   })
 

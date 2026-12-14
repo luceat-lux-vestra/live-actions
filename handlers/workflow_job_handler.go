@@ -80,10 +80,18 @@ func (h *WorkflowJobHandler) HandleEvent(eventData []byte, sequence *models.Even
 		return nil
 	}
 
+	// Both lifecycle and attempt-only commits invalidate the native job list.
+	// Current-count publication is handled by the existing periodic sampler.
+	SendWorkflowUpdate(models.WorkflowUpdateEvent{
+		Type:      "job",
+		ID:        event.WorkflowJob.ID,
+		Action:    event.Action,
+		Status:    string(event.WorkflowJob.Status),
+		Timestamp: time.Now().Format(time.RFC3339),
+	})
+
 	if !result.LifecycleWrite {
 		logger.Logger.Debug("Enriched job attempt without changing lifecycle", zap.Int64("job_id", event.WorkflowJob.ID))
-		// A metadata-only commit changes the expanded job list, not metrics.
-		SendWorkflowUpdate(models.WorkflowUpdateEvent{Type: "job", ID: event.WorkflowJob.ID, Timestamp: time.Now().Format(time.RFC3339)})
 		return nil
 	}
 

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gateixeira/live-actions/internal/database"
+	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
 	"github.com/gateixeira/live-actions/pkg/metrics"
 	"go.uber.org/zap"
@@ -19,9 +20,10 @@ type MetricsUpdateService struct {
 	cancel   context.CancelFunc
 	done     chan struct{}
 	mutex    sync.RWMutex
+	publish  func(models.MetricsUpdateEvent)
 }
 
-func NewMetricsUpdateService(db database.DatabaseInterface, interval time.Duration, ctx context.Context) *MetricsUpdateService {
+func NewMetricsUpdateService(db database.DatabaseInterface, interval time.Duration, ctx context.Context, publish func(models.MetricsUpdateEvent)) *MetricsUpdateService {
 	ctx, cancel := context.WithCancel(ctx)
 
 	return &MetricsUpdateService{
@@ -31,6 +33,7 @@ func NewMetricsUpdateService(db database.DatabaseInterface, interval time.Durati
 		ctx:      ctx,
 		cancel:   cancel,
 		done:     make(chan struct{}),
+		publish:  publish,
 	}
 }
 
@@ -64,13 +67,21 @@ func (s *MetricsUpdateService) updateMetrics() {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	running, queued, err := s.db.GetCurrentJobCounts(s.ctx)
+	counts, err := s.db.ObserveJobCounts(s.ctx)
 	if err != nil {
 		logger.Logger.Error("Failed to get current job counts", zap.Error(err))
 		return
 	}
 
+	running, queued := counts.RunningJobs, counts.QueuedJobs
 	s.registry.UpdateCurrentJobCounts(running, queued)
+
+	// Reuse this existing 2s sample even if counts have not changed.
+	// A client may have missed the previous event or observed an intervening
+	// REST count, so periodic snapshots must not depend on a change detector.
+	if s.publish != nil {
+		s.publish(counts)
+	}
 
 	// Update per-label gauges
 	labelCounts, err := s.db.GetCurrentJobCountsByLabel(s.ctx)

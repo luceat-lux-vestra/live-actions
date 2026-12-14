@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"sync"
 	"time"
 
 	"github.com/gateixeira/live-actions/models"
@@ -27,6 +28,7 @@ type DatabaseInterface interface {
 	GetWorkflowJobByID(ctx context.Context, jobID int64) (models.WorkflowJob, error)
 	GetWorkflowJobsByRunID(ctx context.Context, runID int64) ([]models.WorkflowJob, error)
 	GetCurrentJobCounts(ctx context.Context) (int, int, error)
+	ObserveJobCounts(ctx context.Context) (models.MetricsUpdateEvent, error)
 
 	// Workflow Runs
 	AddOrUpdateRun(ctx context.Context, workflowRun models.WorkflowRun, eventTimestamp time.Time) (bool, error)
@@ -107,10 +109,12 @@ type DatabaseInterface interface {
 // run concurrently with the (single) writer instead of being serialized
 // behind it.
 type DBWrapper struct {
-	writeDB      *sql.DB
-	readDB       *sql.DB
-	checkOptions checkOptionsCache
-	checkSummary externalSummaryCache
+	writeDB            *sql.DB
+	readDB             *sql.DB
+	checkOptions       checkOptionsCache
+	checkSummary       externalSummaryCache
+	countObservationMu sync.Mutex
+	countRevision      int64
 }
 
 // NewDBWrapper creates a new DBWrapper instance backed by separate write and

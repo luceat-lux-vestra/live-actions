@@ -13,6 +13,7 @@ import { useThrottledLive } from './hooks/useThrottledLive'
 import { useQueuedRefresh } from './hooks/useQueuedRefresh'
 import { getMetrics, getRepositories, initCsrf } from './api/client'
 import type { MetricsResponse, Period } from './api/types'
+import { useLiveJobCounts } from './hooks/useLiveJobCounts'
 
 type Page = 'dashboard' | 'failures' | 'labels' | 'external-checks'
 
@@ -50,11 +51,9 @@ export default function App() {
   const [repoSearchOpen, setRepoSearchOpen] = useState(false)
   const [repoSearch, setRepoSearch] = useState('')
 
-  // SSE is an invalidation signal, never a competing current-count snapshot.
-  // Bound expensive chart reads to the existing 30s cadence; refresh the
-  // lightweight workflow list more frequently without pausing on hover.
-  const [metricsRefresh, bumpMetricsRefresh] = useThrottledLive(0)
-  const metricsRefreshTickRef = useRef(0)
+  // Counts use ordered SSE snapshots, with REST for reconciliation.
+  // Charts remain on the existing 30s REST cadence.
+  const { counts, currentEpoch, acceptSSE, acceptREST } = useLiveJobCounts()
   const [workflowRefresh, bumpWorkflowRefresh] = useThrottledLive(0, { intervalMs: 5_000 })
   const workflowRefreshTickRef = useRef(0)
   const [checkRefresh, bumpCheckRefresh] = useThrottledLive(0)
@@ -86,9 +85,11 @@ export default function App() {
   }, [ready, repoLoadAttempt])
 
   const loadMetrics = useCallback(async (signal: AbortSignal) => {
+    const epochAtStart = currentEpoch()
     try {
       const data = await getMetrics(period, signal)
       if (signal.aborted) return
+      acceptREST(data, epochAtStart)
       setMetricsSnapshot({ period, data })
       setMetricsFailed(false)
     } catch (err) {
@@ -96,13 +97,10 @@ export default function App() {
       console.error('Failed to load metrics', err)
       setMetricsFailed(true)
     }
-  }, [period])
+  }, [period, currentEpoch, acceptREST])
 
   const { connected } = useSSE({
-    onMetricsUpdate: () => {
-      metricsRefreshTickRef.current += 1
-      bumpMetricsRefresh(metricsRefreshTickRef.current)
-    },
+    onMetricsUpdate: acceptSSE,
     onExternalChecksUpdate: () => {
       checkRefreshTickRef.current += 1
       bumpCheckRefresh(checkRefreshTickRef.current)
@@ -121,13 +119,13 @@ export default function App() {
     },
   })
 
-  useQueuedRefresh(ready && activePage === 'dashboard', loadMetrics, metricsRefresh, connected, 0)
+  useQueuedRefresh(ready && activePage === 'dashboard', loadMetrics, 0, connected, 0)
 
   const metricsData = metricsSnapshot?.period === period ? metricsSnapshot.data : null
   // Job counts are global and independent of chart period. Other metrics
   // must not be presented as belonging to a newly selected period.
-  const running = metricsSnapshot?.data.current_metrics?.running_jobs ?? null
-  const queued = metricsSnapshot?.data.current_metrics?.queued_jobs ?? null
+  const running = counts?.running ?? null
+  const queued = counts?.queued ?? null
   const avgQueueTime = metricsData?.current_metrics?.avg_queue_time ?? null
   const avgRunTime = metricsData?.current_metrics?.avg_run_time ?? null
   const peakDemand = metricsData?.current_metrics?.peak_demand ?? null

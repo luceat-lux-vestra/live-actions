@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -557,6 +558,33 @@ func (db *DBWrapper) GetCurrentJobCounts(ctx context.Context) (int, int, error) 
 		return 0, 0, err
 	}
 	return running, queued, nil
+}
+
+// jobCountsEpoch identifies this server process, independent of its wall clock.
+// A restarted server has a new epoch and can safely restart its revision counter.
+var jobCountsEpoch = rand.Text()
+
+func JobCountsEpoch() string { return jobCountsEpoch }
+
+// ObserveJobCounts serializes only the current-count read, not analytics or
+// writes. Both REST and periodic SSE observations share this ordering, so a
+// delayed response cannot overwrite a later observation of the database.
+func (db *DBWrapper) ObserveJobCounts(ctx context.Context) (models.MetricsUpdateEvent, error) {
+	db.countObservationMu.Lock()
+	defer db.countObservationMu.Unlock()
+
+	running, queued, err := db.GetCurrentJobCounts(ctx)
+	if err != nil {
+		return models.MetricsUpdateEvent{}, err
+	}
+	db.countRevision++
+	return models.MetricsUpdateEvent{
+		RunningJobs: running,
+		QueuedJobs:  queued,
+		Timestamp:   time.Now().UTC().Format(time.RFC3339Nano),
+		Epoch:       JobCountsEpoch(),
+		Revision:    db.countRevision,
+	}, nil
 }
 
 // formatNullableTime formats a time.Time as RFC3339 string, returning nil for zero times

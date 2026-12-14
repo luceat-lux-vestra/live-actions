@@ -375,10 +375,11 @@ func TestGetCurrentMetrics_Success(t *testing.T) {
 
 	// Mock DB responses
 	mockDB.On("GetMetricsSummary", mock.Anything, mock.Anything).Return(map[string]float64{
-		"running_jobs":   5,
-		"queued_jobs":    3,
-		"avg_queue_time": 0,
-		"peak_demand":    0,
+		"running_jobs":        5,
+		"queued_jobs":         3,
+		"avg_queue_time":      0,
+		"peak_demand":         0,
+		"job_counts_revision": 42,
 	}, nil)
 	mockDB.On("GetMetricsHistory", mock.Anything, mock.Anything).Return([]models.MetricsSnapshot{}, nil)
 
@@ -400,6 +401,10 @@ func TestGetCurrentMetrics_Success(t *testing.T) {
 	currentMetrics := response["current_metrics"].(map[string]interface{})
 	assert.Equal(t, float64(5), currentMetrics["running_jobs"])
 	assert.Equal(t, float64(3), currentMetrics["queued_jobs"])
+	assert.NotContains(t, currentMetrics, "job_counts_revision")
+	assert.Equal(t, database.JobCountsEpoch(), response["job_counts_epoch"])
+	assert.Equal(t, float64(42), response["job_counts_revision"])
+	assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
 
 	mockDB.AssertExpectations(t)
 }

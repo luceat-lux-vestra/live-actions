@@ -268,8 +268,8 @@ func (h *SSEHandler) HandleSSE() gin.HandlerFunc {
 	}
 }
 
-// SendMetricsUpdate sends a metrics update event. Coalesced because under
-// load this is fired once per processed job event.
+// SendMetricsUpdate publishes the periodic ordered current-count observation.
+// Coalescing preserves the latest sample when publication overlaps a flush.
 func SendMetricsUpdate(update models.MetricsUpdateEvent) {
 	if sseHandler != nil {
 		sseHandler.SendEventCoalesced("metrics_update", update)

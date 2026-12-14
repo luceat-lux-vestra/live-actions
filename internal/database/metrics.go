@@ -59,17 +59,15 @@ func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) 
 		"peak_demand":    0,
 	}
 
-	// Current running and queued counts (live from workflow_jobs)
-	row := d.readDB.QueryRowContext(ctx, `SELECT
-		COALESCE(SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0)
-		FROM workflow_jobs`)
-	var running, queued float64
-	if err := row.Scan(&running, &queued); err != nil {
+	// Use the same ordered observation as the periodic SSE publisher.
+	counts, err := d.ObserveJobCounts(ctx)
+	if err != nil {
 		return result, fmt.Errorf("failed to get current job counts: %w", err)
 	}
-	result["running_jobs"] = running
-	result["queued_jobs"] = queued
+	result["running_jobs"] = float64(counts.RunningJobs)
+	result["queued_jobs"] = float64(counts.QueuedJobs)
+	// Internal metadata, extracted by the HTTP handler (not a metric).
+	result["job_counts_revision"] = float64(counts.Revision)
 
 	// workflow_jobs stores timestamps as RFC3339
 	jobsCutoff := time.Now().UTC().Add(-since).Format(time.RFC3339)
@@ -77,7 +75,7 @@ func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) 
 	// Average queue time: average seconds between created_at and started_at for
 	// jobs that started within the period.
 	var avgQueue float64
-	err := d.readDB.QueryRowContext(ctx, `SELECT COALESCE(AVG(
+	err = d.readDB.QueryRowContext(ctx, `SELECT COALESCE(AVG(
 		(julianday(started_at) - julianday(created_at)) * 86400
 	), 0) FROM workflow_jobs
 	WHERE started_at IS NOT NULL AND started_at >= ?`, jobsCutoff).Scan(&avgQueue)

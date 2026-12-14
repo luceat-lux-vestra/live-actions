@@ -84,6 +84,11 @@ func (m *MockDatabase) GetCurrentJobCounts(ctx context.Context) (int, int, error
 	return args.Int(0), args.Int(1), args.Error(2)
 }
 
+func (m *MockDatabase) ObserveJobCounts(ctx context.Context) (models.MetricsUpdateEvent, error) {
+	args := m.Called(ctx)
+	return args.Get(0).(models.MetricsUpdateEvent), args.Error(1)
+}
+
 func (m *MockDatabase) InsertMetricsSnapshot(ctx context.Context, running, queued int) error {
 	args := m.Called(ctx, running, queued)
 	return args.Error(0)

@@ -270,8 +270,12 @@ func (h *APIHandler) GetCurrentMetrics() gin.HandlerFunc {
 			queuedValues[i] = []interface{}{s.Timestamp, fmt.Sprintf("%d", s.Queued)}
 		}
 
+		revision := int64(summary["job_counts_revision"])
+		delete(summary, "job_counts_revision")
 		response := &models.MetricsResponse{
-			CurrentMetrics: summary,
+			JobCountsEpoch:    database.JobCountsEpoch(),
+			JobCountsRevision: revision,
+			CurrentMetrics:    summary,
 		}
 		response.TimeSeries.RunningJobs = models.TimeSeriesData{
 			Status: "success",
@@ -294,6 +298,7 @@ func (h *APIHandler) GetCurrentMetrics() gin.HandlerFunc {
 			},
 		}
 
+		c.Header("Cache-Control", "no-store")
 		c.JSON(http.StatusOK, response)
 	}
 }
