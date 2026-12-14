@@ -156,4 +156,3 @@ func (m *MockDatabase) CompleteReconciledRun(ctx context.Context, candidate RunR
 	args := m.Called(ctx, candidate, run)
 	return args.Bool(0), args.Error(1)
 }
-
