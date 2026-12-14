@@ -65,6 +65,8 @@ type Repository struct {
 type MetricsUpdateEvent struct {
 	RunningJobs int    `json:"running_jobs"`
 	QueuedJobs  int    `json:"queued_jobs"`
+	RunningRuns int    `json:"running_runs"`
+	QueuedRuns  int    `json:"queued_runs"`
 	Timestamp   string `json:"timestamp"`
 	Epoch       string `json:"epoch,omitempty"`
 	Revision    int64  `json:"revision,omitempty"`

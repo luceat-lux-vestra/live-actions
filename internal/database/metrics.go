@@ -66,6 +66,8 @@ func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) 
 	}
 	result["running_jobs"] = float64(counts.RunningJobs)
 	result["queued_jobs"] = float64(counts.QueuedJobs)
+	result["running_runs"] = float64(counts.RunningRuns)
+	result["queued_runs"] = float64(counts.QueuedRuns)
 
 	// workflow_jobs stores timestamps as RFC3339
 	jobsCutoff := time.Now().UTC().Add(-since).Format(time.RFC3339)
@@ -77,9 +79,10 @@ func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) 
 		(julianday(started_at) - julianday(created_at)) * 86400
 	), 0) FROM workflow_jobs
 	WHERE started_at IS NOT NULL AND started_at >= ?`, jobsCutoff).Scan(&avgQueue)
-	if err == nil {
-		result["avg_queue_time"] = avgQueue
+	if err != nil {
+		return result, models.MetricsUpdateEvent{}, fmt.Errorf("failed to get avg queue time: %w", err)
 	}
+	result["avg_queue_time"] = avgQueue
 
 	// Average run time: average seconds between started_at and completed_at for
 	// jobs that completed within the period.
@@ -88,9 +91,10 @@ func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) 
 		(julianday(completed_at) - julianday(started_at)) * 86400
 	), 0) FROM workflow_jobs
 	WHERE completed_at IS NOT NULL AND started_at IS NOT NULL AND completed_at >= ?`, jobsCutoff).Scan(&avgRun)
-	if err == nil {
-		result["avg_run_time"] = avgRun
+	if err != nil {
+		return result, models.MetricsUpdateEvent{}, fmt.Errorf("failed to get avg run time: %w", err)
 	}
+	result["avg_run_time"] = avgRun
 
 	// metrics_snapshots stores timestamps as datetime (no T, no Z)
 	snapshotsCutoff := time.Now().UTC().Add(-since).Format("2006-01-02 15:04:05")
@@ -99,9 +103,10 @@ func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) 
 	var peak float64
 	err = d.readDB.QueryRowContext(ctx, `SELECT COALESCE(MAX(running_jobs + queued_jobs), 0)
 		FROM metrics_snapshots WHERE timestamp >= ?`, snapshotsCutoff).Scan(&peak)
-	if err == nil {
-		result["peak_demand"] = peak
+	if err != nil {
+		return result, models.MetricsUpdateEvent{}, fmt.Errorf("failed to get peak demand: %w", err)
 	}
+	result["peak_demand"] = peak
 
 	return result, counts, nil
 }

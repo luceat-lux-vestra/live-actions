@@ -109,12 +109,13 @@ type DatabaseInterface interface {
 // run concurrently with the (single) writer instead of being serialized
 // behind it.
 type DBWrapper struct {
-	writeDB            *sql.DB
-	readDB             *sql.DB
-	checkOptions       checkOptionsCache
-	checkSummary       externalSummaryCache
-	countObservationMu sync.Mutex
-	countRevision      int64
+	writeDB              *sql.DB
+	readDB               *sql.DB
+	checkOptions         checkOptionsCache
+	checkSummary         externalSummaryCache
+	countObservationOnce sync.Once
+	countObservationGate chan struct{}
+	countRevision        int64
 }
 
 // NewDBWrapper creates a new DBWrapper instance backed by separate write and

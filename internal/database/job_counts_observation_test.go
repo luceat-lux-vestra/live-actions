@@ -36,3 +36,77 @@ func TestJobCountsObservationOrdersRESTAndSSE(t *testing.T) {
 	require.Zero(t, last.RunningJobs)
 	require.Zero(t, last.QueuedJobs)
 }
+
+func TestObservationRunCountsMatchGlobalFilters(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now()
+	for i, status := range []models.JobStatus{models.JobStatusInProgress, models.JobStatusRequested, models.JobStatusCompleted, models.JobStatusRequested} {
+		run := newRun(int64(i+1), status)
+		run.RunAttempt = 2
+		_, err := db.AddOrUpdateRun(ctx, run, now)
+		require.NoError(t, err)
+	}
+	for i, spec := range []struct {
+		runID   int64
+		attempt int64
+		status  models.JobStatus
+	}{
+		{1, 2, models.JobStatusInProgress},
+		{1, 2, models.JobStatusInProgress},
+		{1, 2, models.JobStatusQueued},
+		{1, 2, models.JobStatusQueued},
+		{2, 0, models.JobStatusQueued},
+		{3, 1, models.JobStatusQueued},
+	} {
+		job := newJob(int64(i+1), spec.status)
+		job.RunID = spec.runID
+		job.RunAttempt = spec.attempt
+		_, err := db.AddOrUpdateJob(ctx, job, now)
+		require.NoError(t, err)
+	}
+	counts, err := db.ObserveJobCounts(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 2, counts.RunningJobs)
+	require.Equal(t, 4, counts.QueuedJobs)
+	require.Equal(t, 1, counts.RunningRuns)
+	require.Equal(t, 2, counts.QueuedRuns)
+	for _, spec := range []struct {
+		status models.JobStatus
+		count  int
+	}{
+		{models.JobStatusInProgress, counts.RunningRuns},
+		{models.JobStatusQueued, counts.QueuedRuns},
+	} {
+		_, total, err := db.GetWorkflowRunsPaginated(ctx, 1, 10, "", string(spec.status))
+		require.NoError(t, err)
+		require.Equal(t, spec.count, total)
+	}
+	summary, observed, err := db.GetMetricsSummary(ctx, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, float64(counts.RunningRuns), summary["running_runs"])
+	require.Equal(t, float64(counts.QueuedRuns), summary["queued_runs"])
+	require.Greater(t, observed.Revision, counts.Revision)
+}
+
+func TestObservationGateHonorsCancellation(t *testing.T) {
+	db := newTestDB(t).(*DBWrapper)
+	_, err := db.ObserveJobCounts(context.Background())
+	require.NoError(t, err)
+	db.countObservationGate <- struct{}{}
+	defer func() { <-db.countObservationGate }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := db.ObserveJobCounts(ctx)
+		done <- err
+	}()
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("canceled observation did not return while gate was occupied")
+	}
+}

@@ -264,6 +264,10 @@ func (db *DBWrapper) AddOrUpdateRun(ctx context.Context, workflowRun models.Work
 	return true, nil
 }
 
+// runHasJobStatus matches the existing job-level workflow filters. Keep
+// summary counts and filtered runs on the same attempt-aware predicate.
+const runHasJobStatus = "EXISTS (SELECT 1 FROM workflow_jobs WHERE workflow_jobs.run_id = workflow_runs.id AND workflow_jobs.status = ? AND (workflow_jobs.run_attempt = 0 OR workflow_jobs.run_attempt >= workflow_runs.run_attempt))"
+
 // GetWorkflowRunsPaginated retrieves workflow runs with pagination support.
 // If repo is non-empty, results are filtered to that repository.
 // If status is non-empty, results are filtered to that status/conclusion.
@@ -278,15 +282,15 @@ func (db *DBWrapper) GetWorkflowRunsPaginated(ctx context.Context, page int, lim
 	}
 	if status != "" {
 		switch status {
-		case "requested", "in_progress", "completed":
+		case string(models.JobStatusRequested), string(models.JobStatusInProgress), string(models.JobStatusCompleted):
 			where += " AND status = ?"
 			args = append(args, status)
 		case "success", "failure", "cancelled", "action_required":
 			where += " AND conclusion = ?"
 			args = append(args, status)
-		case "queued", "stale":
+		case string(models.JobStatusQueued), string(models.JobStatusStale):
 			// Job-level statuses: find runs that have at least one job with this status
-			where += " AND EXISTS (SELECT 1 FROM workflow_jobs WHERE workflow_jobs.run_id = workflow_runs.id AND workflow_jobs.status = ? AND (workflow_jobs.run_attempt = 0 OR workflow_jobs.run_attempt >= workflow_runs.run_attempt))"
+			where += " AND " + runHasJobStatus
 			args = append(args, status)
 		}
 	}
@@ -546,14 +550,18 @@ func (db *DBWrapper) CleanupStaleJobs(ctx context.Context, threshold time.Durati
 	return affected, nil
 }
 
+// currentJobCountsProjection preserves the global job-count semantics used
+// for gauges and history. Both count readers use the same bound statuses.
+const currentJobCountsProjection = `
+	COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0),
+	COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0)`
+
 func (db *DBWrapper) GetCurrentJobCounts(ctx context.Context) (int, int, error) {
 	var running, queued int
-	err := db.readDB.QueryRowContext(ctx, `
-		SELECT 
-			COALESCE(SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0)
-		FROM workflow_jobs
-	`).Scan(&running, &queued)
+	err := db.readDB.QueryRowContext(ctx,
+		"SELECT "+currentJobCountsProjection+" FROM workflow_jobs",
+		models.JobStatusInProgress, models.JobStatusQueued,
+	).Scan(&running, &queued)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -568,21 +576,38 @@ var jobCountsEpoch = rand.Text()
 // writes. Both REST and periodic SSE observations share this ordering, so a
 // delayed response cannot overwrite a later observation of the database.
 func (db *DBWrapper) ObserveJobCounts(ctx context.Context) (models.MetricsUpdateEvent, error) {
-	db.countObservationMu.Lock()
-	defer db.countObservationMu.Unlock()
+	db.countObservationOnce.Do(func() {
+		db.countObservationGate = make(chan struct{}, 1)
+	})
+	select {
+	case <-ctx.Done():
+		return models.MetricsUpdateEvent{}, ctx.Err()
+	case db.countObservationGate <- struct{}{}:
+	}
+	defer func() { <-db.countObservationGate }()
+	if err := ctx.Err(); err != nil {
+		return models.MetricsUpdateEvent{}, err
+	}
 
-	running, queued, err := db.GetCurrentJobCounts(ctx)
+	// A single SQLite statement observes all four counts in one snapshot.
+	// Run counts match the global list filters, not the number of job rows.
+	var counts models.MetricsUpdateEvent
+	err := db.readDB.QueryRowContext(ctx,
+		"SELECT "+currentJobCountsProjection+
+			", (SELECT COUNT(*) FROM workflow_runs WHERE status = ?)"+
+			", (SELECT COUNT(*) FROM workflow_runs WHERE "+runHasJobStatus+")"+
+			" FROM workflow_jobs",
+		models.JobStatusInProgress, models.JobStatusQueued,
+		models.JobStatusInProgress, models.JobStatusQueued,
+	).Scan(&counts.RunningJobs, &counts.QueuedJobs, &counts.RunningRuns, &counts.QueuedRuns)
 	if err != nil {
 		return models.MetricsUpdateEvent{}, err
 	}
 	db.countRevision++
-	return models.MetricsUpdateEvent{
-		RunningJobs: running,
-		QueuedJobs:  queued,
-		Timestamp:   time.Now().UTC().Format(time.RFC3339Nano),
-		Epoch:       jobCountsEpoch,
-		Revision:    db.countRevision,
-	}, nil
+	counts.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
+	counts.Epoch = jobCountsEpoch
+	counts.Revision = db.countRevision
+	return counts, nil
 }
 
 // formatNullableTime formats a time.Time as RFC3339 string, returning nil for zero times
