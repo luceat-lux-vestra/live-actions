@@ -176,4 +176,41 @@ describe('ordered live job counts', () => {
     act(() => result.current.acceptREST(legacy, initial))
     expect(result.current.counts?.running).toBe(0)
   })
+
+  it('preserves a newer provisional revision when the first stream confirms the same epoch', () => {
+    const { result } = renderHook(useLiveJobCounts)
+    const initial = result.current.captureRESTContext()
+    act(() => result.current.beginStream())
+    act(() => result.current.acceptREST(rest('a', 12, 2, 1), initial))
+    expect(result.current.captureRESTContext().observation).toBeNull()
+    act(() => result.current.acceptSSE(sse('a', 11, 1)))
+    expect(result.current.counts).toMatchObject({ running: 2, queued: 1 })
+    expect(result.current.captureRESTContext().observation?.revision).toBe(12)
+    act(() => result.current.acceptSSE(sse('a', 13, 0)))
+    expect(result.current.counts?.running).toBe(0)
+  })
+
+  it('preserves a newer provisional revision when current-generation REST confirms the same epoch', () => {
+    const { result } = renderHook(useLiveJobCounts)
+    const initial = result.current.captureRESTContext()
+    act(() => result.current.beginStream())
+    act(() => result.current.acceptREST(rest('a', 12, 2), initial))
+    act(() => result.current.acceptREST(rest('a', 11, 1), result.current.captureRESTContext()))
+    expect(result.current.counts?.running).toBe(2)
+    act(() => result.current.acceptSSE(sse('a', 13, 0)))
+    expect(result.current.counts?.running).toBe(0)
+  })
+
+  it('clears the provisional observation when legacy REST is confirmed', () => {
+    const { result } = renderHook(useLiveJobCounts)
+    const initial = result.current.captureRESTContext()
+    act(() => result.current.beginStream())
+    act(() => result.current.acceptREST(rest('a', 12, 2), initial))
+    const legacy = { ...rest('a', 1, 0), job_counts_epoch: undefined, job_counts_revision: undefined }
+    act(() => result.current.acceptREST(legacy, result.current.captureRESTContext()))
+    expect(result.current.counts?.running).toBe(0)
+    act(() => result.current.beginStream())
+    act(() => result.current.acceptSSE(sse('a', 13, 3)))
+    expect(result.current.counts?.running).toBe(3)
+  })
 })

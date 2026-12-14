@@ -46,6 +46,9 @@ export function useLiveJobCounts() {
   const [counts, setCounts] = useState<Counts | null>(null)
   const latest = useRef<Observation | null>(null)
   const pending = useRef<Observation | null>(null)
+  // A provisional display has no authority to select the server epoch.
+  // Retain its revision only to prevent regression within that epoch.
+  const provisional = useRef<{ observation: Observation | null } | null>(null)
   const legacyMode = useRef(false)
   const streamStart = useRef<{ observation: Observation | null } | null>(null)
   const streamGeneration = useRef(0)
@@ -71,9 +74,12 @@ export function useLiveJobCounts() {
   }, [])
 
   const publish = useCallback((next: Observation) => {
-    latest.current = next
+    const seed = provisional.current?.observation
+    const accepted = seed?.epoch === next.epoch && seed.revision > next.revision ? seed : next
+    provisional.current = null
+    latest.current = accepted
     legacyMode.current = false
-    display(next)
+    display(accepted)
   }, [display])
 
   const acceptSSE = useCallback((data: MetricsUpdateEvent) => {
@@ -112,12 +118,15 @@ export function useLiveJobCounts() {
           data.job_counts_epoch === previous.epoch &&
           validRevision(data.job_counts_revision) && data.job_counts_revision > previous.revision) {
         publish({ ...values, epoch: previous.epoch, revision: data.job_counts_revision })
-      } else if ((data.job_counts_epoch === undefined && data.job_counts_revision === undefined) ||
-          (validEpoch(data.job_counts_epoch) && validRevision(data.job_counts_revision))) {
-        // Seed an otherwise blank card, including on a legacy server that
-        // cannot emit ordered counts. This is display-only: no epoch,
-        // legacy-mode or stream-opening authority is granted.
-        setCounts(current => current ?? values)
+      } else if (!previous && !legacyMode.current && !provisional.current) {
+        // Seed blank cards without establishing an authoritative epoch.
+        // If versioned, remember the revision for same-epoch ordering.
+        if (validEpoch(data.job_counts_epoch) && validRevision(data.job_counts_revision)) {
+          provisional.current = { observation: { ...values, epoch: data.job_counts_epoch, revision: data.job_counts_revision } }
+        } else if (data.job_counts_epoch === undefined && data.job_counts_revision === undefined) {
+          provisional.current = { observation: null }
+        }
+        if (provisional.current) display(values)
       }
       return
     }
@@ -128,6 +137,7 @@ export function useLiveJobCounts() {
       if (data.job_counts_epoch !== undefined || data.job_counts_revision !== undefined || previous !== observationAtStart) return
       latest.current = null
       pending.current = null
+      provisional.current = null
       // A delayed first count on the old stream must not undo rollback.
       // Only a subsequently opened stream may establish a versioned epoch.
       streamStart.current = null
