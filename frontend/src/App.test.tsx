@@ -1,20 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import App from './App'
 
-const { getRepositories, getMetrics, initCsrf } = vi.hoisted(() => ({
+const { getRepositories, getMetrics, initCsrf, useSSE } = vi.hoisted(() => ({
   getRepositories: vi.fn(),
   getMetrics: vi.fn(),
   initCsrf: vi.fn(),
+  useSSE: vi.fn(),
 }))
 
 vi.mock('./api/client', () => ({ getRepositories, getMetrics, initCsrf }))
-vi.mock('./hooks/useSSE', () => ({ useSSE: () => ({ connected: false }) }))
-vi.mock('./hooks/useThrottledLive', () => ({ useThrottledLive: () => [0, vi.fn()] }))
-vi.mock('./hooks/usePausableLive', () => ({ usePausableLive: () => [null, vi.fn()] }))
+vi.mock('./hooks/useSSE', () => ({ useSSE }))
 vi.mock('./components/Sidebar', () => ({ Sidebar: () => null }))
-vi.mock('./components/MetricsCards', () => ({ MetricsCards: () => null }))
-vi.mock('./components/DemandChart', () => ({ DemandChart: () => null }))
+vi.mock('./components/MetricsCards', () => ({
+  MetricsCards: ({ running, queued }: { running: number | null; queued: number | null }) =>
+    <span data-testid="job-counts">{running}:{queued}</span>,
+}))
+vi.mock('./components/DemandChart', () => ({
+  DemandChart: ({ onPeriodChange }: { onPeriodChange: (period: 'hour') => void }) =>
+    <button onClick={() => onPeriodChange('hour')}>Hour</button>,
+}))
 vi.mock('./components/WorkflowTable', () => ({ WorkflowTable: () => null }))
 vi.mock('./components/FailureAnalytics', () => ({ FailureAnalytics: () => null }))
 vi.mock('./components/LabelDemand', () => ({ LabelDemand: () => null }))
@@ -33,6 +38,7 @@ function deferred<T>() {
 describe('repository picker', () => {
   beforeEach(() => {
     initCsrf.mockResolvedValue(undefined)
+    useSSE.mockReturnValue({ connected: false })
     getMetrics.mockResolvedValue({})
   })
 
@@ -90,5 +96,53 @@ describe('repository picker', () => {
     expect(screen.getByText('No repositories match “missing”.')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Clear search' }))
     expect(screen.getByRole('button', { name: 'owner/Autopilot' })).toBeInTheDocument()
+  })
+})
+
+describe('native metrics refresh', () => {
+  beforeEach(() => {
+    initCsrf.mockResolvedValue(undefined)
+    getRepositories.mockResolvedValue({ repositories: [] })
+    useSSE.mockReturnValue({ connected: true })
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+    vi.resetAllMocks()
+  })
+
+  it('treats stale SSE counts as invalidation only and coalesces bursts', async () => {
+    vi.useFakeTimers()
+    getMetrics.mockResolvedValue({ current_metrics: { running_jobs: 0, queued_jobs: 0 } })
+    render(<App />)
+    await act(async () => {})
+    expect(screen.getByTestId('job-counts')).toHaveTextContent('0:0')
+    const callbacks = useSSE.mock.lastCall![0]
+    act(() => {
+      for (let i = 0; i < 20; i++) callbacks.onMetricsUpdate({ running_jobs: 9, queued_jobs: 7 })
+    })
+    expect(screen.getByTestId('job-counts')).toHaveTextContent('0:0')
+    expect(getMetrics).toHaveBeenCalledTimes(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+    // The idle fallback and throttled SSE invalidation can coincide; neither
+    // may publish the obsolete event payload.
+    expect(getMetrics.mock.calls.length).toBeLessThanOrEqual(3)
+    expect(screen.getByTestId('job-counts')).toHaveTextContent('0:0')
+  })
+
+  it('cancels the old period and ignores its late result', async () => {
+    const old = deferred<{ current_metrics: { running_jobs: number; queued_jobs: number } }>()
+    getMetrics.mockReturnValueOnce(old.promise)
+      .mockResolvedValue({ current_metrics: { running_jobs: 2, queued_jobs: 0 } })
+    render(<App />)
+    await waitFor(() => expect(getMetrics).toHaveBeenCalledTimes(1))
+    const oldSignal = getMetrics.mock.calls[0][1] as AbortSignal
+    fireEvent.click(screen.getByRole('button', { name: 'Hour' }))
+    await waitFor(() => expect(screen.getByTestId('job-counts')).toHaveTextContent('2:0'))
+    expect(oldSignal.aborted).toBe(true)
+    await act(async () => { old.resolve({ current_metrics: { running_jobs: 8, queued_jobs: 9 } }) })
+    expect(screen.getByTestId('job-counts')).toHaveTextContent('2:0')
+    expect(getMetrics).toHaveBeenCalledTimes(2)
   })
 })

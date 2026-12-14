@@ -3,21 +3,21 @@ import { formatSeconds } from '../utils/format'
 import { Activity, Clock, Timer, TrendingUp, Layers } from 'lucide-react'
 
 interface Props {
-  running: number
-  queued: number
-  avgQueueTime: number
-  avgRunTime: number
-  peakDemand: number
+  running: number | null
+  queued: number | null
+  avgQueueTime: number | null
+  avgRunTime: number | null
+  peakDemand: number | null
 }
 
 export function MetricsCards({ running, queued, avgQueueTime, avgRunTime, peakDemand }: Props) {
   return (
     <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5 mb-6">
-      <MetricCard icon={Activity} label="Running" value={running} accent="emerald" />
-      <MetricCard icon={Layers} label="Queued" value={queued} accent={queued > 0 ? 'amber' : 'default'} />
-      <MetricCard icon={Clock} label="Avg Queue" value={formatSeconds(avgQueueTime)} />
-      <MetricCard icon={Timer} label="Avg Runtime" value={formatSeconds(avgRunTime)} />
-      <MetricCard icon={TrendingUp} label="Peak Demand" value={peakDemand} />
+      <MetricCard icon={Activity} label="Running Jobs" value={running ?? '—'} accent="emerald" />
+      <MetricCard icon={Layers} label="Queued Jobs" value={queued ?? '—'} accent={(queued ?? 0) > 0 ? 'amber' : 'default'} />
+      <MetricCard icon={Clock} label="Avg Queue" value={avgQueueTime === null ? '—' : formatSeconds(avgQueueTime)} />
+      <MetricCard icon={Timer} label="Avg Runtime" value={avgRunTime === null ? '—' : formatSeconds(avgRunTime)} />
+      <MetricCard icon={TrendingUp} label="Peak Demand" value={peakDemand ?? '—'} />
     </div>
   )
 }

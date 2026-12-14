@@ -10,7 +10,7 @@ import { Sidebar } from './components/Sidebar'
 import { ExternalChecks } from './components/ExternalChecks'
 import { useSSE } from './hooks/useSSE'
 import { useThrottledLive } from './hooks/useThrottledLive'
-import { usePausableLive } from './hooks/usePausableLive'
+import { useQueuedRefresh } from './hooks/useQueuedRefresh'
 import { getMetrics, getRepositories, initCsrf } from './api/client'
 import type { MetricsResponse, Period } from './api/types'
 
@@ -39,7 +39,8 @@ export default function App() {
   const [activePage, setActivePage] = useState<Page>('dashboard')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [period, setPeriod] = useState<Period>('day')
-  const [metricsData, setMetricsData] = useState<MetricsResponse | null>(null)
+  const [metricsSnapshot, setMetricsSnapshot] = useState<{ period: Period; data: MetricsResponse } | null>(null)
+  const [metricsFailed, setMetricsFailed] = useState(false)
   const [ready, setReady] = useState(false)
   const [selectedRepo, setSelectedRepo] = useState('')
   const [selectedStatus, setSelectedStatus] = useState('')
@@ -49,31 +50,12 @@ export default function App() {
   const [repoSearchOpen, setRepoSearchOpen] = useState(false)
   const [repoSearch, setRepoSearch] = useState('')
 
-  // Pause UI updates while the user is interacting with the dashboard
-  // content (hovering, focusing inputs, expanding rows, etc.). Updates
-  // continue to be captured in the background; they are committed when
-  // interaction ends or on the next 30s tick.
-  const [interacting, setInteracting] = useState(false)
-
-  // Refresh model:
-  //   - SSE is the single source of truth for the live `running`/`queued`
-  //     counters; updates land on the cards as soon as they arrive (paused
-  //     while the user is interacting with the table to avoid jitter).
-  //   - The 30s REST poll only refreshes the chart history and the
-  //     aggregate metrics (avg_queue_time / avg_run_time / peak_demand). Its
-  //     `current_metrics.running_jobs/queued_jobs` is used solely as the
-  //     initial seed before the first SSE event arrives.
-  //   - WorkflowTable refetches on workflow_update, but throttled to 30s so
-  //     a burst of events does not trigger a refetch storm.
-  const [liveRunning, setLiveRunningLatest] = usePausableLive<number | null>(null, {
-    paused: interacting,
-  })
-  const [liveQueued, setLiveQueuedLatest] = usePausableLive<number | null>(null, {
-    paused: interacting,
-  })
-  const [workflowRefresh, bumpWorkflowRefresh] = useThrottledLive<number>(0, {
-    paused: interacting,
-  })
+  // SSE is an invalidation signal, never a competing current-count snapshot.
+  // Bound expensive chart reads to the existing 30s cadence; refresh the
+  // lightweight workflow list more frequently without pausing on hover.
+  const [metricsRefresh, bumpMetricsRefresh] = useThrottledLive(0)
+  const metricsRefreshTickRef = useRef(0)
+  const [workflowRefresh, bumpWorkflowRefresh] = useThrottledLive(0, { intervalMs: 5_000 })
   const workflowRefreshTickRef = useRef(0)
   const [checkRefresh, bumpCheckRefresh] = useThrottledLive(0)
   const checkRefreshTickRef = useRef(0)
@@ -103,26 +85,23 @@ export default function App() {
     return () => { cancelled = true }
   }, [ready, repoLoadAttempt])
 
-  const loadMetrics = useCallback(
-    (p: Period) => {
-      getMetrics(p)
-        .then(setMetricsData)
-        .catch((err) => console.error('Failed to load metrics', err))
-    },
-    [],
-  )
-
-  useEffect(() => {
-    if (!ready) return
-    loadMetrics(period)
-    const interval = setInterval(() => loadMetrics(period), 30_000)
-    return () => clearInterval(interval)
-  }, [period, loadMetrics, ready])
+  const loadMetrics = useCallback(async (signal: AbortSignal) => {
+    try {
+      const data = await getMetrics(period, signal)
+      if (signal.aborted) return
+      setMetricsSnapshot({ period, data })
+      setMetricsFailed(false)
+    } catch (err) {
+      if (signal.aborted) return
+      console.error('Failed to load metrics', err)
+      setMetricsFailed(true)
+    }
+  }, [period])
 
   const { connected } = useSSE({
-    onMetricsUpdate: (data) => {
-      setLiveRunningLatest(data.running_jobs)
-      setLiveQueuedLatest(data.queued_jobs)
+    onMetricsUpdate: () => {
+      metricsRefreshTickRef.current += 1
+      bumpMetricsRefresh(metricsRefreshTickRef.current)
     },
     onExternalChecksUpdate: () => {
       checkRefreshTickRef.current += 1
@@ -142,11 +121,16 @@ export default function App() {
     },
   })
 
-  const running = liveRunning ?? metricsData?.current_metrics?.running_jobs ?? 0
-  const queued = liveQueued ?? metricsData?.current_metrics?.queued_jobs ?? 0
-  const avgQueueTime = metricsData?.current_metrics?.avg_queue_time ?? 0
-  const avgRunTime = metricsData?.current_metrics?.avg_run_time ?? 0
-  const peakDemand = metricsData?.current_metrics?.peak_demand ?? 0
+  useQueuedRefresh(ready && activePage === 'dashboard', loadMetrics, metricsRefresh, connected, 0)
+
+  const metricsData = metricsSnapshot?.period === period ? metricsSnapshot.data : null
+  // Job counts are global and independent of chart period. Other metrics
+  // must not be presented as belonging to a newly selected period.
+  const running = metricsSnapshot?.data.current_metrics?.running_jobs ?? null
+  const queued = metricsSnapshot?.data.current_metrics?.queued_jobs ?? null
+  const avgQueueTime = metricsData?.current_metrics?.avg_queue_time ?? null
+  const avgRunTime = metricsData?.current_metrics?.avg_run_time ?? null
+  const peakDemand = metricsData?.current_metrics?.peak_demand ?? null
 
   const filteredRepos = useMemo(() => {
     if (!repoSearch) return repos
@@ -293,33 +277,20 @@ export default function App() {
                 avgRunTime={avgRunTime}
                 peakDemand={peakDemand}
               />
-              <DemandChart
-                data={metricsData}
-                period={period}
-                onPeriodChange={(p) => {
-                  setPeriod(p)
-                  loadMetrics(p)
-                }}
+              {metricsFailed && (
+                <p className="text-xs text-amber-400" role="status">
+                  Metrics refresh failed. Showing last available values; retrying automatically.
+                </p>
+              )}
+              <DemandChart data={metricsData} period={period} onPeriodChange={setPeriod} />
+              <WorkflowTable
+                key={`${selectedRepo}:${selectedStatus}`}
+                ready={ready}
+                refreshSignal={workflowRefresh}
+                connected={connected}
+                repo={selectedRepo}
+                status={selectedStatus}
               />
-              <div
-                onMouseEnter={() => setInteracting(true)}
-                onMouseLeave={() => setInteracting(false)}
-                onFocusCapture={() => setInteracting(true)}
-                onBlurCapture={(e) => {
-                  // Only un-pause when focus leaves the table region entirely.
-                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                    setInteracting(false)
-                  }
-                }}
-              >
-                <WorkflowTable
-                  key={`${selectedRepo}:${selectedStatus}`}
-                  ready={ready}
-                  refreshSignal={workflowRefresh}
-                  repo={selectedRepo}
-                  status={selectedStatus}
-                />
-              </div>
             </div>
           )}
 

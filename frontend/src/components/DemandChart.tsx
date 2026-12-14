@@ -117,7 +117,7 @@ export function DemandChart({ data, period, onPeriodChange }: Props) {
               <Area
                 type="monotone"
                 dataKey="running"
-                name="Running"
+                name="Running Jobs"
                 stroke="#34d399"
                 strokeWidth={2}
                 fill="url(#gradRunning)"
@@ -126,7 +126,7 @@ export function DemandChart({ data, period, onPeriodChange }: Props) {
               <Area
                 type="monotone"
                 dataKey="queued"
-                name="Queued"
+                name="Queued Jobs"
                 stroke="#fbbf24"
                 strokeWidth={2}
                 fill="url(#gradQueued)"
@@ -142,11 +142,11 @@ export function DemandChart({ data, period, onPeriodChange }: Props) {
         <div className="mt-3 flex items-center justify-center gap-6 text-xs text-gray-400">
           <span className="flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-emerald-400" />
-            Running
+            Running Jobs
           </span>
           <span className="flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-amber-400" />
-            Queued
+            Queued Jobs
           </span>
         </div>
       )}

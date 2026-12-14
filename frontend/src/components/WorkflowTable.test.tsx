@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { WorkflowTable } from './WorkflowTable'
 
 const { getWorkflowRuns, getWorkflowJobs } = vi.hoisted(() => ({
@@ -31,5 +31,97 @@ describe('Workflow duration', () => {
     }
     const known = await screen.findByRole('link', { name: '#3' })
     expect(within(known.closest('tr')!).getAllByRole('cell')[6]).toHaveTextContent('2m 0s')
+  })
+})
+
+describe('native workflow background refresh', () => {
+  const run = {
+    id: 1, name: 'Build', status: 'in_progress', conclusion: '',
+    html_url: 'https://github.com/owner/repo/actions/runs/1',
+    display_title: 'Build', repository_name: 'owner/repo',
+    created_at: '2026-12-14T00:00:00Z', run_started_at: '2026-12-14T00:00:00Z',
+    updated_at: '2026-12-14T00:00:00Z', run_attempt: 1,
+  }
+  const job = {
+    id: 10, name: 'Unit tests', status: 'in_progress', labels: ['ubuntu-latest'],
+    html_url: '', conclusion: '', run_id: 1, run_attempt: 1,
+    created_at: run.created_at, started_at: run.run_started_at, completed_at: '',
+  }
+  const response = (runs = [run], totalPages = 2) => ({
+    workflow_runs: runs, pagination: { total_count: runs.length, total_pages: totalPages },
+  })
+  function deferred<T>() {
+    let resolve!: (value: T) => void
+    let reject!: (reason: unknown) => void
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+    return { promise, resolve, reject }
+  }
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    vi.resetAllMocks()
+    vi.useRealTimers()
+  })
+
+  it('preserves the page, row identity and expanded jobs during refresh and transient failure', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const nextRuns = deferred<ReturnType<typeof response>>()
+    const nextJobs = deferred<{ workflow_jobs: typeof job[] }>()
+    getWorkflowRuns.mockResolvedValueOnce(response([{ ...run, id: 2 }]))
+      .mockResolvedValueOnce(response())
+      .mockReturnValueOnce(nextRuns.promise)
+      .mockRejectedValueOnce(new Error('offline'))
+    getWorkflowJobs.mockResolvedValueOnce({ workflow_jobs: [job] })
+      .mockReturnValueOnce(nextJobs.promise)
+      .mockRejectedValueOnce(new Error('offline'))
+    const { rerender } = render(<WorkflowTable ready refreshSignal={0} repo="" status="" />)
+    await screen.findByRole('link', { name: '#2' })
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    const row = (await screen.findByRole('link', { name: '#1' })).closest('tr')!
+    fireEvent.click(row)
+    await screen.findByText('Unit tests')
+    rerender(<WorkflowTable ready refreshSignal={1} repo="" status="" />)
+    await waitFor(() => expect(getWorkflowRuns).toHaveBeenCalledTimes(3))
+    expect(screen.getByText('2 / 2')).toBeInTheDocument()
+    expect(screen.getByText('Unit tests')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: '#1' }).closest('tr')).toBe(row)
+    await act(async () => {
+      nextRuns.resolve(response([{ ...run, status: 'completed', conclusion: 'success' }]))
+      nextJobs.resolve({ workflow_jobs: [{ ...job, status: 'completed', conclusion: 'success' }] })
+    })
+    expect(screen.getByText('Unit tests')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: '#1' }).closest('tr')).toBe(row)
+    rerender(<WorkflowTable ready refreshSignal={2} repo="" status="" />)
+    await screen.findByText('Could not refresh workflow runs. Retrying automatically.')
+    await screen.findByText('Could not refresh jobs. Retrying automatically.')
+    expect(screen.getByText('Unit tests')).toBeInTheDocument()
+    expect(screen.getByText('2 / 2')).toBeInTheDocument()
+  })
+
+  it('ignores a previous filter response after the query changes', async () => {
+    const pending = deferred<ReturnType<typeof response>>()
+    getWorkflowRuns.mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(response([{ ...run, id: 3 }], 1))
+    const { rerender } = render(<WorkflowTable ready refreshSignal={0} repo="old" status="" />)
+    await waitFor(() => expect(getWorkflowRuns).toHaveBeenCalledTimes(1))
+    const oldSignal = getWorkflowRuns.mock.calls[0][4] as AbortSignal
+    rerender(<WorkflowTable ready refreshSignal={0} repo="new" status="" />)
+    await screen.findByRole('link', { name: '#3' })
+    expect(oldSignal.aborted).toBe(true)
+    await act(async () => { pending.resolve(response()) })
+    expect(screen.queryByRole('link', { name: '#1' })).not.toBeInTheDocument()
+  })
+
+  it('polls without SSE and refreshes on reconnect', async () => {
+    vi.useFakeTimers()
+    getWorkflowRuns.mockResolvedValue(response([run], 1))
+    const { rerender } = render(<WorkflowTable ready refreshSignal={0} connected={false} repo="" status="" />)
+    await act(async () => {})
+    expect(getWorkflowRuns).toHaveBeenCalledTimes(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+    expect(getWorkflowRuns).toHaveBeenCalledTimes(2)
+    rerender(<WorkflowTable ready refreshSignal={0} connected repo="" status="" />)
+    await act(async () => {})
+    expect(getWorkflowRuns).toHaveBeenCalledTimes(3)
   })
 })

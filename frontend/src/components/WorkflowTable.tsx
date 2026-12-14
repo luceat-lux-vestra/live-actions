@@ -1,8 +1,9 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useCallback } from 'react'
 import { ChevronDown, ChevronRight, ExternalLink, Loader2 } from 'lucide-react'
 import { StatusBadge } from './StatusBadge'
-import type { WorkflowRun, WorkflowJob, Pagination as PaginationData } from '../api/types'
+import type { WorkflowRun, WorkflowJob, WorkflowRunsResponse } from '../api/types'
 import { getWorkflowRuns, getWorkflowJobs } from '../api/client'
+import { useQueuedRefresh } from '../hooks/useQueuedRefresh'
 
 const MAX_TEXT_LEN = 50
 function truncate(text: string): string {
@@ -91,19 +92,24 @@ function JobRow({ job, currentAttempt }: { job: WorkflowJob; currentAttempt?: nu
   )
 }
 
-function RunRow({ run, refresh }: { run: WorkflowRun; refresh: number }) {
+function RunRow({ run, refresh, connected }: { run: WorkflowRun; refresh: number; connected: boolean }) {
   const [expanded, setExpanded] = useState(false)
-  const [jobs, setJobs] = useState<WorkflowJob[]>([])
-  const [loading, setLoading] = useState(false)
+  const [jobs, setJobs] = useState<WorkflowJob[] | null>(null)
+  const [failed, setFailed] = useState(false)
 
-  useEffect(() => {
-    if (!expanded) return
-    setLoading(true) // eslint-disable-line react-hooks/set-state-in-effect
-    getWorkflowJobs(run.id)
-      .then((r) => setJobs(r.workflow_jobs ?? []))
-      .catch((err) => { console.error('Failed to load jobs', err); setJobs([]) })
-      .finally(() => setLoading(false))
-  }, [expanded, run.id, run.run_attempt, refresh])
+  const load = useCallback(async (signal: AbortSignal) => {
+    try {
+      const response = await getWorkflowJobs(run.id, signal)
+      if (signal.aborted) return
+      setJobs(response.workflow_jobs ?? [])
+      setFailed(false)
+    } catch (err) {
+      if (signal.aborted) return
+      console.error('Failed to load jobs', err)
+      setFailed(true)
+    }
+  }, [run.id])
+  useQueuedRefresh(expanded, load, refresh, connected, run.run_attempt ?? 0)
 
   return (
     <>
@@ -149,11 +155,16 @@ function RunRow({ run, refresh }: { run: WorkflowRun; refresh: number }) {
       {expanded && (
         <tr>
           <td colSpan={8} className="p-0">
-            {loading ? (
+            {failed && (
+              <div role="status" className="px-10 py-2 text-xs text-amber-400">
+                Could not refresh jobs. Retrying automatically.
+              </div>
+            )}
+            {jobs === null && !failed ? (
               <div className="flex items-center justify-center py-6">
                 <Loader2 className="h-5 w-5 animate-spin text-gray-500" />
               </div>
-            ) : jobs.length === 0 ? (
+            ) : jobs === null ? null : jobs.length === 0 ? (
               <div className="py-4 text-center text-sm text-gray-600">
                 No jobs found
               </div>
@@ -182,28 +193,41 @@ function RunRow({ run, refresh }: { run: WorkflowRun; refresh: number }) {
   )
 }
 
-export function WorkflowTable({ ready, refreshSignal, repo, status }: { ready: boolean; refreshSignal: number; repo: string; status: string }) {
-  const [runs, setRuns] = useState<WorkflowRun[]>([])
-  const [pagination, setPagination] = useState<PaginationData | null>(null)
+export function WorkflowTable({ ready, refreshSignal, repo, status, connected = false }: {
+  ready: boolean; refreshSignal: number; repo: string; status: string; connected?: boolean
+}) {
   const [page, setPage] = useState(1)
-  const [loading, setLoading] = useState(true)
+  const queryKey = JSON.stringify([page, repo, status])
+  const [snapshot, setSnapshot] = useState<{
+    key: string; data: WorkflowRunsResponse | null; failed: boolean
+  } | null>(null)
 
-  const load = useCallback(() => {
-    setLoading(true)
-    getWorkflowRuns(page, 15, repo, status)
-      .then((r) => {
-        setRuns(r.workflow_runs ?? [])
-        setPagination(r.pagination)
-      })
-      .catch((err) => { console.error('Failed to load workflow runs', err); setRuns([]) })
-      .finally(() => setLoading(false))
-  }, [page, repo, status])
+  const load = useCallback(async (signal: AbortSignal) => {
+    try {
+      const response = await getWorkflowRuns(page, 15, repo, status, signal)
+      if (signal.aborted) return
+      const lastPage = Math.max(1, response.pagination.total_pages)
+      if (page > lastPage) {
+        setPage(lastPage)
+        return
+      }
+      setSnapshot({ key: queryKey, data: response, failed: false })
+    } catch (err) {
+      if (signal.aborted) return
+      console.error('Failed to load workflow runs', err)
+      setSnapshot(previous => ({
+        key: queryKey, data: previous?.key === queryKey ? previous.data : null, failed: true,
+      }))
+    }
+  }, [page, repo, status, queryKey])
 
-  useEffect(() => {
-    if (!ready) return
-    load() // eslint-disable-line react-hooks/set-state-in-effect
-  }, [load, ready, refreshSignal])
+  useQueuedRefresh(ready, load, refreshSignal, connected, 0)
 
+  const current = snapshot?.key === queryKey ? snapshot : null
+  const runs = current?.data?.workflow_runs ?? []
+  const pagination = current?.data?.pagination
+  const failed = current?.failed ?? false
+  const loading = !current?.data && !failed
   const totalPages = pagination?.total_pages ?? 1
 
   return (
@@ -240,6 +264,11 @@ export function WorkflowTable({ ready, refreshSignal, repo, status }: { ready: b
         )}
       </div>
 
+      {failed && (
+        <p role="status" className="mb-2 text-xs text-amber-400">
+          Could not refresh workflow runs. Retrying automatically.
+        </p>
+      )}
       <div className="overflow-hidden rounded-xl border border-gray-800 bg-gray-900">
         <div className="overflow-x-auto">
         <table className="w-full min-w-[760px] text-left">
@@ -262,14 +291,14 @@ export function WorkflowTable({ ready, refreshSignal, repo, status }: { ready: b
                   <Loader2 className="mx-auto h-6 w-6 animate-spin text-gray-500" />
                 </td>
               </tr>
-            ) : runs.length === 0 ? (
+            ) : !current?.data ? null : runs.length === 0 ? (
               <tr>
                 <td colSpan={8} className="py-12 text-center text-sm text-gray-600">
                   No workflow runs found
                 </td>
               </tr>
             ) : (
-              runs.map((run) => <RunRow key={run.id} run={run} refresh={refreshSignal} />)
+              runs.map((run) => <RunRow key={run.id} run={run} refresh={refreshSignal} connected={connected} />)
             )}
           </tbody>
         </table>
