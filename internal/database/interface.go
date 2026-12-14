@@ -79,6 +79,7 @@ type DBWrapper struct {
 	countObservationOnce sync.Once
 	countObservationGate chan struct{}
 	countRevision        int64
+	countLastValues      [4]int
 }
 
 // NewDBWrapper creates a new DBWrapper instance backed by separate write and

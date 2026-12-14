@@ -17,6 +17,9 @@ func TestJobCountsObservationOrdersRESTAndSSE(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, first.Epoch)
 	require.Positive(t, first.Revision)
+	unchanged, err := db.ObserveJobCounts(ctx)
+	require.NoError(t, err)
+	require.Equal(t, first.Revision, unchanged.Revision)
 
 	_, err = db.AddOrUpdateJob(ctx, newJob(1, models.JobStatusInProgress), time.Now())
 	require.NoError(t, err)
@@ -25,14 +28,17 @@ func TestJobCountsObservationOrdersRESTAndSSE(t *testing.T) {
 	require.Equal(t, float64(1), summary["running_jobs"])
 	require.Equal(t, first.Epoch, observation.Epoch)
 	require.Equal(t, 1, observation.RunningJobs)
-	require.Greater(t, observation.Revision, first.Revision)
+	require.Equal(t, first.Revision+1, observation.Revision)
+	unchanged, err = db.ObserveJobCounts(ctx)
+	require.NoError(t, err)
+	require.Equal(t, observation.Revision, unchanged.Revision)
 
 	_, err = db.AddOrUpdateJob(ctx, newJob(1, models.JobStatusCompleted), time.Now())
 	require.NoError(t, err)
 	last, err := db.ObserveJobCounts(ctx)
 	require.NoError(t, err)
 	require.Equal(t, first.Epoch, last.Epoch)
-	require.Greater(t, last.Revision, observation.Revision)
+	require.Equal(t, observation.Revision+1, last.Revision)
 	require.Zero(t, last.RunningJobs)
 	require.Zero(t, last.QueuedJobs)
 }
@@ -94,7 +100,18 @@ func TestObservationRunCountsMatchGlobalFilters(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, float64(counts.RunningRuns), summary["running_runs"])
 	require.Equal(t, float64(counts.QueuedRuns), summary["queued_runs"])
-	require.Greater(t, observed.Revision, counts.Revision)
+	require.Equal(t, counts.Revision, observed.Revision)
+
+	// A run-only transition must advance the same shared revision.
+	run := newRun(6, models.JobStatusInProgress)
+	run.RunAttempt = 1
+	_, err = db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	changed, err := db.ObserveJobCounts(ctx)
+	require.NoError(t, err)
+	require.Equal(t, observed.Revision+1, changed.Revision)
+	require.Equal(t, counts.RunningJobs, changed.RunningJobs)
+	require.Equal(t, counts.RunningRuns+1, changed.RunningRuns)
 }
 
 func TestObservationGateHonorsCancellation(t *testing.T) {

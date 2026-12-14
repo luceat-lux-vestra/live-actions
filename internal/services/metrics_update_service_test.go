@@ -17,7 +17,6 @@ func TestMetricsUpdateServicePublishesExistingObservation(t *testing.T) {
 	db := new(database.MockDatabase)
 	first := models.MetricsUpdateEvent{RunningJobs: 1, Epoch: "server", Revision: 1}
 	second := first
-	second.Revision = 2
 	db.On("ObserveJobCounts", mock.Anything).Return(first, nil).Once()
 	db.On("ObserveJobCounts", mock.Anything).Return(second, nil).Once()
 	db.On("ObserveJobCounts", mock.Anything).Return(models.MetricsUpdateEvent{}, errors.New("unavailable")).Once()
@@ -40,7 +39,6 @@ func TestCommittedCountRefreshUsesBoundedMailboxAndSkipsHistory(t *testing.T) {
 	db := new(database.MockDatabase)
 	first := models.MetricsUpdateEvent{RunningJobs: 1, RunningRuns: 1, Epoch: "server", Revision: 1}
 	second := first
-	second.Revision++
 	db.On("ObserveJobCounts", mock.Anything).Return(first, nil).Once()
 	db.On("ObserveJobCounts", mock.Anything).Return(second, nil).Once()
 	var published []models.MetricsUpdateEvent
@@ -57,7 +55,7 @@ func TestCommittedCountRefreshUsesBoundedMailboxAndSkipsHistory(t *testing.T) {
 	service.RequestCountRefresh()
 	<-service.refresh
 	service.refreshCounts()
-	require.Equal(t, []models.MetricsUpdateEvent{first, second}, published)
+	require.Equal(t, []models.MetricsUpdateEvent{first}, published)
 	db.AssertExpectations(t)
 	db.AssertNotCalled(t, "InsertMetricsSnapshot", mock.Anything, mock.Anything, mock.Anything)
 	db.AssertNotCalled(t, "GetCurrentJobCountsByLabel", mock.Anything)
@@ -97,7 +95,7 @@ func TestCountRefreshBurstKeepsTrailingObservation(t *testing.T) {
 	setupTestLogger()
 	db := new(database.MockDatabase)
 	for i := int64(1); i <= 3; i++ {
-		db.On("ObserveJobCounts", mock.Anything).Return(models.MetricsUpdateEvent{Epoch: "server", Revision: i}, nil).Once()
+		db.On("ObserveJobCounts", mock.Anything).Return(models.MetricsUpdateEvent{Epoch: "server", Revision: i, RunningJobs: int(i - 1)}, nil).Once()
 	}
 	db.On("GetCurrentJobCountsByLabel", mock.Anything).Return([]database.LabelJobCount{}, nil).Once()
 	db.On("InsertMetricsSnapshot", mock.Anything, 0, 0).Return(nil).Once()
@@ -145,19 +143,26 @@ func TestPeriodicObservationPublishesAfterInterveningRESTRead(t *testing.T) {
 	first := models.MetricsUpdateEvent{Epoch: "server", Revision: 10}
 	rest := models.MetricsUpdateEvent{Epoch: "server", Revision: 11, RunningJobs: 1}
 	corrective := models.MetricsUpdateEvent{Epoch: "server", Revision: 12}
-	next := models.MetricsUpdateEvent{Epoch: "server", Revision: 13}
-	db.On("ObserveJobCounts", mock.Anything).Return(first, nil).Once()
+	next := corrective
+	db.On("ObserveJobCounts", mock.Anything).Return(first, nil).Times(3)
 	db.On("ObserveJobCounts", mock.Anything).Return(rest, nil).Once()
 	db.On("ObserveJobCounts", mock.Anything).Return(corrective, nil).Once()
 	db.On("ObserveJobCounts", mock.Anything).Return(next, nil).Once()
-	db.On("GetCurrentJobCountsByLabel", mock.Anything).Return([]database.LabelJobCount{}, nil).Times(3)
-	db.On("InsertMetricsSnapshot", mock.Anything, 0, 0).Return(nil).Times(3)
+	db.On("GetCurrentJobCountsByLabel", mock.Anything).Return([]database.LabelJobCount{}, nil).Times(4)
+	db.On("InsertMetricsSnapshot", mock.Anything, 0, 0).Return(nil).Times(4)
 	var published []models.MetricsUpdateEvent
 	service := NewMetricsUpdateService(db, time.Second, context.Background(), func(update models.MetricsUpdateEvent) {
 		published = append(published, update)
 	})
 	defer service.cancel()
 	service.updateMetrics()
+	// An identical REST read shares the initial revision and does not
+	// itself create a new state.
+	unchanged, err := db.ObserveJobCounts(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, first, unchanged)
+	service.updateMetrics()
+	require.Equal(t, []models.MetricsUpdateEvent{first}, published)
 	// REST observes a transient running job between worker samples.
 	observed, err := db.ObserveJobCounts(context.Background())
 	require.NoError(t, err)

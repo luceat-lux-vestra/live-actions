@@ -104,25 +104,19 @@ func (s *MetricsUpdateService) refreshCounts() {
 		s.hasLast = false
 		return
 	}
-	// Always publish the committed-change observation: a REST client may
-	// have seen an intermediate count even if the net change is zero.
-	s.publishCounts(counts, true)
+	s.publishCounts(counts)
 }
 
-func (s *MetricsUpdateService) publishCounts(counts models.MetricsUpdateEvent, committedChange bool) {
+func (s *MetricsUpdateService) publishCounts(counts models.MetricsUpdateEvent) {
 	previous, hadLast := s.last, s.hasLast
 	s.last, s.hasLast = counts, true
 	if s.publish == nil {
 		return
 	}
-	// ObserveJobCounts allocates one revision per successful observation on
-	// the shared DB wrapper. A gap means REST (or another observer) may
-	// have seen an intermediate value, even if the worker sees no change.
-	// Publish a corrective revision in that case, including after reconnect.
-	if committedChange || !hadLast || previous.Epoch != counts.Epoch ||
-		counts.Revision > previous.Revision+1 ||
-		previous.RunningJobs != counts.RunningJobs || previous.QueuedJobs != counts.QueuedJobs ||
-		previous.RunningRuns != counts.RunningRuns || previous.QueuedRuns != counts.QueuedRuns {
+	// The shared observer versions count transitions, not reads. A newer
+	// revision may reflect a REST-only intermediate value even if the
+	// worker's visible tuple has returned to its previous value.
+	if !hadLast || previous.Epoch != counts.Epoch || previous.Revision != counts.Revision {
 		s.publish(counts)
 	}
 }
@@ -142,9 +136,8 @@ func (s *MetricsUpdateService) updateMetrics() {
 	s.registry.UpdateCurrentJobCounts(running, queued)
 
 	// Retain periodic history/gauges and detect changes from cleanup or
-	// reconciliation paths. Suppress unchanged consecutive observations;
-	// a revision gap still requires a corrective publication.
-	s.publishCounts(counts, false)
+	// reconciliation paths. Only publish a new count state revision.
+	s.publishCounts(counts)
 
 	// Update per-label gauges
 	labelCounts, err := s.db.GetCurrentJobCountsByLabel(s.ctx)

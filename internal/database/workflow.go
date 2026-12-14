@@ -556,7 +556,9 @@ var jobCountsEpoch = rand.Text()
 
 // ObserveJobCounts serializes only the current-count read, not analytics or
 // writes. Both REST and periodic SSE observations share this ordering, so a
-// delayed response cannot overwrite a later observation of the database.
+// delayed response cannot overwrite a later count state. Equal consecutive
+// count tuples share a revision; an observed transition always advances it,
+// including a return to a previously observed tuple.
 func (db *DBWrapper) ObserveJobCounts(ctx context.Context) (models.MetricsUpdateEvent, error) {
 	db.countObservationOnce.Do(func() {
 		db.countObservationGate = make(chan struct{}, 1)
@@ -584,7 +586,11 @@ func (db *DBWrapper) ObserveJobCounts(ctx context.Context) (models.MetricsUpdate
 	if err != nil {
 		return models.MetricsUpdateEvent{}, err
 	}
-	db.countRevision++
+	values := [4]int{counts.RunningJobs, counts.QueuedJobs, counts.RunningRuns, counts.QueuedRuns}
+	if db.countRevision == 0 || values != db.countLastValues {
+		db.countRevision++
+		db.countLastValues = values
+	}
 	counts.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
 	counts.Epoch = jobCountsEpoch
 	counts.Revision = db.countRevision
