@@ -133,4 +133,31 @@ describe('ordered live job counts', () => {
     act(() => result.current.acceptREST(legacy, result.current.captureRESTContext()))
     expect(result.current.counts?.running).toBe(0)
   })
+
+  it('does not let a delayed first stream snapshot undo a fresh legacy reconciliation', () => {
+    const { result } = renderHook(useLiveJobCounts)
+    act(() => result.current.beginStream())
+    const legacy = { ...rest('old', 1, 0), job_counts_epoch: undefined, job_counts_revision: undefined }
+    act(() => result.current.acceptREST(legacy, result.current.captureRESTContext()))
+    act(() => result.current.acceptSSE(sse('old', 90, 3)))
+    act(() => result.current.acceptSSE(sse('old', 91, 4)))
+    expect(result.current.counts?.running).toBe(0)
+    act(() => result.current.beginStream())
+    act(() => result.current.acceptSSE(sse('new', 1, 2)))
+    expect(result.current.counts?.running).toBe(2)
+  })
+
+  it('accepts a newer revision from a pre-reconnect request only in the accepted epoch', () => {
+    const { result } = renderHook(useLiveJobCounts)
+    act(() => result.current.acceptSSE(sse('a', 1, 1)))
+    const before = result.current.captureRESTContext()
+    act(() => result.current.beginStream())
+    act(() => result.current.acceptREST(rest('a', 4, 4), before))
+    expect(result.current.counts?.running).toBe(1)
+    act(() => result.current.acceptSSE(sse('a', 2, 2)))
+    act(() => result.current.acceptREST(rest('a', 4, 4), before))
+    act(() => result.current.acceptREST(rest('a', 3, 3), before))
+    act(() => result.current.acceptREST(rest('old', 90, 9), before))
+    expect(result.current.counts?.running).toBe(4)
+  })
 })

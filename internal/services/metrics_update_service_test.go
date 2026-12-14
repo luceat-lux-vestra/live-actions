@@ -106,7 +106,15 @@ func TestCountRefreshBurstKeepsTrailingObservation(t *testing.T) {
 		at       time.Time
 	}
 	published := make(chan publication, 3)
-	service := NewMetricsUpdateService(db, time.Hour, context.Background(), func(update models.MetricsUpdateEvent) {
+	var service *MetricsUpdateService
+	service = NewMetricsUpdateService(db, time.Hour, context.Background(), func(update models.MetricsUpdateEvent) {
+		// Enqueue the burst before the worker returns from publication and
+		// starts its cooldown. No scheduler timing assumption is needed.
+		if update.Revision == 2 {
+			for i := 0; i < 100; i++ {
+				service.RequestCountRefresh()
+			}
+		}
 		published <- publication{update.Revision, time.Now()}
 	})
 	go service.Start()
@@ -125,9 +133,6 @@ func TestCountRefreshBurstKeepsTrailingObservation(t *testing.T) {
 	service.RequestCountRefresh()
 	first := receive()
 	require.Equal(t, int64(2), first.revision)
-	for i := 0; i < 100; i++ {
-		service.RequestCountRefresh()
-	}
 	trailing := receive()
 	require.Equal(t, int64(3), trailing.revision)
 	require.GreaterOrEqual(t, trailing.at.Sub(first.at), minCountRefreshInterval)

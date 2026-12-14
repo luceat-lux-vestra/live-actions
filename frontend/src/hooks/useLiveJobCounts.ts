@@ -101,19 +101,30 @@ export function useLiveJobCounts() {
   }, [publish])
 
   const acceptREST = useCallback((data: MetricsResponse, request: RESTContext) => {
-    // A request begun before this stream opened cannot establish its
-    // epoch or legacy mode. The reconnect refresh will reconcile it.
-    if (request.streamGeneration !== streamGeneration.current) return
-    const observationAtStart = request.observation
     const values = readCounts(data.current_metrics ?? {})
     if (!values) return
     const previous = latest.current
+    // A pre-reconnect request cannot establish a new epoch or legacy mode.
+    // Once the stream's first observation has been handled, a newer
+    // revision in the already accepted epoch is still safe to apply.
+    if (request.streamGeneration !== streamGeneration.current) {
+      if (streamStart.current === null && previous &&
+          data.job_counts_epoch === previous.epoch &&
+          validRevision(data.job_counts_revision) && data.job_counts_revision > previous.revision) {
+        publish({ ...values, epoch: previous.epoch, revision: data.job_counts_revision })
+      }
+      return
+    }
+    const observationAtStart = request.observation
     if (!validEpoch(data.job_counts_epoch) || !validRevision(data.job_counts_revision)) {
       // Both fields must be absent for a legacy response. A response from
       // before an intervening versioned observation may not reset ordering.
       if (data.job_counts_epoch !== undefined || data.job_counts_revision !== undefined || previous !== observationAtStart) return
       latest.current = null
       pending.current = null
+      // A delayed first count on the old stream must not undo rollback.
+      // Only a subsequently opened stream may establish a versioned epoch.
+      streamStart.current = null
       legacyMode.current = true
       display(values)
       return
