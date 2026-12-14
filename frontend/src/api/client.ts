@@ -149,6 +149,12 @@ async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   return withRequestDeadline(signal, (requestSignal) => fetchJsonWithinDeadline<T>(url, requestSignal))
 }
 
+class HttpError extends Error {
+  constructor(readonly status: number, statusText: string) {
+    super(`${status} ${statusText}`)
+  }
+}
+
 async function fetchJsonWithinDeadline<T>(url: string, signal: AbortSignal): Promise<T> {
   const requestToken = getCsrfToken()
   const res = await fetch(url, {
@@ -167,10 +173,10 @@ async function fetchJsonWithinDeadline<T>(url: string, signal: AbortSignal): Pro
       signal,
     })
     if (signal.aborted) throw signal.reason
-    if (!retry.ok) throw new Error(`${retry.status} ${retry.statusText}`)
+    if (!retry.ok) throw new HttpError(retry.status, retry.statusText)
     return retry.json()
   }
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`)
+  if (!res.ok) throw new HttpError(res.status, res.statusText)
   return res.json()
 }
 
@@ -183,19 +189,27 @@ export async function getWorkflowRuns(
   limit = 25,
   repo = '',
   status = '',
+  signal?: AbortSignal,
 ): Promise<WorkflowRunsResponse> {
   const statusParam = status ? `&status=${encodeURIComponent(status)}` : ''
-  return fetchJson(`/api/workflow-runs?page=${page}&limit=${limit}${repoParam(repo)}${statusParam}`)
+  return fetchJson(`/api/workflow-runs?page=${page}&limit=${limit}${repoParam(repo)}${statusParam}`, signal)
 }
 
 export async function getWorkflowJobs(
   runId: number,
+  signal?: AbortSignal,
 ): Promise<WorkflowJobsResponse> {
-  return fetchJson(`/api/workflow-jobs/${runId}`)
+  try {
+    return await fetchJson(`/api/workflow-jobs/${runId}`, signal)
+  } catch (err) {
+    // The native jobs endpoint deliberately returns 404 for an empty list.
+    if (err instanceof HttpError && err.status === 404) return { workflow_jobs: [] }
+    throw err
+  }
 }
 
-export async function getMetrics(period: Period): Promise<MetricsResponse> {
-  return fetchJson(`/api/metrics/query_range?period=${period}`)
+export async function getMetrics(period: Period, signal?: AbortSignal): Promise<MetricsResponse> {
+  return fetchJson(`/api/metrics/query_range?period=${period}`, signal)
 }
 
 export async function getFailureAnalytics(

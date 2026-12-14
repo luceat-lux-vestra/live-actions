@@ -1,20 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import App from './App'
 
-const { getRepositories, getMetrics, initCsrf } = vi.hoisted(() => ({
+const { getRepositories, getMetrics, initCsrf, useSSE } = vi.hoisted(() => ({
   getRepositories: vi.fn(),
   getMetrics: vi.fn(),
   initCsrf: vi.fn(),
+  useSSE: vi.fn(),
 }))
 
 vi.mock('./api/client', () => ({ getRepositories, getMetrics, initCsrf }))
-vi.mock('./hooks/useSSE', () => ({ useSSE: () => ({ connected: false }) }))
-vi.mock('./hooks/useThrottledLive', () => ({ useThrottledLive: () => [0, vi.fn()] }))
-vi.mock('./hooks/usePausableLive', () => ({ usePausableLive: () => [null, vi.fn()] }))
+vi.mock('./hooks/useSSE', () => ({ useSSE }))
 vi.mock('./components/Sidebar', () => ({ Sidebar: () => null }))
-vi.mock('./components/MetricsCards', () => ({ MetricsCards: () => null }))
-vi.mock('./components/DemandChart', () => ({ DemandChart: () => null }))
+vi.mock('./components/MetricsCards', () => ({
+  MetricsCards: ({ running, queued, runningRuns, queuedRuns }: {
+    running: number | null; queued: number | null; runningRuns: number | null; queuedRuns: number | null
+  }) => <><span data-testid="job-counts">{running}:{queued}</span><span data-testid="run-counts">{runningRuns}:{queuedRuns}</span></>,
+}))
+vi.mock('./components/DemandChart', () => ({
+  DemandChart: ({ onPeriodChange }: { onPeriodChange: (period: 'hour') => void }) =>
+    <button onClick={() => onPeriodChange('hour')}>Hour</button>,
+}))
 vi.mock('./components/WorkflowTable', () => ({ WorkflowTable: () => null }))
 vi.mock('./components/FailureAnalytics', () => ({ FailureAnalytics: () => null }))
 vi.mock('./components/LabelDemand', () => ({ LabelDemand: () => null }))
@@ -33,6 +39,7 @@ function deferred<T>() {
 describe('repository picker', () => {
   beforeEach(() => {
     initCsrf.mockResolvedValue(undefined)
+    useSSE.mockReturnValue({ connected: false })
     getMetrics.mockResolvedValue({})
   })
 
@@ -90,5 +97,183 @@ describe('repository picker', () => {
     expect(screen.getByText('No repositories match “missing”.')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Clear search' }))
     expect(screen.getByRole('button', { name: 'owner/Autopilot' })).toBeInTheDocument()
+  })
+})
+
+describe('native metrics refresh', () => {
+  beforeEach(() => {
+    initCsrf.mockResolvedValue(undefined)
+    getRepositories.mockResolvedValue({ repositories: [] })
+    useSSE.mockReturnValue({ connected: true })
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+    vi.resetAllMocks()
+  })
+
+  it('applies fresh SSE immediately, ignores older SSE and does not refetch chart per event', async () => {
+    vi.useFakeTimers()
+    getMetrics.mockResolvedValue({
+      current_metrics: { running_jobs: 0, queued_jobs: 0, running_runs: 0, queued_runs: 0 },
+      job_counts_epoch: 'server-a', job_counts_revision: 10,
+    })
+    render(<App />)
+    await act(async () => {})
+    expect(screen.getByTestId('job-counts')).toHaveTextContent('0:0')
+    const callbacks = useSSE.mock.lastCall![0]
+    act(() => {
+      callbacks.onMetricsUpdate({ running_jobs: 3, queued_jobs: 1, running_runs: 2, queued_runs: 1, epoch: 'server-a', revision: 11 })
+    })
+    expect(screen.getByTestId('job-counts')).toHaveTextContent('3:1')
+    expect(screen.getByTestId('run-counts')).toHaveTextContent('2:1')
+    act(() => {
+      for (let i = 0; i < 20; i++) callbacks.onMetricsUpdate({
+        running_jobs: 9, queued_jobs: 7, epoch: 'server-a', revision: 9,
+      })
+    })
+    expect(screen.getByTestId('job-counts')).toHaveTextContent('3:1')
+    expect(getMetrics).toHaveBeenCalledTimes(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+    expect(getMetrics).toHaveBeenCalledTimes(2)
+    expect(screen.getByTestId('job-counts')).toHaveTextContent('3:1')
+    getMetrics.mockResolvedValue({
+      current_metrics: { running_jobs: 0, queued_jobs: 0 },
+      job_counts_epoch: 'server-a', job_counts_revision: 12,
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+    expect(screen.getByTestId('job-counts')).toHaveTextContent('0:0')
+  })
+
+  it('cancels the old period and ignores its late result', async () => {
+    const old = deferred<{ current_metrics: { running_jobs: number; queued_jobs: number } }>()
+    getMetrics.mockReturnValueOnce(old.promise)
+      .mockResolvedValue({ current_metrics: { running_jobs: 2, queued_jobs: 0 } })
+    render(<App />)
+    await waitFor(() => expect(getMetrics).toHaveBeenCalledTimes(1))
+    const oldSignal = getMetrics.mock.calls[0][1] as AbortSignal
+    fireEvent.click(screen.getByRole('button', { name: 'Hour' }))
+    await waitFor(() => expect(screen.getByTestId('job-counts')).toHaveTextContent('2:0'))
+    expect(oldSignal.aborted).toBe(true)
+    await act(async () => { old.resolve({ current_metrics: { running_jobs: 8, queued_jobs: 9 } }) })
+    expect(screen.getByTestId('job-counts')).toHaveTextContent('2:0')
+    expect(getMetrics).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps last good metrics through a failed poll and recovers on the next poll', async () => {
+    vi.useFakeTimers()
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      getMetrics.mockResolvedValueOnce({ current_metrics: { running_jobs: 4, queued_jobs: 1 } })
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockResolvedValue({ current_metrics: { running_jobs: 0, queued_jobs: 0 } })
+      render(<App />)
+      await act(async () => {})
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('4:1')
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('4:1')
+      expect(screen.getByRole('status')).toHaveTextContent('Metrics refresh failed')
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('0:0')
+      expect(screen.queryByText(/Metrics refresh failed/)).not.toBeInTheDocument()
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  it('does not show a last-values claim on initial failure or carry it into a new period', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const next = deferred<unknown>()
+      getMetrics.mockRejectedValueOnce(new Error('offline')).mockReturnValueOnce(next.promise)
+      render(<App />)
+      expect(await screen.findByText(/Metrics refresh failed/)).not.toHaveTextContent('Showing last available values')
+      fireEvent.click(screen.getByRole('button', { name: 'Hour' }))
+      expect(screen.queryByText(/Metrics refresh failed/)).not.toBeInTheDocument()
+      await act(async () => { next.resolve({ current_metrics: { running_jobs: 1, queued_jobs: 0 } }) })
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('1:0')
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  it('keeps live counts available across a reconnect when chart REST fails', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      getMetrics.mockRejectedValue(new Error('chart unavailable'))
+      render(<App />)
+      await screen.findByText(/Metrics refresh failed/)
+      const callbacks = useSSE.mock.lastCall![0]
+      act(() => {
+        callbacks.onStreamOpen()
+        callbacks.onMetricsUpdate({ running_jobs: 4, queued_jobs: 1, running_runs: 2, queued_runs: 1, epoch: 'old', revision: 90 })
+      })
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('4:1')
+      act(() => {
+        callbacks.onStreamOpen()
+        callbacks.onMetricsUpdate({ running_jobs: 0, queued_jobs: 0, running_runs: 0, queued_runs: 0, epoch: 'new', revision: 1 })
+      })
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('0:0')
+      expect(screen.getByTestId('run-counts')).toHaveTextContent('0:0')
+      expect(screen.getByText(/Metrics refresh failed/)).toBeInTheDocument()
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  it('does not let a pre-reconnect initial REST response block the new stream', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const initial = deferred<unknown>()
+      getMetrics.mockReturnValueOnce(initial.promise).mockRejectedValue(new Error('chart unavailable'))
+      useSSE.mockReturnValue({ connected: false })
+      const { rerender } = render(<App />)
+      await waitFor(() => expect(getMetrics).toHaveBeenCalledTimes(1))
+      const callbacks = useSSE.mock.lastCall![0]
+      act(() => { callbacks.onStreamOpen() })
+      useSSE.mockReturnValue({ connected: true })
+      rerender(<App />)
+      await act(async () => {
+        initial.resolve({
+          current_metrics: { running_jobs: 9, queued_jobs: 8 },
+          job_counts_epoch: 'old', job_counts_revision: 90,
+        })
+      })
+      await screen.findByText(/Metrics refresh failed/)
+      act(() => {
+        callbacks.onMetricsUpdate({ running_jobs: 2, queued_jobs: 1, running_runs: 1, queued_runs: 1, epoch: 'new', revision: 1 })
+      })
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('2:1')
+      expect(screen.getByTestId('run-counts')).toHaveTextContent('1:1')
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  it('displays initial legacy counts even when reconnect chart refresh fails', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const initial = deferred<unknown>()
+      getMetrics.mockReturnValueOnce(initial.promise).mockRejectedValue(new Error('chart unavailable'))
+      useSSE.mockReturnValue({ connected: false })
+      const { rerender } = render(<App />)
+      await waitFor(() => expect(getMetrics).toHaveBeenCalledTimes(1))
+      const callbacks = useSSE.mock.lastCall![0]
+      act(() => { callbacks.onStreamOpen() })
+      useSSE.mockReturnValue({ connected: true })
+      rerender(<App />)
+      await act(async () => {
+        initial.resolve({ current_metrics: { running_jobs: 3, queued_jobs: 1 } })
+      })
+      await screen.findByText(/Metrics refresh failed/)
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('3:1')
+      act(() => {
+        callbacks.onMetricsUpdate({ running_jobs: 0, queued_jobs: 0, running_runs: 0, queued_runs: 0, epoch: 'new', revision: 1 })
+      })
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('0:0')
+    } finally {
+      error.mockRestore()
+    }
   })
 })

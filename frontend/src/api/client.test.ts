@@ -213,3 +213,17 @@ describe('CSRF refresh coordination', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 })
+
+describe('native job list', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('maps the documented empty job response to an empty list, not other failures', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: false, status: 404, statusText: 'Not Found' })
+      .mockResolvedValueOnce({ ok: false, status: 503, statusText: 'Unavailable' })
+    vi.stubGlobal('fetch', fetchMock)
+    const api = await import('./client')
+    await expect(api.getWorkflowJobs(1)).resolves.toEqual({ workflow_jobs: [] })
+    await expect(api.getWorkflowJobs(1)).rejects.toThrow('503 Unavailable')
+  })
+})

@@ -65,7 +65,11 @@ type Repository struct {
 type MetricsUpdateEvent struct {
 	RunningJobs int    `json:"running_jobs"`
 	QueuedJobs  int    `json:"queued_jobs"`
+	RunningRuns int    `json:"running_runs"`
+	QueuedRuns  int    `json:"queued_runs"`
 	Timestamp   string `json:"timestamp"`
+	Epoch       string `json:"epoch,omitempty"`
+	Revision    int64  `json:"revision,omitempty"`
 }
 
 type WorkflowUpdateEvent struct {
@@ -111,8 +115,10 @@ type EventBuffer struct {
 }
 
 type MetricsResponse struct {
-	CurrentMetrics map[string]float64 `json:"current_metrics"`
-	TimeSeries     struct {
+	JobCountsEpoch    string             `json:"job_counts_epoch,omitempty"`
+	JobCountsRevision int64              `json:"job_counts_revision,omitempty"`
+	CurrentMetrics    map[string]float64 `json:"current_metrics"`
+	TimeSeries        struct {
 		RunningJobs TimeSeriesData `json:"running_jobs"`
 		QueuedJobs  TimeSeriesData `json:"queued_jobs"`
 	} `json:"time_series"`

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { MetricsUpdateEvent, WorkflowUpdateEvent } from '../api/types'
 
 interface SSECallbacks {
+  onStreamOpen?: () => void
   onMetricsUpdate?: (data: MetricsUpdateEvent) => void
   onWorkflowUpdate?: (data: WorkflowUpdateEvent) => void
   onExternalChecksUpdate?: () => void
@@ -24,14 +25,18 @@ export function useSSE(callbacks: SSECallbacks) {
 
     function connect() {
       if (cancelled) return
-      es = new EventSource('/events')
+      const source = new EventSource('/events')
+      es = source
 
-      es.onopen = () => {
+      source.onopen = () => {
+        if (cancelled || es !== source) return
+        cbRef.current.onStreamOpen?.()
         setConnected(true)
         retryDelay = 1000 // reset backoff on successful connection
       }
 
-      es.addEventListener('message', (e) => {
+      source.addEventListener('message', (e) => {
+        if (cancelled || es !== source) return
         try {
           const outer = JSON.parse(e.data)
           // SSE can send either a raw object or a {type, data} wrapper
@@ -48,9 +53,10 @@ export function useSSE(callbacks: SSECallbacks) {
         }
       })
 
-      es.onerror = () => {
+      source.onerror = () => {
+        if (cancelled || es !== source) return
         setConnected(false)
-        es?.close()
+        source.close()
         es = null
         // Reconnect with exponential backoff (max 30s)
         retryTimer = setTimeout(connect, retryDelay)
