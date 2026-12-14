@@ -1,15 +1,17 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useCallback } from 'react'
 import { ChevronDown, ChevronRight, ExternalLink, Loader2 } from 'lucide-react'
 import { StatusBadge } from './StatusBadge'
-import type { WorkflowRun, WorkflowJob, Pagination as PaginationData } from '../api/types'
+import type { WorkflowRun, WorkflowJob, WorkflowRunsResponse } from '../api/types'
 import { getWorkflowRuns, getWorkflowJobs } from '../api/client'
+import { useQueuedRefresh } from '../hooks/useQueuedRefresh'
+import { useClientClockLabel } from '../hooks/useClientClock'
 
 const MAX_TEXT_LEN = 50
 function truncate(text: string): string {
   return text.length > MAX_TEXT_LEN ? text.slice(0, MAX_TEXT_LEN) + '…' : text
 }
 
-function duration(start?: string, end?: string, status?: string): string {
+function duration(now: number, start?: string, end?: string, status?: string): string {
   // Go serializes a missing time.Time as year one, not an empty string.
   // Never turn missing or contradictory timestamps into a runtime.
   const timestamp = (value?: string) => {
@@ -18,7 +20,7 @@ function duration(start?: string, end?: string, status?: string): string {
     return Number.isFinite(parsed) ? parsed : null
   }
   const s = timestamp(start)
-  const e = status === 'in_progress' ? Date.now() : timestamp(end)
+  const e = status === 'in_progress' ? now : timestamp(end)
   if (s === null || e === null || e < s) return '-'
   const ms = e - s
   if (ms < 1000) return '< 1s'
@@ -31,9 +33,9 @@ function duration(start?: string, end?: string, status?: string): string {
   return `${hr}h ${min % 60}m`
 }
 
-function relativeTime(dateStr: string): string {
-  const now = Date.now()
-  const then = new Date(dateStr).getTime()
+function relativeTime(now: number, dateStr: string): string {
+  const then = Date.parse(dateStr)
+  if (!Number.isFinite(then) || dateStr.startsWith('0001-01-01T00:00:00')) return '-'
   const diffMs = now - then
   const seconds = Math.floor(diffMs / 1000)
   if (seconds < 60) return 'just now'
@@ -43,6 +45,14 @@ function relativeTime(dateStr: string): string {
   if (hours < 24) return `${hours}h ago`
   const days = Math.floor(hours / 24)
   return `${days}d ago`
+}
+
+function DurationLabel({ start, end, status }: { start?: string; end?: string; status: string }) {
+  return <>{useClientClockLabel(now => duration(now, start, end, status), status === 'in_progress')}</>
+}
+
+function CreatedLabel({ date }: { date: string }) {
+  return <>{useClientClockLabel(now => relativeTime(now, date), true)}</>
 }
 
 function JobRow({ job, currentAttempt }: { job: WorkflowJob; currentAttempt?: number }) {
@@ -85,35 +95,30 @@ function JobRow({ job, currentAttempt }: { job: WorkflowJob; currentAttempt?: nu
         </div>
       </td>
       <td className="py-2 px-3 text-sm tabular-nums text-gray-400">
-        {duration(job.started_at, job.completed_at, job.status)}
+        <DurationLabel start={job.started_at} end={job.completed_at} status={job.status} />
       </td>
     </tr>
   )
 }
 
-function RunRow({ run, refresh }: { run: WorkflowRun; refresh: number }) {
+function RunRow({ run, refresh, connected }: { run: WorkflowRun; refresh: number; connected: boolean }) {
   const [expanded, setExpanded] = useState(false)
-  const [jobs, setJobs] = useState<WorkflowJob[]>([])
-  const [loading, setLoading] = useState(false)
+  const [jobs, setJobs] = useState<WorkflowJob[] | null>(null)
+  const [failed, setFailed] = useState(false)
 
-  useEffect(() => {
-    if (!expanded) return
-    let cancelled = false
-    setLoading(true) // eslint-disable-line react-hooks/set-state-in-effect
-    getWorkflowJobs(run.id)
-      .then((r) => {
-        if (!cancelled) setJobs(r.workflow_jobs ?? [])
-      })
-      .catch((err) => {
-        if (cancelled) return
-        console.error('Failed to load jobs', err)
-        setJobs([])
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false)
-      })
-    return () => { cancelled = true }
-  }, [expanded, run.id, run.run_attempt, refresh])
+  const load = useCallback(async (signal: AbortSignal) => {
+    try {
+      const response = await getWorkflowJobs(run.id, signal)
+      if (signal.aborted) return
+      setJobs(response.workflow_jobs ?? [])
+      setFailed(false)
+    } catch (err) {
+      if (signal.aborted) return
+      console.error('Failed to load jobs', err)
+      setFailed(true)
+    }
+  }, [run.id])
+  useQueuedRefresh(expanded, load, refresh, connected, run.run_attempt ?? 0, { refreshOnDisconnect: false })
 
   return (
     <>
@@ -150,20 +155,25 @@ function RunRow({ run, refresh }: { run: WorkflowRun; refresh: number }) {
           <StatusBadge status={run.status} conclusion={run.conclusion} />
         </td>
         <td className="py-3 px-3 text-sm tabular-nums text-gray-400">
-          {duration(run.run_started_at, run.updated_at, run.status)}
+          <DurationLabel start={run.run_started_at} end={run.updated_at} status={run.status} />
         </td>
         <td className="py-3 px-3 text-sm text-gray-500">
-          {relativeTime(run.created_at)}
+          <CreatedLabel date={run.created_at} />
         </td>
       </tr>
       {expanded && (
         <tr>
           <td colSpan={8} className="p-0">
-            {loading ? (
+            {failed && (
+              <div role="status" className="px-10 py-2 text-xs text-amber-400">
+                Could not refresh jobs. Retrying automatically.
+              </div>
+            )}
+            {jobs === null && !failed ? (
               <div className="flex items-center justify-center py-6">
                 <Loader2 className="h-5 w-5 animate-spin text-gray-500" />
               </div>
-            ) : jobs.length === 0 ? (
+            ) : jobs === null ? null : jobs.length === 0 ? (
               <div className="py-4 text-center text-sm text-gray-600">
                 No jobs found
               </div>
@@ -192,28 +202,48 @@ function RunRow({ run, refresh }: { run: WorkflowRun; refresh: number }) {
   )
 }
 
-export function WorkflowTable({ ready, refreshSignal, repo, status }: { ready: boolean; refreshSignal: number; repo: string; status: string }) {
-  const [runs, setRuns] = useState<WorkflowRun[]>([])
-  const [pagination, setPagination] = useState<PaginationData | null>(null)
+export function WorkflowTable({ ready, refreshSignal, repo, status, connected = false }: {
+  ready: boolean; refreshSignal: number; repo: string; status: string; connected?: boolean
+}) {
   const [page, setPage] = useState(1)
-  const [loading, setLoading] = useState(true)
+  const scopeKey = JSON.stringify([repo, status])
+  const queryKey = JSON.stringify([page, repo, status])
+  const [snapshot, setSnapshot] = useState<{
+    key: string; data: WorkflowRunsResponse
+  } | null>(null)
+  const [pageInfo, setPageInfo] = useState<{
+    scope: string; pagination: WorkflowRunsResponse['pagination']
+  } | null>(null)
+  const [failedKey, setFailedKey] = useState<string | null>(null)
 
-  const load = useCallback(() => {
-    setLoading(true)
-    getWorkflowRuns(page, 15, repo, status)
-      .then((r) => {
-        setRuns(r.workflow_runs ?? [])
-        setPagination(r.pagination)
-      })
-      .catch((err) => { console.error('Failed to load workflow runs', err); setRuns([]) })
-      .finally(() => setLoading(false))
-  }, [page, repo, status])
+  const load = useCallback(async (signal: AbortSignal) => {
+    try {
+      const response = await getWorkflowRuns(page, 15, repo, status, signal)
+      if (signal.aborted) return
+      // Even an out-of-range successful response has authoritative
+      // navigation metadata for this filter scope.
+      setPageInfo({ scope: scopeKey, pagination: response.pagination })
+      setFailedKey(null)
+      const lastPage = Math.max(1, response.pagination.total_pages)
+      if (page > lastPage) {
+        setPage(lastPage)
+        return
+      }
+      setSnapshot({ key: queryKey, data: response })
+    } catch (err) {
+      if (signal.aborted) return
+      console.error('Failed to load workflow runs', err)
+      setFailedKey(queryKey)
+    }
+  }, [page, repo, status, queryKey, scopeKey])
 
-  useEffect(() => {
-    if (!ready) return
-    load() // eslint-disable-line react-hooks/set-state-in-effect
-  }, [load, ready, refreshSignal])
+  useQueuedRefresh(ready, load, refreshSignal, connected, 0, { refreshOnDisconnect: false })
 
+  const current = snapshot?.key === queryKey ? snapshot : null
+  const runs = current?.data?.workflow_runs ?? []
+  const pagination = pageInfo?.scope === scopeKey ? pageInfo.pagination : undefined
+  const failed = failedKey === queryKey
+  const loading = !current?.data && !failed
   const totalPages = pagination?.total_pages ?? 1
 
   return (
@@ -227,7 +257,7 @@ export function WorkflowTable({ ready, refreshSignal, repo, status }: { ready: b
             </span>
           )}
         </h3>
-        {totalPages > 1 && (
+        {(totalPages > 1 || page > 1) && (
           <div className="flex items-center gap-1">
             <button
               disabled={page <= 1}
@@ -250,6 +280,11 @@ export function WorkflowTable({ ready, refreshSignal, repo, status }: { ready: b
         )}
       </div>
 
+      {failed && (
+        <p role="status" className="mb-2 text-xs text-amber-400">
+          Could not refresh workflow runs. Retrying automatically.
+        </p>
+      )}
       <div className="overflow-hidden rounded-xl border border-gray-800 bg-gray-900">
         <div className="overflow-x-auto">
         <table className="w-full min-w-[760px] text-left">
@@ -272,14 +307,14 @@ export function WorkflowTable({ ready, refreshSignal, repo, status }: { ready: b
                   <Loader2 className="mx-auto h-6 w-6 animate-spin text-gray-500" />
                 </td>
               </tr>
-            ) : runs.length === 0 ? (
+            ) : !current?.data ? null : runs.length === 0 ? (
               <tr>
                 <td colSpan={8} className="py-12 text-center text-sm text-gray-600">
                   No workflow runs found
                 </td>
               </tr>
             ) : (
-              runs.map((run) => <RunRow key={run.id} run={run} refresh={refreshSignal} />)
+              runs.map((run) => <RunRow key={run.id} run={run} refresh={refreshSignal} connected={connected} />)
             )}
           </tbody>
         </table>

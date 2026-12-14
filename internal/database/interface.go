@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"sync"
 	"time"
 
 	"github.com/gateixeira/live-actions/models"
@@ -11,7 +12,7 @@ import (
 // JobMutationResult describes a committed job write. A metadata-only write
 // has Changed=true and LifecycleWrite=false.
 type JobMutationResult struct {
-	Changed bool
+	Changed        bool
 	LifecycleWrite bool
 	PreviousStatus models.JobStatus
 }
@@ -24,6 +25,7 @@ type DatabaseInterface interface {
 	GetWorkflowJobByID(ctx context.Context, jobID int64) (models.WorkflowJob, error)
 	GetWorkflowJobsByRunID(ctx context.Context, runID int64) ([]models.WorkflowJob, error)
 	GetCurrentJobCounts(ctx context.Context) (int, int, error)
+	ObserveJobCounts(ctx context.Context) (models.MetricsUpdateEvent, error)
 
 	// Workflow Runs
 	AddOrUpdateRun(ctx context.Context, workflowRun models.WorkflowRun, eventTimestamp time.Time) (bool, error)
@@ -40,7 +42,7 @@ type DatabaseInterface interface {
 	// Metrics Snapshots
 	InsertMetricsSnapshot(ctx context.Context, running, queued int) error
 	GetMetricsHistory(ctx context.Context, since time.Duration) ([]models.MetricsSnapshot, error)
-	GetMetricsSummary(ctx context.Context, since time.Duration) (map[string]float64, error)
+	GetMetricsSummary(ctx context.Context, since time.Duration) (map[string]float64, models.MetricsUpdateEvent, error)
 
 	// Webhook Events
 	StoreWebhookEvent(ctx context.Context, event *models.OrderedEvent) error
@@ -72,8 +74,11 @@ type DatabaseInterface interface {
 // run concurrently with the (single) writer instead of being serialized
 // behind it.
 type DBWrapper struct {
-	writeDB *sql.DB
-	readDB  *sql.DB
+	writeDB              *sql.DB
+	readDB               *sql.DB
+	countObservationOnce sync.Once
+	countObservationGate chan struct{}
+	countRevision        int64
 }
 
 // NewDBWrapper creates a new DBWrapper instance backed by separate write and

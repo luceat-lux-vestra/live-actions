@@ -14,7 +14,8 @@ import (
 )
 
 type WorkflowRunHandler struct {
-	db database.DatabaseInterface
+	db            database.DatabaseInterface
+	refreshCounts func()
 }
 
 func NewWorkflowRunHandler(db database.DatabaseInterface) *WorkflowRunHandler {
@@ -77,6 +78,10 @@ func (h *WorkflowRunHandler) HandleEvent(eventData []byte, sequence *models.Even
 			zap.Time("event_timestamp", sequence.Timestamp),
 			zap.String("delivery_id", sequence.DeliveryID))
 		return nil
+	}
+
+	if h.refreshCounts != nil {
+		h.refreshCounts()
 	}
 
 	// Send SSE event for workflow run update

@@ -77,11 +77,16 @@ func SetupAndRun(staticFS embed.FS) {
 	ctx := context.Background()
 
 	cleanupService := services.NewCleanupService(cfg, db, ctx)
-	metricsService := services.NewMetricsUpdateService(db, 2*time.Second, ctx)
+	metricsService := services.NewMetricsUpdateService(db, 2*time.Second, ctx, handlers.SendMetricsUpdate)
 
 	handlers.InitSSEHandler()
 	sseHandler := handlers.GetSSEHandler()
-	webhookHandler := handlers.NewWebhookHandler(cfg, db)
+	webhookHandler := handlers.NewWebhookHandlerWithCountRefresh(cfg, db, func() {
+		// Without a connected viewer the periodic sample is sufficient.
+		if sseHandler.SubscriberCount() > 0 {
+			metricsService.RequestCountRefresh()
+		}
+	})
 	apiHandler := handlers.NewAPIHandler(cfg, db)
 	metricsHandler := handlers.NewMetricsHandler()
 
@@ -148,7 +153,7 @@ func SetupAndRun(staticFS embed.FS) {
 	r.GET("/api/analytics/failures", handlers.ValidateOrigin(), apiHandler.GetFailureAnalytics())
 	r.GET("/api/analytics/labels", handlers.ValidateOrigin(), apiHandler.GetLabelDemand())
 	r.GET("/api/repositories", handlers.ValidateOrigin(), apiHandler.GetRepositories())
-	r.GET("/events", handlers.ValidateSSEOrigin(), sseHandler.HandleSSE())
+	r.GET("/events", handlers.ValidateSSEOrigin(), sseHandler.HandleSSE(metricsService.RequestCountRefresh))
 	r.GET("/metrics", metricsHandler.Metrics())
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
