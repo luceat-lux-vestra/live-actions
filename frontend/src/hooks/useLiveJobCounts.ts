@@ -42,7 +42,14 @@ export function useLiveJobCounts() {
   const latest = useRef<Observation | null>(null)
   const pending = useRef<Observation | null>(null)
   const legacyMode = useRef(false)
+  const streamStart = useRef<{ observation: Observation | null } | null>(null)
   const currentObservation = useCallback(() => latest.current, [])
+  const beginStream = useCallback(() => {
+    // The first snapshot on a newly opened, active EventSource can
+    // establish the server epoch without depending on chart availability.
+    streamStart.current = { observation: latest.current }
+    pending.current = null
+  }, [])
 
   const display = useCallback((next: Counts) => {
     setCounts(previous => previous?.running === next.running && previous.queued === next.queued
@@ -65,6 +72,14 @@ export function useLiveJobCounts() {
     if (!values) return
     const next = { ...values, epoch: data.epoch, revision: data.revision }
     const previous = latest.current
+    const opening = streamStart.current
+    streamStart.current = null
+    if (opening && previous?.epoch === opening.observation?.epoch &&
+      (previous?.epoch !== next.epoch || legacyMode.current)) {
+      pending.current = null
+      publish(next)
+      return
+    }
     if (legacyMode.current || (previous && previous.epoch !== next.epoch)) {
       // Buffer the latest candidate without trusting its server identity
       // until a REST reconciliation establishes that epoch.
@@ -100,5 +115,5 @@ export function useLiveJobCounts() {
     publish(next)
   }, [display, publish])
 
-  return { counts, currentObservation, acceptSSE, acceptREST }
+  return { counts, currentObservation, beginStream, acceptSSE, acceptREST }
 }

@@ -53,7 +53,7 @@ export default function App() {
 
   // Counts use ordered SSE snapshots, with REST for reconciliation.
   // Charts remain on the existing 30s REST cadence.
-  const { counts, currentObservation, acceptSSE, acceptREST } = useLiveJobCounts()
+  const { counts, currentObservation, beginStream, acceptSSE, acceptREST } = useLiveJobCounts()
   const [workflowRefresh, bumpWorkflowRefresh] = useThrottledLive(0, { intervalMs: 5_000 })
   const workflowRefreshTickRef = useRef(0)
   const [checkRefresh, bumpCheckRefresh] = useThrottledLive(0)
@@ -100,6 +100,7 @@ export default function App() {
   }, [period, currentObservation, acceptREST])
 
   const { connected } = useSSE({
+    onStreamOpen: beginStream,
     onMetricsUpdate: acceptSSE,
     onExternalChecksUpdate: () => {
       checkRefreshTickRef.current += 1

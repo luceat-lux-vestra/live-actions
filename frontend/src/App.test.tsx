@@ -197,4 +197,28 @@ describe('native metrics refresh', () => {
       error.mockRestore()
     }
   })
+
+  it('keeps live counts available across a reconnect when chart REST fails', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      getMetrics.mockRejectedValue(new Error('chart unavailable'))
+      render(<App />)
+      await screen.findByText(/Metrics refresh failed/)
+      const callbacks = useSSE.mock.lastCall![0]
+      act(() => {
+        callbacks.onStreamOpen()
+        callbacks.onMetricsUpdate({ running_jobs: 4, queued_jobs: 1, running_runs: 2, queued_runs: 1, epoch: 'old', revision: 90 })
+      })
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('4:1')
+      act(() => {
+        callbacks.onStreamOpen()
+        callbacks.onMetricsUpdate({ running_jobs: 0, queued_jobs: 0, running_runs: 0, queued_runs: 0, epoch: 'new', revision: 1 })
+      })
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('0:0')
+      expect(screen.getByTestId('run-counts')).toHaveTextContent('0:0')
+      expect(screen.getByText(/Metrics refresh failed/)).toBeInTheDocument()
+    } finally {
+      error.mockRestore()
+    }
+  })
 })

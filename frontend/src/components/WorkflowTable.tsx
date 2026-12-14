@@ -209,7 +209,10 @@ export function WorkflowTable({ ready, refreshSignal, repo, status, connected = 
   const scopeKey = JSON.stringify([repo, status])
   const queryKey = JSON.stringify([page, repo, status])
   const [snapshot, setSnapshot] = useState<{
-    key: string; scope: string; data: WorkflowRunsResponse
+    key: string; data: WorkflowRunsResponse
+  } | null>(null)
+  const [pageInfo, setPageInfo] = useState<{
+    scope: string; pagination: WorkflowRunsResponse['pagination']
   } | null>(null)
   const [failedKey, setFailedKey] = useState<string | null>(null)
 
@@ -217,13 +220,16 @@ export function WorkflowTable({ ready, refreshSignal, repo, status, connected = 
     try {
       const response = await getWorkflowRuns(page, 15, repo, status, signal)
       if (signal.aborted) return
+      // Even an out-of-range successful response has authoritative
+      // navigation metadata for this filter scope.
+      setPageInfo({ scope: scopeKey, pagination: response.pagination })
+      setFailedKey(null)
       const lastPage = Math.max(1, response.pagination.total_pages)
       if (page > lastPage) {
         setPage(lastPage)
         return
       }
-      setSnapshot({ key: queryKey, scope: scopeKey, data: response })
-      setFailedKey(null)
+      setSnapshot({ key: queryKey, data: response })
     } catch (err) {
       if (signal.aborted) return
       console.error('Failed to load workflow runs', err)
@@ -235,7 +241,7 @@ export function WorkflowTable({ ready, refreshSignal, repo, status, connected = 
 
   const current = snapshot?.key === queryKey ? snapshot : null
   const runs = current?.data?.workflow_runs ?? []
-  const pagination = snapshot?.scope === scopeKey ? snapshot.data.pagination : undefined
+  const pagination = pageInfo?.scope === scopeKey ? pageInfo.pagination : undefined
   const failed = failedKey === queryKey
   const loading = !current?.data && !failed
   const totalPages = pagination?.total_pages ?? 1

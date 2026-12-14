@@ -86,4 +86,28 @@ describe('ordered live job counts', () => {
     act(() => result.current.acceptREST(rest('b', 1, 2), result.current.currentObservation()))
     expect(result.current.counts?.running).toBe(2)
   })
+
+  it('adopts a restarted server on the new active stream even if chart REST fails', () => {
+    const { result } = renderHook(useLiveJobCounts)
+    act(() => result.current.acceptSSE(sse('old', 90, 9)))
+    const before = result.current.currentObservation()
+    act(() => result.current.beginStream())
+    act(() => result.current.acceptSSE(sse('new', 1, 0)))
+    expect(result.current.counts?.running).toBe(0)
+    act(() => result.current.acceptREST(rest('old', 91, 8), before))
+    act(() => result.current.acceptSSE(sse('old', 92, 7)))
+    expect(result.current.counts?.running).toBe(0)
+    act(() => result.current.acceptSSE(sse('new', 2, 1)))
+    expect(result.current.counts?.running).toBe(1)
+  })
+
+  it('does not let a stream opened before a new REST epoch restore the old epoch', () => {
+    const { result } = renderHook(useLiveJobCounts)
+    act(() => result.current.acceptSSE(sse('old', 90, 9)))
+    const before = result.current.currentObservation()
+    act(() => result.current.beginStream())
+    act(() => result.current.acceptREST(rest('new', 1, 0), before))
+    act(() => result.current.acceptSSE(sse('old', 91, 8)))
+    expect(result.current.counts?.running).toBe(0)
+  })
 })
