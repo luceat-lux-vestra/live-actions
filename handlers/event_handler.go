@@ -18,9 +18,9 @@ type EventHandler interface {
 }
 
 type WebhookHandler struct {
-	db              database.DatabaseInterface
-	handlers        map[string]EventHandler
-	orderingService *services.EventOrderingService
+	db               database.DatabaseInterface
+	handlers         map[string]EventHandler
+	orderingService  *services.EventOrderingService
 	reviewClassifier *models.ReviewClassifier
 }
 
