@@ -118,7 +118,10 @@ function RunRow({ run, refresh, connected }: { run: WorkflowRun; refresh: number
       setFailed(true)
     }
   }, [run.id])
-  useQueuedRefresh(expanded, load, refresh, connected, run.run_attempt ?? 0, { refreshOnDisconnect: false })
+  useQueuedRefresh(expanded, load, refresh, connected, 0, {
+    refreshOnDisconnect: false,
+    generationKey: run.run_attempt ?? 0,
+  })
 
   return (
     <>

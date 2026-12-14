@@ -1,11 +1,13 @@
 package handlers
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -578,4 +580,56 @@ func TestSSEHandler_HandleSSE_JSONMarshalError(t *testing.T) {
 	body := w.Body.String()
 	assert.Contains(t, body, "connected", "Handler should still send initial connection event")
 	assert.NotContains(t, body, "bad_event", "Bad event should not appear in output")
+}
+
+func TestNewSubscriberReceivesCachedCountsWithoutRebroadcast(t *testing.T) {
+	setupSSETest()
+	handler := &SSEHandler{}
+	first := models.MetricsUpdateEvent{Epoch: "server", Revision: 1, RunningJobs: 2}
+	handler.sendCountSnapshot(first)
+	one := handler.subscribe()
+	require.Equal(t, first, (<-one.counts).Data)
+
+	two := handler.subscribe()
+	require.Equal(t, first, (<-two.counts).Data)
+	require.Empty(t, one.counts)
+
+	next := models.MetricsUpdateEvent{Epoch: "server", Revision: 2, RunningJobs: 1}
+	handler.sendCountSnapshot(next)
+	require.Equal(t, next, (<-one.counts).Data)
+	require.Equal(t, next, (<-two.counts).Data)
+}
+
+func TestSSEStreamSurvivesServerWriteTimeout(t *testing.T) {
+	setupSSETest()
+	handler := &SSEHandler{}
+	router := gin.New()
+	router.GET("/events", handler.HandleSSE())
+	server := httptest.NewUnstartedServer(router)
+	server.Config.WriteTimeout = 250 * time.Millisecond
+	server.Start()
+	defer server.Close()
+
+	client := server.Client()
+	client.Timeout = 3 * time.Second
+	resp, err := client.Get(server.URL + "/events")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	scanner := bufio.NewScanner(resp.Body)
+	readData := func() string {
+		t.Helper()
+		for scanner.Scan() {
+			if strings.HasPrefix(scanner.Text(), "data:") {
+				return scanner.Text()
+			}
+		}
+		t.Fatalf("stream ended: %v", scanner.Err())
+		return ""
+	}
+	require.Contains(t, readData(), "connected")
+	// Wait beyond the ordinary HTTP response timeout, then publish.
+	time.Sleep(2 * server.Config.WriteTimeout)
+	handler.sendCountSnapshot(models.MetricsUpdateEvent{Epoch: "server", Revision: 1, RunningJobs: 2})
+	require.Contains(t, readData(), "metrics_update")
 }

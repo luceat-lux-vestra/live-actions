@@ -11,6 +11,9 @@ import type {
 // End-to-end budget for a JSON request, including CSRF recovery and body
 // consumption. The shared CSRF flight also has its own independent budget.
 const requestTimeoutMs = 15_000
+// History responses can include a month of two-second samples. Retain a
+// finite, endpoint-specific budget rather than applying the small-JSON limit.
+const metricsRequestTimeoutMs = 60_000
 
 let csrfToken: string | null = null
 
@@ -31,6 +34,7 @@ function abortError(): DOMException {
 async function withRequestDeadline<T>(
   parent: AbortSignal | undefined,
   run: (signal: AbortSignal) => Promise<T>,
+  timeoutMs = requestTimeoutMs,
 ): Promise<T> {
   if (parent?.aborted) throw abortError()
   const controller = new AbortController()
@@ -39,7 +43,7 @@ async function withRequestDeadline<T>(
   parent?.addEventListener('abort', cancel, { once: true })
   const timer = setTimeout(() => {
     controller.abort(new DOMException('Request deadline exceeded', 'TimeoutError'))
-  }, requestTimeoutMs)
+  }, timeoutMs)
   let onAbort: (() => void) | undefined
   try {
     return await new Promise<T>((resolve, reject) => {
@@ -135,8 +139,8 @@ function headers(): Record<string, string> {
   return h
 }
 
-async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
-  return withRequestDeadline(signal, (requestSignal) => fetchJsonWithinDeadline<T>(url, requestSignal))
+async function fetchJson<T>(url: string, signal?: AbortSignal, timeoutMs = requestTimeoutMs): Promise<T> {
+  return withRequestDeadline(signal, (requestSignal) => fetchJsonWithinDeadline<T>(url, requestSignal), timeoutMs)
 }
 
 class HttpError extends Error {
@@ -199,7 +203,7 @@ export async function getWorkflowJobs(
 }
 
 export async function getMetrics(period: Period, signal?: AbortSignal): Promise<MetricsResponse> {
-  return fetchJson(`/api/metrics/query_range?period=${period}`, signal)
+  return fetchJson(`/api/metrics/query_range?period=${period}`, signal, metricsRequestTimeoutMs)
 }
 
 export async function getFailureAnalytics(

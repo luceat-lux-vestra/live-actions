@@ -2,6 +2,9 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
@@ -30,8 +33,9 @@ const defaultCoalesceInterval = 500 * time.Millisecond
 type SSEHandler struct {
 	coalescer *sseCoalescer
 
-	mu   sync.Mutex
-	subs map[*sseSubscriber]struct{}
+	mu           sync.Mutex
+	subs         map[*sseSubscriber]struct{}
+	latestCounts *SSEEvent
 }
 
 // sseSubscriber represents a single connected SSE client. Each connected
@@ -199,6 +203,9 @@ func (h *SSEHandler) subscribe() *sseSubscriber {
 		h.subs = make(map[*sseSubscriber]struct{})
 	}
 	h.subs[s] = struct{}{}
+	if h.latestCounts != nil {
+		s.counts <- *h.latestCounts
+	}
 	h.mu.Unlock()
 	return s
 }
@@ -225,37 +232,58 @@ func (h *SSEHandler) SubscriberCount() int {
 // subscriberCount is retained as a lower-case alias for older test call sites.
 func (h *SSEHandler) subscriberCount() int { return h.SubscriberCount() }
 
-func (h *SSEHandler) HandleSSE(onSubscribe ...func()) gin.HandlerFunc {
+// Bound each network write, not the lifetime of a healthy idle stream.
+const sseWriteTimeout = 30 * time.Second
+
+func (h *SSEHandler) HandleSSE() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
 		c.Header("Connection", "keep-alive")
 
+		// Gin 1.9.1 exposes the underlying writer. Use it for flushing so
+		// ResponseController can report transport errors rather than Gin's
+		// void Flush wrapper. Writes still go through Gin for bookkeeping.
+		var writer http.ResponseWriter = c.Writer
+		if unwrapper, ok := writer.(interface{ Unwrap() http.ResponseWriter }); ok {
+			writer = unwrapper.Unwrap()
+		}
+		controller := http.NewResponseController(writer)
+		setDeadline := func(deadline time.Time) bool {
+			err := controller.SetWriteDeadline(deadline)
+			// In-memory response recorders do not implement deadlines.
+			return err == nil || errors.Is(err, http.ErrNotSupported)
+		}
+		writeFrame := func(kind string, data interface{}) bool {
+			payload, err := json.Marshal(data)
+			if err != nil {
+				logger.Logger.Error("Failed to marshal SSE event", zap.Error(err))
+				return true
+			}
+			if !setDeadline(time.Now().Add(sseWriteTimeout)) {
+				return false
+			}
+			if _, err := fmt.Fprintf(c.Writer, "event:%s\ndata:%s\n\n", kind, payload); err != nil {
+				return false
+			}
+			if err := controller.Flush(); err != nil {
+				return false
+			}
+			// An idle stream must not inherit an expired write deadline.
+			return setDeadline(time.Time{})
+		}
+
 		sub := h.subscribe()
 		defer h.unsubscribe(sub)
 
-		// Send initial connection event
-		c.SSEvent("message", map[string]interface{}{
+		if !writeFrame("message", map[string]interface{}{
 			"type": "connected",
 			"data": map[string]string{
 				"message":   "SSE connection established",
 				"timestamp": time.Now().Format(time.RFC3339),
 			},
-		})
-		c.Writer.Flush()
-		// A new stream needs a fresh count even when no workflow changes.
-		if len(onSubscribe) > 0 && onSubscribe[0] != nil {
-			onSubscribe[0]()
-		}
-
-		writeEvent := func(event SSEEvent) {
-			jsonData, err := json.Marshal(event)
-			if err != nil {
-				logger.Logger.Error("Failed to marshal SSE event", zap.Error(err))
-				return
-			}
-			c.SSEvent("message", string(jsonData))
-			c.Writer.Flush()
+		}) {
+			return
 		}
 
 		keepalive := time.NewTicker(30 * time.Second)
@@ -264,32 +292,38 @@ func (h *SSEHandler) HandleSSE(onSubscribe ...func()) gin.HandlerFunc {
 		for {
 			select {
 			case event := <-sub.ch:
-				writeEvent(event)
+				if !writeFrame("message", event) {
+					return
+				}
 			case event := <-sub.counts:
-				writeEvent(event)
-
+				if !writeFrame("message", event) {
+					return
+				}
 			case <-c.Request.Context().Done():
 				logger.Logger.Debug("SSE client disconnected")
 				return
-
 			case <-keepalive.C:
-				c.SSEvent("ping", map[string]string{
+				if !writeFrame("ping", map[string]string{
 					"timestamp": time.Now().Format(time.RFC3339),
-				})
-				c.Writer.Flush()
+				}) {
+					return
+				}
 			}
 		}
 	}
 }
 
 // sendCountSnapshot replaces the pending absolute count for each subscriber.
-// Only this method writes the count slot; the stream writer only receives.
+// This method replaces count slots; subscribe seeds the initial slot.
 // The registry lock serializes replacements without waiting for slow clients.
 func (h *SSEHandler) sendCountSnapshot(update models.MetricsUpdateEvent) {
 	event := SSEEvent{Type: "metrics_update", Data: update}
 	metrics.GetRegistry().SSEEventsBroadcastTotal.WithLabelValues(event.Type).Inc()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	// The periodic worker initializes this even with no subscribers.
+	// Connecting viewers reuse it without triggering a read or broadcast.
+	h.latestCounts = &event
 	for sub := range h.subs {
 		select {
 		case <-sub.counts:

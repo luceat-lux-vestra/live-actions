@@ -12,7 +12,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// Bound viewer-driven reads to ten per second in sustained bursts while
+// Bound committed-change reads to ten per second in sustained bursts while
 // keeping the first read after idle immediate. History cadence is independent.
 const minCountRefreshInterval = 100 * time.Millisecond
 

@@ -118,3 +118,17 @@ func TestObservationGateHonorsCancellation(t *testing.T) {
 		t.Fatal("canceled observation did not return while gate was occupied")
 	}
 }
+
+func TestMetricsSummaryRejectsFailedPeriodAggregate(t *testing.T) {
+	db := newTestDB(t).(*DBWrapper)
+	ctx := context.Background()
+
+	_, err := db.writeDB.ExecContext(ctx, "DROP TABLE metrics_snapshots")
+	require.NoError(t, err)
+	// Live counts remain available independently of the historical aggregate.
+	_, err = db.ObserveJobCounts(ctx)
+	require.NoError(t, err)
+	_, observation, err := db.GetMetricsSummary(ctx, time.Hour)
+	require.ErrorContains(t, err, "failed to get peak demand")
+	require.Equal(t, models.MetricsUpdateEvent{}, observation)
+}

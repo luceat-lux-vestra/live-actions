@@ -111,10 +111,10 @@ export function useLiveJobCounts() {
     if (!values) return
     const previous = latest.current
     // A pre-reconnect request cannot establish a new epoch or legacy mode.
-    // Once the stream's first observation has been handled, a newer
-    // revision in the already accepted epoch is still safe to apply.
+    // A newer revision in the already accepted epoch is safe even before
+    // the first stream snapshot: it cannot establish a different epoch.
     if (request.streamGeneration !== streamGeneration.current) {
-      if (streamStart.current === null && previous &&
+      if (previous &&
           data.job_counts_epoch === previous.epoch &&
           validRevision(data.job_counts_revision) && data.job_counts_revision > previous.revision) {
         publish({ ...values, epoch: previous.epoch, revision: data.job_counts_revision })

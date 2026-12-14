@@ -125,6 +125,25 @@ describe('native workflow background refresh', () => {
     expect(getWorkflowRuns).toHaveBeenCalledTimes(3)
   })
 
+  it('cancels an older jobs request when the run advances to a new attempt', async () => {
+    const previous = deferred<{ workflow_jobs: typeof job[] }>()
+    getWorkflowRuns.mockResolvedValueOnce(response([run], 1))
+      .mockResolvedValue(response([{ ...run, run_attempt: 2 }], 1))
+    getWorkflowJobs.mockReturnValueOnce(previous.promise)
+      .mockResolvedValue({ workflow_jobs: [{ ...job, id: 11, name: 'Current attempt tests', run_attempt: 2 }] })
+    const { rerender } = render(<WorkflowTable ready refreshSignal={0} repo="" status="" />)
+    const row = (await screen.findByRole('link', { name: '#1' })).closest('tr')!
+    fireEvent.click(row)
+    await waitFor(() => expect(getWorkflowJobs).toHaveBeenCalledTimes(1))
+    const oldSignal = getWorkflowJobs.mock.calls[0][1] as AbortSignal
+    rerender(<WorkflowTable ready refreshSignal={1} repo="" status="" />)
+    await screen.findByText('Current attempt tests')
+    expect(oldSignal.aborted).toBe(true)
+    await act(async () => { previous.resolve({ workflow_jobs: [] }) })
+    expect(screen.getByText('Current attempt tests')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: '#1' }).closest('tr')).toBe(row)
+  })
+
   it('keeps the expanded run on a rerun and refreshes its attempt evidence', async () => {
     getWorkflowRuns.mockResolvedValueOnce(response([run], 1))
       .mockResolvedValue(response([{ ...run, run_attempt: 2 }], 1))

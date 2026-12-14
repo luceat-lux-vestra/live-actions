@@ -12,10 +12,10 @@ export function useQueuedRefresh(
   refreshSignal: number,
   connected: boolean,
   retry: number,
-  { refreshOnDisconnect = true }: { refreshOnDisconnect?: boolean } = {},
+  { refreshOnDisconnect = true, generationKey = 0 }: { refreshOnDisconnect?: boolean; generationKey?: number } = {},
 ) {
   const requestRef = useRef<(() => void) | null>(null)
-  const previous = useRef({ refreshSignal, connected, retry })
+  const previous = useRef({ refreshSignal, connected, retry, generationKey })
 
   useEffect(() => {
     if (!ready) return
@@ -57,14 +57,16 @@ export function useQueuedRefresh(
       controller.abort()
       requestRef.current = null
     }
-  }, [ready, load])
+  }, [ready, load, generationKey])
 
   useEffect(() => {
     const old = previous.current
-    previous.current = { refreshSignal, connected, retry }
+    previous.current = { refreshSignal, connected, retry, generationKey }
+    // The generation effect has already started a fresh request.
+    if (old.generationKey !== generationKey) return
     const connectionRefresh = old.connected !== connected && (connected || refreshOnDisconnect)
     if (old.refreshSignal !== refreshSignal || connectionRefresh || old.retry !== retry) {
       requestRef.current?.()
     }
-  }, [refreshSignal, connected, retry, refreshOnDisconnect])
+  }, [refreshSignal, connected, retry, refreshOnDisconnect, generationKey])
 }

@@ -195,6 +195,28 @@ describe('CSRF refresh coordination', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
+  it('allows metrics history beyond the small JSON deadline but bounds the request', async () => {
+    vi.useFakeTimers()
+    const slow = deferred<unknown>()
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: () => slow.promise })
+      .mockResolvedValueOnce({ ok: true, json: () => new Promise(() => {}) })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const first = client.getMetrics('month')
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(false)
+    slow.resolve({ current_metrics: {} })
+    await expect(first).resolves.toEqual({ current_metrics: {} })
+
+    const stalled = client.getMetrics('month')
+    const rejected = expect(stalled).rejects.toMatchObject({ name: 'TimeoutError' })
+    await vi.advanceTimersByTimeAsync(60_000)
+    await rejected
+    expect(fetchMock.mock.calls[1][1].signal.aborted).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('bounds initialization even when CSRF body parsing never settles', async () => {
     vi.useFakeTimers()
     const stalled = deferred<unknown>()

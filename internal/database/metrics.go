@@ -48,8 +48,9 @@ func (d *DBWrapper) GetMetricsHistory(ctx context.Context, since time.Duration) 
 	return snapshots, rows.Err()
 }
 
-// GetMetricsSummary computes running_jobs, queued_jobs, avg_queue_time, and peak_demand
-// from the database for the given time window.
+// GetMetricsSummary returns ordered live counts and period aggregates.
+// The summary is all-or-nothing: an aggregate query failure is reported to
+// the caller rather than presenting an unknown value as a measured zero.
 func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) (map[string]float64, models.MetricsUpdateEvent, error) {
 	result := map[string]float64{
 		"running_jobs":   0,
