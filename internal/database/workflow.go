@@ -264,9 +264,10 @@ func (db *DBWrapper) AddOrUpdateRun(ctx context.Context, workflowRun models.Work
 	return true, nil
 }
 
-// runHasJobStatus matches the existing job-level workflow filters. Keep
-// summary counts and filtered runs on the same attempt-aware predicate.
-const runHasJobStatus = "EXISTS (SELECT 1 FROM workflow_jobs WHERE workflow_jobs.run_id = workflow_runs.id AND workflow_jobs.status = ? AND (workflow_jobs.run_attempt = 0 OR workflow_jobs.run_attempt >= workflow_runs.run_attempt))"
+// runJobStatusMatch is the shared attempt-aware predicate for job-level
+// workflow filters and summary run counts.
+const runJobStatusMatch = "workflow_jobs.run_id = workflow_runs.id AND workflow_jobs.status = ? AND (workflow_jobs.run_attempt = 0 OR workflow_jobs.run_attempt >= workflow_runs.run_attempt)"
+const runHasJobStatus = "EXISTS (SELECT 1 FROM workflow_jobs WHERE " + runJobStatusMatch + ")"
 
 // GetWorkflowRunsPaginated retrieves workflow runs with pagination support.
 // If repo is non-empty, results are filtered to that repository.
@@ -553,13 +554,13 @@ func (db *DBWrapper) CleanupStaleJobs(ctx context.Context, threshold time.Durati
 // currentJobCountsProjection preserves the global job-count semantics used
 // for gauges and history. Both count readers use the same bound statuses.
 const currentJobCountsProjection = `
-	COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0),
-	COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0)`
+	(SELECT COUNT(*) FROM workflow_jobs WHERE status = ?),
+	(SELECT COUNT(*) FROM workflow_jobs WHERE status = ?)`
 
 func (db *DBWrapper) GetCurrentJobCounts(ctx context.Context) (int, int, error) {
 	var running, queued int
 	err := db.readDB.QueryRowContext(ctx,
-		"SELECT "+currentJobCountsProjection+" FROM workflow_jobs",
+		"SELECT "+currentJobCountsProjection,
 		models.JobStatusInProgress, models.JobStatusQueued,
 	).Scan(&running, &queued)
 	if err != nil {
@@ -595,8 +596,7 @@ func (db *DBWrapper) ObserveJobCounts(ctx context.Context) (models.MetricsUpdate
 	err := db.readDB.QueryRowContext(ctx,
 		"SELECT "+currentJobCountsProjection+
 			", (SELECT COUNT(*) FROM workflow_runs WHERE status = ?)"+
-			", (SELECT COUNT(*) FROM workflow_runs WHERE "+runHasJobStatus+")"+
-			" FROM workflow_jobs",
+			", (SELECT COUNT(DISTINCT workflow_runs.id) FROM workflow_jobs JOIN workflow_runs ON "+runJobStatusMatch+")",
 		models.JobStatusInProgress, models.JobStatusQueued,
 		models.JobStatusInProgress, models.JobStatusQueued,
 	).Scan(&counts.RunningJobs, &counts.QueuedJobs, &counts.RunningRuns, &counts.QueuedRuns)

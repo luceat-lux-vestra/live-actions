@@ -58,6 +58,8 @@ func TestObservationRunCountsMatchGlobalFilters(t *testing.T) {
 		{1, 2, models.JobStatusQueued},
 		{2, 0, models.JobStatusQueued},
 		{3, 1, models.JobStatusQueued},
+		{3, 3, models.JobStatusQueued},
+		{5, 2, models.JobStatusQueued},
 	} {
 		job := newJob(int64(i+1), spec.status)
 		job.RunID = spec.runID
@@ -68,9 +70,15 @@ func TestObservationRunCountsMatchGlobalFilters(t *testing.T) {
 	counts, err := db.ObserveJobCounts(ctx)
 	require.NoError(t, err)
 	require.Equal(t, 2, counts.RunningJobs)
-	require.Equal(t, 4, counts.QueuedJobs)
+	// The older attempt and orphan are counted as jobs, but do not create
+	// additional matching workflow runs.
+	require.Equal(t, 6, counts.QueuedJobs)
 	require.Equal(t, 1, counts.RunningRuns)
-	require.Equal(t, 2, counts.QueuedRuns)
+	require.Equal(t, 3, counts.QueuedRuns)
+	running, queued, err := db.GetCurrentJobCounts(ctx)
+	require.NoError(t, err)
+	require.Equal(t, counts.RunningJobs, running)
+	require.Equal(t, counts.QueuedJobs, queued)
 	for _, spec := range []struct {
 		status models.JobStatus
 		count  int

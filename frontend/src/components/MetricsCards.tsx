@@ -16,7 +16,7 @@ function RunJobCount({ runs, jobs }: { runs: number | null; jobs: number | null 
   return (
     <span className="flex flex-wrap items-baseline gap-x-1">
       {runs ?? '—'}
-      {jobs !== null && <span className="text-xs font-normal text-gray-400">({jobs} {jobs === 1 ? 'job' : 'jobs'})</span>}
+      {jobs !== null && <span className="text-xs font-normal text-gray-400">{' '}({jobs} {jobs === 1 ? 'job' : 'jobs'})</span>}
     </span>
   )
 }
