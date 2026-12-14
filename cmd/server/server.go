@@ -88,7 +88,7 @@ func SetupAndRun(staticFS embed.FS) {
 
 	handlers.InitSSEHandler()
 	sseHandler := handlers.GetSSEHandler()
-	webhookHandler := handlers.NewWebhookHandler(cfg, db, classifier)
+	webhookHandler := handlers.NewWebhookHandlerWithCountRefresh(cfg, db, classifier, metricsService.RequestCountRefresh)
 	apiHandler := handlers.NewAPIHandler(cfg, db)
 	metricsHandler := handlers.NewMetricsHandler()
 

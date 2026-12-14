@@ -268,11 +268,11 @@ func (h *SSEHandler) HandleSSE() gin.HandlerFunc {
 	}
 }
 
-// SendMetricsUpdate publishes the periodic ordered current-count observation.
-// Coalescing preserves the latest sample when publication overlaps a flush.
+// SendMetricsUpdate publishes an ordered absolute count snapshot immediately.
+// The metrics service coalesces pending reads; clients reject older revisions.
 func SendMetricsUpdate(update models.MetricsUpdateEvent) {
 	if sseHandler != nil {
-		sseHandler.SendEventCoalesced("metrics_update", update)
+		sseHandler.SendEvent("metrics_update", update)
 	}
 }
 

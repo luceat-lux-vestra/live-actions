@@ -21,6 +21,8 @@ type MetricsUpdateService struct {
 	done     chan struct{}
 	mutex    sync.RWMutex
 	publish  func(models.MetricsUpdateEvent)
+	refresh  chan struct{}
+	last     *models.MetricsUpdateEvent
 }
 
 func NewMetricsUpdateService(db database.DatabaseInterface, interval time.Duration, ctx context.Context, publish func(models.MetricsUpdateEvent)) *MetricsUpdateService {
@@ -34,6 +36,7 @@ func NewMetricsUpdateService(db database.DatabaseInterface, interval time.Durati
 		cancel:   cancel,
 		done:     make(chan struct{}),
 		publish:  publish,
+		refresh:  make(chan struct{}, 1),
 	}
 }
 
@@ -53,6 +56,8 @@ func (s *MetricsUpdateService) Start() {
 			return
 		case <-ticker.C:
 			s.updateMetrics()
+		case <-s.refresh:
+			s.refreshCounts()
 		}
 	}
 }
@@ -60,6 +65,43 @@ func (s *MetricsUpdateService) Start() {
 func (s *MetricsUpdateService) Stop() {
 	s.cancel()
 	<-s.done // Wait for completion
+}
+
+// RequestCountRefresh signals a committed run/job change without waiting on
+// the database. A one-slot mailbox coalesces bursts; a commit during a read
+// can enqueue one trailing refresh. The existing service owns all reads.
+func (s *MetricsUpdateService) RequestCountRefresh() {
+	if s.ctx.Err() != nil {
+		return
+	}
+	select {
+	case s.refresh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *MetricsUpdateService) refreshCounts() {
+	counts, err := s.db.ObserveJobCounts(s.ctx)
+	if err != nil {
+		logger.Logger.Error("Failed to refresh current counts", zap.Error(err))
+		return
+	}
+	// Always publish the committed-change observation: a REST client may
+	// have seen an intermediate count even if the net change is zero.
+	s.publishCounts(counts, true)
+}
+
+func (s *MetricsUpdateService) publishCounts(counts models.MetricsUpdateEvent, committedChange bool) {
+	previous := s.last
+	s.last = &counts
+	if s.publish == nil {
+		return
+	}
+	if committedChange || previous == nil || previous.Epoch != counts.Epoch ||
+		previous.RunningJobs != counts.RunningJobs || previous.QueuedJobs != counts.QueuedJobs ||
+		previous.RunningRuns != counts.RunningRuns || previous.QueuedRuns != counts.QueuedRuns {
+		s.publish(counts)
+	}
 }
 
 func (s *MetricsUpdateService) updateMetrics() {
@@ -76,12 +118,10 @@ func (s *MetricsUpdateService) updateMetrics() {
 	running, queued := counts.RunningJobs, counts.QueuedJobs
 	s.registry.UpdateCurrentJobCounts(running, queued)
 
-	// Reuse this existing 2s sample even if counts have not changed.
-	// A client may have missed the previous event or observed an intervening
-	// REST count, so periodic snapshots must not depend on a change detector.
-	if s.publish != nil {
-		s.publish(counts)
-	}
+	// Retain periodic history/gauges and detect changes from cleanup or
+	// reconciliation paths. Unchanged samples need not be broadcast; the
+	// client also reconciles through REST on reconnect and its idle poll.
+	s.publishCounts(counts, false)
 
 	// Update per-label gauges
 	labelCounts, err := s.db.GetCurrentJobCountsByLabel(s.ctx)

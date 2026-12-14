@@ -17,9 +17,10 @@ import (
 )
 
 type WorkflowJobHandler struct {
-	mutex  sync.RWMutex
-	db     database.DatabaseInterface
-	config *config.Config
+	mutex         sync.RWMutex
+	db            database.DatabaseInterface
+	config        *config.Config
+	refreshCounts func()
 }
 
 func NewWorkflowJobHandler(config *config.Config, db database.DatabaseInterface) *WorkflowJobHandler {
@@ -80,8 +81,13 @@ func (h *WorkflowJobHandler) HandleEvent(eventData []byte, sequence *models.Even
 		return nil
 	}
 
+	// Both lifecycle and attempt-only commits can change the count projection.
+	// Signal only after a successful write, never on a rejected event.
+	if h.refreshCounts != nil {
+		h.refreshCounts()
+	}
+
 	// Both lifecycle and attempt-only commits invalidate the native job list.
-	// Current-count publication is handled by the existing periodic sampler.
 	update := models.WorkflowUpdateEvent{
 		Type:      "job",
 		ID:        event.WorkflowJob.ID,
