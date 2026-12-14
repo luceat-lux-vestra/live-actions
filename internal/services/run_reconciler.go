@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	reconciliationBatchSize    = 20
-	maxReconciliationRedirects = 3
+	reconciliationBatchSize        = 20
+	maxReconciliationRedirects     = 3
 	maxReconciliationResponseBytes = 2 << 20
 )
 
@@ -35,17 +35,21 @@ type runReconciliationStore interface {
 // RunReconciler repairs missing terminal workflow events without changing
 // webhook-only installations or treating elapsed time as a conclusion.
 type RunReconciler struct {
-	store    runReconciliationStore
-	client   *http.Client
-	host     string
-	apiBase  string
-	token    string
-	interval time.Duration
-	minAge   time.Duration
-	notify   func(models.WorkflowUpdateEvent)
-	cursor   int64
-	upperID  int64
-	retryAt  time.Time
+	jobStore   jobReconciliationStore
+	jobCursor  int64
+	jobUpperID int64
+	jobFirst   bool
+	store      runReconciliationStore
+	client     *http.Client
+	host       string
+	apiBase    string
+	token      string
+	interval   time.Duration
+	minAge     time.Duration
+	notify     func(models.WorkflowUpdateEvent)
+	cursor     int64
+	upperID    int64
+	retryAt    time.Time
 }
 
 // NewRunReconciler constructs a reconciler after validating the GitHub host,
@@ -67,8 +71,10 @@ func NewRunReconciler(store runReconciliationStore, host, token string, interval
 	case strings.HasSuffix(strings.ToLower(host), ".ghe.com"):
 		apiBase = "https://api." + host
 	}
+	jobStore, _ := store.(jobReconciliationStore)
 	return &RunReconciler{
-		store: store, host: host, apiBase: apiBase, token: token,
+		jobStore: jobStore,
+		store:    store, host: host, apiBase: apiBase, token: token,
 		interval: interval, minAge: minAge, notify: notify,
 		client: &http.Client{
 			Timeout:       10 * time.Second,
@@ -83,13 +89,13 @@ func NewRunReconciler(store runReconciliationStore, host, token string, interval
 func (r *RunReconciler) Run(ctx context.Context) {
 	ticker := time.NewTicker(r.interval)
 	defer ticker.Stop()
-	r.sweep(ctx)
+	r.sweepAll(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			r.sweep(ctx)
+			r.sweepAll(ctx)
 		}
 	}
 }
@@ -178,46 +184,13 @@ func (r *RunReconciler) reconcile(ctx context.Context, candidate database.RunRec
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	body, err := r.fetchReconciliation(ctx, endpoint)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+r.token)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	resp, err := r.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		if isReconciliationRateLimited(resp) {
-			now := time.Now()
-			r.retryAt = now.Add(max(r.interval, time.Minute))
-			if seconds, err := strconv.ParseInt(resp.Header.Get("Retry-After"), 10, 32); err == nil && seconds > 0 {
-				if until := now.Add(time.Duration(seconds) * time.Second); until.After(r.retryAt) {
-					r.retryAt = until
-				}
-			}
-			if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil && resp.Header.Get("X-RateLimit-Remaining") == "0" {
-				if until := time.Unix(reset, 0); until.After(r.retryAt) {
-					r.retryAt = until
-				}
-			}
-		}
-		return fmt.Errorf("GitHub workflow run API returned HTTP %d", resp.StatusCode)
-	}
-
 	var run struct {
 		models.WorkflowRun
 		Repository models.Repository `json:"repository"`
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReconciliationResponseBytes+1))
-	if err != nil {
-		return fmt.Errorf("read GitHub workflow run response: %w", err)
-	}
-	if len(body) > maxReconciliationResponseBytes {
-		return fmt.Errorf("GitHub workflow run response exceeds size limit")
 	}
 	if err := json.Unmarshal(body, &run); err != nil {
 		return fmt.Errorf("invalid GitHub workflow run response: %w", err)
@@ -263,6 +236,49 @@ func (r *RunReconciler) reconcile(ctx context.Context, candidate database.RunRec
 		}
 	}
 	return nil
+}
+
+// fetchReconciliation shares the same bounded HTTPS client and rate-limit
+// backoff between run and job lookups.
+func (r *RunReconciler) fetchReconciliation(ctx context.Context, endpoint string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+r.token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		if isReconciliationRateLimited(resp) {
+			now := time.Now()
+			r.retryAt = now.Add(max(r.interval, time.Minute))
+			if seconds, err := strconv.ParseInt(resp.Header.Get("Retry-After"), 10, 32); err == nil && seconds > 0 {
+				if until := now.Add(time.Duration(seconds) * time.Second); until.After(r.retryAt) {
+					r.retryAt = until
+				}
+			}
+			if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil && resp.Header.Get("X-RateLimit-Remaining") == "0" {
+				if until := time.Unix(reset, 0); until.After(r.retryAt) {
+					r.retryAt = until
+				}
+			}
+		}
+		return nil, fmt.Errorf("GitHub Actions API returned HTTP %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReconciliationResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read GitHub Actions response: %w", err)
+	}
+	if len(body) > maxReconciliationResponseBytes {
+		return nil, fmt.Errorf("GitHub Actions response exceeds size limit")
+	}
+	return body, nil
 }
 
 // isReconciliationRateLimited distinguishes GitHub's rate-limit responses

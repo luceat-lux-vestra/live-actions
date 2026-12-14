@@ -42,6 +42,11 @@ type DatabaseInterface interface {
 	// CompleteReconciledRun applies a confirmed completion only to an unchanged snapshot.
 	CompleteReconciledRun(ctx context.Context, candidate RunReconciliationCandidate, run models.WorkflowRun) (bool, error)
 
+	// Optional workflow job reconciliation shares the run reconciler's API budget.
+	JobReconciliationUpperID(ctx context.Context) (int64, error)
+	ListJobReconciliationCandidates(ctx context.Context, cutoff time.Time, afterID, throughID int64, limit int) ([]JobReconciliationCandidate, error)
+	CompleteReconciledJob(ctx context.Context, candidate JobReconciliationCandidate, job models.WorkflowJob) (bool, error)
+
 	// External check observations
 	StoreCheckRunObservation(ctx context.Context, event models.CheckRunEvent, deliveryID string, receivedAt time.Time) (bool, error)
 	ListCheckRunObservations(ctx context.Context, repositoryID, checkRunID, afterID int64, limit int) ([]models.CheckRunObservation, error)

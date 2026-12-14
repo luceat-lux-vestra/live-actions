@@ -107,7 +107,7 @@ The UI updates in real time via Server-Sent Events — no manual refresh needed.
 | `GITHUB_EVENTS` | `workflow_run,workflow_job` | Comma-separated event types for the WebSocket subscription (use `*` for all). |
 | `GITHUB_HOST` | `github.com` | GitHub host. Use your `<customer>.ghe.com` subdomain for Enterprise Cloud with data residency, or your GHES hostname for GitHub Enterprise Server. |
 
-### Optional workflow run reconciliation
+### Optional workflow run and job reconciliation
 
 By default, Live Actions continues to operate using webhooks only. If a
 completion delivery is lost, an old run can remain non-terminal.
@@ -117,9 +117,9 @@ To repair such runs using GitHub's authoritative state, configure:
 |----------|---------|-------------|
 | `RUN_RECONCILIATION_TOKEN` | unset (disabled) | Separate read-only GitHub token with Actions read permission for monitored repositories |
 | `RUN_RECONCILIATION_INTERVAL_MINUTES` | `15` | Interval between bounded reconciliation sweeps |
-| `RUN_RECONCILIATION_MIN_AGE_MINUTES` | `60` | Minimum age of the stored GitHub `updated_at` (or `created_at` if missing) before querying GitHub |
+| `RUN_RECONCILIATION_MIN_AGE_MINUTES` | `60` | Minimum age of the stored run update or local job update (with creation/start fallback) before querying GitHub; inferred stale jobs are eligible immediately |
 
-The service checks up to 20 eligible runs per sweep, starting at startup.
+The service checks up to 20 eligible runs and 20 eligible jobs per sweep, starting at startup. Both scans share the same API rate-limit backoff.
 Each scan captures a maximum run ID, so continuous new arrivals cannot
 indefinitely postpone revisiting older runs.
 It uses the configured `GITHUB_HOST` and validates stored run URLs against
@@ -134,8 +134,15 @@ the run start time if supplied and emits the existing workflow SSE update.
 No extra API calls occur without the separate reconciliation token, even
 when the WebSocket transport is configured.
 
-This repairs workflow run records, not individual job records; runner
-metrics and the existing stale-job cleanup are unchanged. Existing run
+Job reconciliation checks aged queued/running jobs and locally inferred
+stale jobs, including children of completed runs and jobs without a parent
+record. It validates the stored job URL, job ID, parent run ID and attempt,
+and applies only an authoritative completed response with a real conclusion
+and completion timestamp to an unchanged local snapshot. Unknown local
+attempts can be enriched; known attempts must match. Valid delayed completion
+webhooks can also repair stale jobs. Local cleanup is not a GitHub conclusion.
+Current counts and future snapshots reflect repairs; historical time-series
+samples and process-local counters are not backfilled. Existing run
 identity remains run ID, with the latest known attempt persisted. Higher known
 attempts may supersede earlier terminal states; lower or missing attempts cannot
 overwrite a known attempt. Existing rows have unknown attempt (0), and reopening

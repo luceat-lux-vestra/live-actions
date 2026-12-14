@@ -1,0 +1,132 @@
+package services
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gateixeira/live-actions/internal/database"
+	"github.com/gateixeira/live-actions/models"
+	"github.com/gateixeira/live-actions/pkg/logger"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+)
+
+func TestJobReconcilerValidatesAuthoritativeResponse(t *testing.T) {
+	logger.InitLogger("error")
+	candidate := database.JobReconciliationCandidate{
+		ID: 1, RunID: 10, RunAttempt: 1, Status: models.JobStatusStale,
+		HTMLURL: "https://github.com/owner/repo/actions/runs/10/job/1",
+	}
+	completed := `{"id":1,"run_id":10,"run_attempt":1,"status":"completed","conclusion":"success","started_at":"2026-01-01T00:00:00Z","completed_at":"2026-01-01T00:01:00Z"}`
+	for _, tc := range []struct {
+		name string
+		code int
+		body string
+		want bool
+	}{
+		{"completed", 200, completed, true},
+		{"active", 200, `{"id":1,"run_id":10,"run_attempt":1,"status":"in_progress"}`, false},
+		{"wrong parent", 200, strings.Replace(completed, "run_id\":10", "run_id\":11", 1), false},
+		{"wrong attempt", 200, strings.Replace(completed, "run_attempt\":1", "run_attempt\":2", 1), false},
+		{"missing attempt", 200, strings.Replace(completed, "run_attempt\":1", "run_attempt\":0", 1), false},
+		{"missing conclusion", 200, strings.Replace(completed, "success", "", 1), false},
+		{"trailing JSON", 200, completed + " {}", false},
+		{"too large", 200, completed + strings.Repeat(" ", maxReconciliationResponseBytes), false},
+		{"not found", 404, "", false},
+		{"rate limit", 429, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := new(database.MockDatabase)
+			var events []models.WorkflowUpdateEvent
+			if tc.want {
+				db.On("CompleteReconciledJob", mock.Anything, candidate, mock.MatchedBy(func(job models.WorkflowJob) bool {
+					return job.ID == 1 && job.RunID == 10 && job.RunAttempt == 1 &&
+						job.Conclusion == "success" && !job.CompletedAt.IsZero()
+				})).Return(true, nil).Once()
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path != "/repos/owner/repo/actions/jobs/1" || req.Header.Get("Authorization") != "Bearer test-token" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.WriteHeader(tc.code)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			r, err := NewRunReconciler(db, "github.com", "test-token", time.Minute, time.Hour, func(event models.WorkflowUpdateEvent) {
+				events = append(events, event)
+			})
+			require.NoError(t, err)
+			r.apiBase = srv.URL
+			_ = r.reconcileJob(context.Background(), candidate)
+			db.AssertExpectations(t)
+			if tc.want {
+				require.Len(t, events, 1)
+				require.Equal(t, "job", events[0].Type)
+				require.EqualValues(t, 1, events[0].ID)
+			} else {
+				require.Empty(t, events)
+			}
+			if tc.code == 429 {
+				require.True(t, r.retryAt.After(time.Now()))
+			}
+		})
+	}
+}
+
+func TestJobReconcilerRejectsUntrustedURLs(t *testing.T) {
+	r, err := NewRunReconciler(nil, "github.com", "test-token", time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	for _, raw := range []string{
+		"https://evil.example/owner/repo/actions/runs/10/job/1",
+		"https://github.com/owner/repo/actions/runs/11/job/1",
+		"https://github.com/owner/repo/actions/runs/10/job/2",
+		"https://github.com/../repo/actions/runs/10/job/1",
+		"http://github.com/owner/repo/actions/runs/10/job/1",
+	} {
+		_, err := r.jobEndpoint(database.JobReconciliationCandidate{ID: 1, RunID: 10, HTMLURL: raw})
+		require.Error(t, err)
+	}
+}
+
+func TestJobSweepPreservesCursorOnSharedRateLimit(t *testing.T) {
+	logger.InitLogger("error")
+	db := new(database.MockDatabase)
+	c := database.JobReconciliationCandidate{
+		ID: 1, RunID: 10, RunAttempt: 1,
+		HTMLURL: "https://github.com/owner/repo/actions/runs/10/job/1",
+	}
+	db.On("JobReconciliationUpperID", mock.Anything).Return(int64(1), nil).Once()
+	db.On("ListJobReconciliationCandidates", mock.Anything, mock.Anything, int64(0), int64(1), reconciliationBatchSize).
+		Return([]database.JobReconciliationCandidate{c}, nil).Twice()
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if requests.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"id":1,"run_id":10,"run_attempt":1,"status":"in_progress"}`)
+	}))
+	defer srv.Close()
+	r, err := NewRunReconciler(db, "github.com", "test-token", time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	r.apiBase = srv.URL
+	ctx := context.Background()
+	r.sweepJobs(ctx)
+	require.Zero(t, r.jobCursor)
+	require.EqualValues(t, 1, r.jobUpperID)
+	require.True(t, r.retryAt.After(time.Now()))
+	// Both scans must honor the same backoff. No mock DB reads expected.
+	r.sweepAll(ctx)
+	r.retryAt = time.Now().Add(-time.Second)
+	r.sweepJobs(ctx)
+	require.Zero(t, r.jobCursor)
+	require.Zero(t, r.jobUpperID)
+	db.AssertExpectations(t)
+}
