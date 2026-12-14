@@ -115,7 +115,12 @@ func (s *MetricsUpdateService) publishCounts(counts models.MetricsUpdateEvent, c
 	if s.publish == nil {
 		return
 	}
+	// ObserveJobCounts allocates one revision per successful observation on
+	// the shared DB wrapper. A gap means REST (or another observer) may
+	// have seen an intermediate value, even if the worker sees no change.
+	// Publish a corrective revision in that case, including after reconnect.
 	if committedChange || !hadLast || previous.Epoch != counts.Epoch ||
+		counts.Revision > previous.Revision+1 ||
 		previous.RunningJobs != counts.RunningJobs || previous.QueuedJobs != counts.QueuedJobs ||
 		previous.RunningRuns != counts.RunningRuns || previous.QueuedRuns != counts.QueuedRuns {
 		s.publish(counts)
@@ -137,8 +142,8 @@ func (s *MetricsUpdateService) updateMetrics() {
 	s.registry.UpdateCurrentJobCounts(running, queued)
 
 	// Retain periodic history/gauges and detect changes from cleanup or
-	// reconciliation paths. Unchanged samples need not be broadcast; the
-	// client also reconciles through REST on reconnect and its idle poll.
+	// reconciliation paths. Suppress unchanged consecutive observations;
+	// a revision gap still requires a corrective publication.
 	s.publishCounts(counts, false)
 
 	// Update per-label gauges

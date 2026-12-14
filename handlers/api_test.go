@@ -369,6 +369,36 @@ func TestGetWorkflowRuns_DatabaseError(t *testing.T) {
 	mockDB.AssertExpectations(t)
 }
 
+type metricsDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (w *metricsDeadlineRecorder) SetWriteDeadline(deadline time.Time) error {
+	w.deadline = deadline
+	return nil
+}
+
+func TestGetCurrentMetricsSetsDeadlineBeforeDBRead(t *testing.T) {
+	router, mockDB, testConfig := setupAPITest()
+	handler := NewAPIHandler(testConfig, mockDB)
+	w := &metricsDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	start := time.Now()
+	mockDB.On("GetMetricsSummary", mock.Anything, mock.Anything).
+		Run(func(mock.Arguments) {
+			assert.False(t, w.deadline.Before(start.Add(metricsWriteTimeout)))
+			assert.False(t, w.deadline.After(time.Now().Add(metricsWriteTimeout)))
+		}).
+		Return(map[string]float64{}, models.MetricsUpdateEvent{}, nil).Once()
+	mockDB.On("GetMetricsHistory", mock.Anything, mock.Anything).
+		Return([]models.MetricsSnapshot{}, nil).Once()
+	router.GET("/api/current-metrics", handler.GetCurrentMetrics())
+
+	router.ServeHTTP(w, httptest.NewRequest("GET", "/api/current-metrics?period=month", nil))
+	assert.Equal(t, http.StatusOK, w.Code)
+	mockDB.AssertExpectations(t)
+}
+
 func TestGetCurrentMetrics_Success(t *testing.T) {
 	router, mockDB, testConfig := setupAPITest()
 	handler := NewAPIHandler(testConfig, mockDB)

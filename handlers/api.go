@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -241,9 +242,20 @@ func (h *APIHandler) GetWorkflowJobsByRunID() gin.HandlerFunc {
 	}
 }
 
+// Match the history client's end-to-end budget without extending other routes.
+const metricsWriteTimeout = 60 * time.Second
+
 // GetCurrentMetrics returns current metrics and time-series data from the database.
 func (h *APIHandler) GetCurrentMetrics() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// Extend the ordinary server write deadline before querying or
+		// encoding history. ResponseController unwraps Gin's writer.
+		controller := http.NewResponseController(c.Writer)
+		if err := controller.SetWriteDeadline(time.Now().Add(metricsWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			logger.Logger.Error("Failed to set metrics write deadline", zap.Error(err))
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve metrics"})
+			return
+		}
 		period := c.DefaultQuery("period", "day")
 
 		since := periodToDuration(period)

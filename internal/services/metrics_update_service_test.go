@@ -138,3 +138,34 @@ func TestCountRefreshBurstKeepsTrailingObservation(t *testing.T) {
 	require.GreaterOrEqual(t, trailing.at.Sub(first.at), minCountRefreshInterval)
 	db.AssertExpectations(t)
 }
+
+func TestPeriodicObservationPublishesAfterInterveningRESTRead(t *testing.T) {
+	setupTestLogger()
+	db := new(database.MockDatabase)
+	first := models.MetricsUpdateEvent{Epoch: "server", Revision: 10}
+	rest := models.MetricsUpdateEvent{Epoch: "server", Revision: 11, RunningJobs: 1}
+	corrective := models.MetricsUpdateEvent{Epoch: "server", Revision: 12}
+	next := models.MetricsUpdateEvent{Epoch: "server", Revision: 13}
+	db.On("ObserveJobCounts", mock.Anything).Return(first, nil).Once()
+	db.On("ObserveJobCounts", mock.Anything).Return(rest, nil).Once()
+	db.On("ObserveJobCounts", mock.Anything).Return(corrective, nil).Once()
+	db.On("ObserveJobCounts", mock.Anything).Return(next, nil).Once()
+	db.On("GetCurrentJobCountsByLabel", mock.Anything).Return([]database.LabelJobCount{}, nil).Times(3)
+	db.On("InsertMetricsSnapshot", mock.Anything, 0, 0).Return(nil).Times(3)
+	var published []models.MetricsUpdateEvent
+	service := NewMetricsUpdateService(db, time.Second, context.Background(), func(update models.MetricsUpdateEvent) {
+		published = append(published, update)
+	})
+	defer service.cancel()
+	service.updateMetrics()
+	// REST observes a transient running job between worker samples.
+	observed, err := db.ObserveJobCounts(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, rest, observed)
+	service.updateMetrics()
+	service.updateMetrics()
+	require.Equal(t, []models.MetricsUpdateEvent{first, corrective}, published)
+	require.Greater(t, published[1].Revision, rest.Revision)
+	require.Zero(t, published[1].RunningJobs)
+	db.AssertExpectations(t)
+}

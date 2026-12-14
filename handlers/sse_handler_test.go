@@ -582,22 +582,33 @@ func TestSSEHandler_HandleSSE_JSONMarshalError(t *testing.T) {
 	assert.NotContains(t, body, "bad_event", "Bad event should not appear in output")
 }
 
+func requireCountFrame(t *testing.T, sub *sseSubscriber, expected models.MetricsUpdateEvent) {
+	t.Helper()
+	select {
+	case event := <-sub.counts:
+		require.Equal(t, "metrics_update", event.Type)
+		require.Equal(t, expected, event.Data)
+	default:
+		t.Fatal("expected a pending count frame")
+	}
+}
+
 func TestNewSubscriberReceivesCachedCountsWithoutRebroadcast(t *testing.T) {
 	setupSSETest()
 	handler := &SSEHandler{}
 	first := models.MetricsUpdateEvent{Epoch: "server", Revision: 1, RunningJobs: 2}
 	handler.sendCountSnapshot(first)
 	one := handler.subscribe()
-	require.Equal(t, first, (<-one.counts).Data)
+	requireCountFrame(t, one, first)
 
 	two := handler.subscribe()
-	require.Equal(t, first, (<-two.counts).Data)
+	requireCountFrame(t, two, first)
 	require.Empty(t, one.counts)
 
 	next := models.MetricsUpdateEvent{Epoch: "server", Revision: 2, RunningJobs: 1}
 	handler.sendCountSnapshot(next)
-	require.Equal(t, next, (<-one.counts).Data)
-	require.Equal(t, next, (<-two.counts).Data)
+	requireCountFrame(t, one, next)
+	requireCountFrame(t, two, next)
 }
 
 func TestSSEStreamSurvivesServerWriteTimeout(t *testing.T) {
