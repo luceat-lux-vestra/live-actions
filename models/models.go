@@ -116,7 +116,7 @@ type MetricsResponse struct {
 	JobCountsEpoch    string             `json:"job_counts_epoch,omitempty"`
 	JobCountsRevision int64              `json:"job_counts_revision,omitempty"`
 	CurrentMetrics    map[string]float64 `json:"current_metrics"`
-	TimeSeries     struct {
+	TimeSeries        struct {
 		RunningJobs TimeSeriesData `json:"running_jobs"`
 		QueuedJobs  TimeSeriesData `json:"queued_jobs"`
 	} `json:"time_series"`

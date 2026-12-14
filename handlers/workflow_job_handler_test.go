@@ -9,18 +9,13 @@ import (
 	"github.com/gateixeira/live-actions/internal/config"
 	"github.com/gateixeira/live-actions/internal/database"
 	"github.com/gateixeira/live-actions/models"
-	"github.com/gateixeira/live-actions/pkg/logger"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 )
 
 func setupWorkflowJobTest() (*database.MockDatabase, *config.Config) {
-	stopLeakedSSECoalescer()
-	// Initialize logger for tests
-	logger.InitLogger("error")
-
-	// Initialize SSE handler to prevent panics
+	setupSSETest()
 	InitSSEHandler()
 
 	testConfig := &config.Config{

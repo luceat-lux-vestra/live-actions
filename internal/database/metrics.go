@@ -50,7 +50,7 @@ func (d *DBWrapper) GetMetricsHistory(ctx context.Context, since time.Duration) 
 
 // GetMetricsSummary computes running_jobs, queued_jobs, avg_queue_time, and peak_demand
 // from the database for the given time window.
-func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) (map[string]float64, error) {
+func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) (map[string]float64, models.MetricsUpdateEvent, error) {
 	result := map[string]float64{
 		"running_jobs":   0,
 		"queued_jobs":    0,
@@ -62,12 +62,10 @@ func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) 
 	// Use the same ordered observation as the periodic SSE publisher.
 	counts, err := d.ObserveJobCounts(ctx)
 	if err != nil {
-		return result, fmt.Errorf("failed to get current job counts: %w", err)
+		return result, models.MetricsUpdateEvent{}, fmt.Errorf("failed to get current job counts: %w", err)
 	}
 	result["running_jobs"] = float64(counts.RunningJobs)
 	result["queued_jobs"] = float64(counts.QueuedJobs)
-	// Internal metadata, extracted by the HTTP handler (not a metric).
-	result["job_counts_revision"] = float64(counts.Revision)
 
 	// workflow_jobs stores timestamps as RFC3339
 	jobsCutoff := time.Now().UTC().Add(-since).Format(time.RFC3339)
@@ -105,7 +103,7 @@ func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) 
 		result["peak_demand"] = peak
 	}
 
-	return result, nil
+	return result, counts, nil
 }
 
 // LabelJobCount holds running/queued counts for a single runner label.

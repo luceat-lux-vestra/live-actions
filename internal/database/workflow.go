@@ -564,8 +564,6 @@ func (db *DBWrapper) GetCurrentJobCounts(ctx context.Context) (int, int, error) 
 // A restarted server has a new epoch and can safely restart its revision counter.
 var jobCountsEpoch = rand.Text()
 
-func JobCountsEpoch() string { return jobCountsEpoch }
-
 // ObserveJobCounts serializes only the current-count read, not analytics or
 // writes. Both REST and periodic SSE observations share this ordering, so a
 // delayed response cannot overwrite a later observation of the database.
@@ -582,7 +580,7 @@ func (db *DBWrapper) ObserveJobCounts(ctx context.Context) (models.MetricsUpdate
 		RunningJobs: running,
 		QueuedJobs:  queued,
 		Timestamp:   time.Now().UTC().Format(time.RFC3339Nano),
-		Epoch:       JobCountsEpoch(),
+		Epoch:       jobCountsEpoch,
 		Revision:    db.countRevision,
 	}, nil
 }

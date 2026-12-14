@@ -99,9 +99,9 @@ func (m *MockDatabase) GetMetricsHistory(ctx context.Context, since time.Duratio
 	return args.Get(0).([]models.MetricsSnapshot), args.Error(1)
 }
 
-func (m *MockDatabase) GetMetricsSummary(ctx context.Context, since time.Duration) (map[string]float64, error) {
+func (m *MockDatabase) GetMetricsSummary(ctx context.Context, since time.Duration) (map[string]float64, models.MetricsUpdateEvent, error) {
 	args := m.Called(ctx, since)
-	return args.Get(0).(map[string]float64), args.Error(1)
+	return args.Get(0).(map[string]float64), args.Get(1).(models.MetricsUpdateEvent), args.Error(2)
 }
 
 func (m *MockDatabase) GetFailureAnalytics(ctx context.Context, since time.Duration, repo string) (*models.FailureAnalytics, error) {

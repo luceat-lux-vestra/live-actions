@@ -76,7 +76,7 @@ type DatabaseInterface interface {
 	// Metrics Snapshots
 	InsertMetricsSnapshot(ctx context.Context, running, queued int) error
 	GetMetricsHistory(ctx context.Context, since time.Duration) ([]models.MetricsSnapshot, error)
-	GetMetricsSummary(ctx context.Context, since time.Duration) (map[string]float64, error)
+	GetMetricsSummary(ctx context.Context, since time.Duration) (map[string]float64, models.MetricsUpdateEvent, error)
 
 	// Webhook Events
 	StoreWebhookEvent(ctx context.Context, event *models.OrderedEvent) error
