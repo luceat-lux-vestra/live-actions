@@ -12,7 +12,7 @@ import (
 // JobMutationResult describes a committed job write. A metadata-only write
 // has Changed=true and LifecycleWrite=false.
 type JobMutationResult struct {
-	Changed bool
+	Changed        bool
 	LifecycleWrite bool
 	PreviousStatus models.JobStatus
 }
