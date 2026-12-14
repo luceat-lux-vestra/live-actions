@@ -189,7 +189,7 @@ func TestCustomReviewLabelsSurviveRestartAndLegacyRepair(t *testing.T) {
 	db := NewDBWrapper(w, r)
 	a := models.ReviewActivity{
 		Repository: models.CheckRepository{ID: 1, FullName: "owner/repo"},
-		PR: 2, Provider: "PR-Agent", Actor: "owner", Kind: "requested",
+		PR:         2, Provider: "PR-Agent", Actor: "owner", Kind: "requested",
 		Mode: "incremental", EventType: "issue_comment", SourceID: 3,
 		OccurredAt: now, ReceivedAt: now,
 	}
