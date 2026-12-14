@@ -525,7 +525,7 @@ func TestEventOrderingService_processEvents(t *testing.T) {
 			service := NewEventOrderingService(mockDB, wrappedProcessFunc)
 
 			// Call processEvents directly
-			service.processEvents(tt.events)
+			service.processEvents(context.Background(), tt.events)
 
 			// Give some time for processing to complete
 			time.Sleep(50 * time.Millisecond)
@@ -685,4 +685,76 @@ func TestEventOrderingService_CustomConfiguration(t *testing.T) {
 	assert.Equal(t, 2*time.Second, service.flushInterval)
 	assert.Equal(t, 5*time.Second, service.maxAge)
 	assert.Equal(t, 50, service.batchSize)
+}
+
+func TestPersistedReplaySkipsLaterSameKeyAfterTransientFailure(t *testing.T) {
+	setupTestLoggerForEventOrdering()
+	defer logger.SyncLogger()
+	var processed []string
+	s := NewEventOrderingService(new(database.MockDatabase), func(event *models.OrderedEvent) error {
+		processed = append(processed, event.Sequence.DeliveryID)
+		if event.Sequence.DeliveryID == "queued" {
+			return errors.New("transient")
+		}
+		return nil
+	})
+	events := []*models.OrderedEvent{
+		createTestEvent("queued", "workflow_job", "job_1", 1),
+		createTestEvent("completed", "workflow_job", "job_1", 3),
+		createTestEvent("unrelated", "workflow_job", "job_2", 3),
+	}
+	for _, event := range events {
+		event.Persisted = true
+	}
+	assert.Equal(t, 2, s.processEvents(context.Background(), events))
+	assert.Equal(t, []string{"queued", "unrelated"}, processed)
+}
+
+func TestReplayStopsStartingDeliveriesWhenContextEnds(t *testing.T) {
+	setupTestLoggerForEventOrdering()
+	defer logger.SyncLogger()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var processed []string
+	s := NewEventOrderingServiceWithContext(new(database.MockDatabase), func(got context.Context, event *models.OrderedEvent) error {
+		assert.Equal(t, ctx, got)
+		processed = append(processed, event.Sequence.DeliveryID)
+		cancel()
+		return context.Canceled
+	})
+	events := []*models.OrderedEvent{
+		createTestEvent("first", "workflow_job", "job_1", 1),
+		createTestEvent("second", "workflow_job", "job_2", 1),
+	}
+	for _, event := range events {
+		event.Persisted = true
+	}
+	assert.Equal(t, 1, s.processEvents(ctx, events))
+	assert.Equal(t, []string{"first"}, processed)
+}
+
+func TestScheduledReplayCompletesInFlightOutcomeOnStop(t *testing.T) {
+	setupTestLoggerForEventOrdering()
+	defer logger.SyncLogger()
+	mockDB := new(database.MockDatabase)
+	events := []*models.OrderedEvent{
+		createTestEvent("first", "workflow_job", "job_1", 1),
+		createTestEvent("second", "workflow_job", "job_2", 1),
+	}
+	for _, event := range events {
+		event.Persisted = true
+	}
+	mockDB.On("GetPendingEventsByAge", mock.Anything, 10*time.Second, 500).Return(events, nil).Once()
+	var attempted []string
+	var s *EventOrderingService
+	s = NewEventOrderingServiceWithContext(mockDB, func(ctx context.Context, event *models.OrderedEvent) error {
+		attempted = append(attempted, event.Sequence.DeliveryID)
+		s.cancel()
+		assert.NoError(t, ctx.Err(), "admitted delivery can still persist its outcome")
+		return nil
+	})
+	defer s.cancel()
+	s.flushReadyEvents()
+	assert.Equal(t, []string{"first"}, attempted)
+	mockDB.AssertExpectations(t)
 }

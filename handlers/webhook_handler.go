@@ -295,7 +295,14 @@ func (h *WebhookHandler) Handle() gin.HandlerFunc {
 	}
 }
 
+// A failed cold-path delivery must yield to other pending deliveries.
+const persistedEventRetryDelay = 30 * time.Second
+
 func (h *WebhookHandler) processOrderedEvent(event *models.OrderedEvent) error {
+	return h.processOrderedEventContext(context.Background(), event)
+}
+
+func (h *WebhookHandler) processOrderedEventContext(ctx context.Context, event *models.OrderedEvent) error {
 	// On the happy path the event arrives straight from the in-memory ingest
 	// channel and was never written to webhook_events; only spilled events
 	// (event.Persisted == true) need MarkEventProcessed/MarkEventFailed.
@@ -304,7 +311,11 @@ func (h *WebhookHandler) processOrderedEvent(event *models.OrderedEvent) error {
 
 	if !exists {
 		logger.Logger.Warn("No handler registered for event type", zap.String("event_type", event.EventType))
-		return fmt.Errorf("event type %s: %w", event.EventType, services.ErrPermanent)
+		err := fmt.Errorf("event type %s: %w", event.EventType, services.ErrPermanent)
+		if event.Persisted {
+			h.recordReplayFailure(ctx, event, err)
+		}
+		return err
 	}
 
 	jsonData := event.RawPayload
@@ -314,14 +325,14 @@ func (h *WebhookHandler) processOrderedEvent(event *models.OrderedEvent) error {
 		logger.Logger.Error("Failed to handle event", zap.Error(err),
 			zap.String("event_type", event.EventType),
 			zap.String("delivery_id", event.Sequence.DeliveryID))
-		if event.Persisted && services.IsPermanent(err) {
-			_ = h.db.MarkEventFailed(context.TODO(), event.Sequence.DeliveryID)
+		if event.Persisted {
+			h.recordReplayFailure(ctx, event, err)
 		}
 		return fmt.Errorf("failed to handle event: %w", err)
 	}
 
 	if event.Persisted {
-		return h.db.MarkEventProcessed(context.TODO(), event.Sequence.DeliveryID)
+		return h.recordReplaySuccess(ctx, event)
 	}
 	return nil
 }
@@ -330,5 +341,37 @@ func (h *WebhookHandler) Shutdown() {
 	if h.orderingService != nil {
 		h.orderingService.Stop()
 		logger.Logger.Info("WebhookHandler ordering service stopped")
+	}
+}
+
+const replayOutcomeWriteTimeout = 5 * time.Second
+
+// recordReplaySuccess reserves part of the available outcome-write budget for
+// deferring the delivery if the completion write fails. Both writes inherit
+// the final drain deadline when present.
+func (h *WebhookHandler) recordReplaySuccess(parent context.Context, event *models.OrderedEvent) error {
+	outcomeCtx, cancel := context.WithTimeout(parent, replayOutcomeWriteTimeout)
+	defer cancel()
+	deadline, _ := outcomeCtx.Deadline()
+	markCtx, cancelMark := context.WithDeadline(outcomeCtx, deadline.Add(-time.Until(deadline)/2))
+	err := h.db.MarkEventProcessed(markCtx, event.Sequence.DeliveryID)
+	cancelMark()
+	if err != nil {
+		h.recordReplayFailure(outcomeCtx, event, err)
+	}
+	return err
+}
+
+func (h *WebhookHandler) recordReplayFailure(parent context.Context, event *models.OrderedEvent, cause error) {
+	ctx, cancel := context.WithTimeout(parent, replayOutcomeWriteTimeout)
+	defer cancel()
+	var err error
+	if services.IsPermanent(cause) {
+		err = h.db.MarkEventFailed(ctx, event.Sequence.DeliveryID)
+	} else {
+		err = h.db.DeferEventRetry(ctx, event.Sequence.DeliveryID, time.Now().Add(persistedEventRetryDelay))
+	}
+	if err != nil {
+		logger.Logger.Error("Failed to persist webhook retry state", zap.String("delivery_id", event.Sequence.DeliveryID), zap.Error(err))
 	}
 }

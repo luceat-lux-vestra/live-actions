@@ -214,3 +214,7 @@ func (m *MockDatabase) CachedExternalCheckSummary(ctx context.Context, repositor
 	return summary, args.Error(1)
 }
 
+func (m *MockDatabase) DeferEventRetry(ctx context.Context, deliveryID string, retryAt time.Time) error {
+	args := m.Called(ctx, deliveryID, retryAt)
+	return args.Error(0)
+}

@@ -66,6 +66,7 @@ type DatabaseInterface interface {
 	GetPendingEventsByAge(ctx context.Context, maxAge time.Duration, limit int) ([]*models.OrderedEvent, error)
 	MarkEventProcessed(ctx context.Context, deliveryID string) error
 	MarkEventFailed(ctx context.Context, deliveryID string) error
+	DeferEventRetry(ctx context.Context, deliveryID string, retryAt time.Time) error
 
 	// Cleanup
 	CleanupOldData(ctx context.Context, retentionPeriod time.Duration) (int64, int64, int64, error)
