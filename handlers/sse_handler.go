@@ -38,7 +38,8 @@ type SSEHandler struct {
 // browser gets its own buffered channel so a slow client cannot starve other
 // clients of events.
 type sseSubscriber struct {
-	ch chan SSEEvent
+	ch     chan SSEEvent
+	counts chan SSEEvent // replaceable latest absolute count, separate from invalidations
 }
 
 // subscriberBufferSize bounds how many pending events we will queue per
@@ -138,7 +139,7 @@ func GetSSEHandler() *SSEHandler {
 }
 
 // SendEvent emits an event immediately. Use SendEventCoalesced for high-volume
-// event types where intermediate states are not needed (e.g. metrics_update,
+// invalidation event types where intermediate states are not needed (e.g.
 // workflow_update under load).
 func (h *SSEHandler) SendEvent(eventType string, data interface{}) {
 	if h == nil {
@@ -189,7 +190,10 @@ func (h *SSEHandler) sendEventNow(event SSEEvent) {
 // Callers must invoke unsubscribe when the connection ends so the entry is
 // removed from the registry.
 func (h *SSEHandler) subscribe() *sseSubscriber {
-	s := &sseSubscriber{ch: make(chan SSEEvent, subscriberBufferSize)}
+	s := &sseSubscriber{
+		ch:     make(chan SSEEvent, subscriberBufferSize),
+		counts: make(chan SSEEvent, 1),
+	}
 	h.mu.Lock()
 	if h.subs == nil {
 		h.subs = make(map[*sseSubscriber]struct{})
@@ -221,7 +225,7 @@ func (h *SSEHandler) SubscriberCount() int {
 // subscriberCount is retained as a lower-case alias for older test call sites.
 func (h *SSEHandler) subscriberCount() int { return h.SubscriberCount() }
 
-func (h *SSEHandler) HandleSSE() gin.HandlerFunc {
+func (h *SSEHandler) HandleSSE(onSubscribe ...func()) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
@@ -239,6 +243,20 @@ func (h *SSEHandler) HandleSSE() gin.HandlerFunc {
 			},
 		})
 		c.Writer.Flush()
+		// A new stream needs a fresh count even when no workflow changes.
+		if len(onSubscribe) > 0 && onSubscribe[0] != nil {
+			onSubscribe[0]()
+		}
+
+		writeEvent := func(event SSEEvent) {
+			jsonData, err := json.Marshal(event)
+			if err != nil {
+				logger.Logger.Error("Failed to marshal SSE event", zap.Error(err))
+				return
+			}
+			c.SSEvent("message", string(jsonData))
+			c.Writer.Flush()
+		}
 
 		keepalive := time.NewTicker(30 * time.Second)
 		defer keepalive.Stop()
@@ -246,13 +264,9 @@ func (h *SSEHandler) HandleSSE() gin.HandlerFunc {
 		for {
 			select {
 			case event := <-sub.ch:
-				jsonData, err := json.Marshal(event)
-				if err != nil {
-					logger.Logger.Error("Failed to marshal SSE event", zap.Error(err))
-					continue
-				}
-				c.SSEvent("message", string(jsonData))
-				c.Writer.Flush()
+				writeEvent(event)
+			case event := <-sub.counts:
+				writeEvent(event)
 
 			case <-c.Request.Context().Done():
 				logger.Logger.Debug("SSE client disconnected")
@@ -268,11 +282,28 @@ func (h *SSEHandler) HandleSSE() gin.HandlerFunc {
 	}
 }
 
+// sendCountSnapshot replaces the pending absolute count for each subscriber.
+// Only this method writes the count slot; the stream writer only receives.
+// The registry lock serializes replacements without waiting for slow clients.
+func (h *SSEHandler) sendCountSnapshot(update models.MetricsUpdateEvent) {
+	event := SSEEvent{Type: "metrics_update", Data: update}
+	metrics.GetRegistry().SSEEventsBroadcastTotal.WithLabelValues(event.Type).Inc()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for sub := range h.subs {
+		select {
+		case <-sub.counts:
+		default:
+		}
+		sub.counts <- event
+	}
+}
+
 // SendMetricsUpdate publishes an ordered absolute count snapshot immediately.
-// The metrics service coalesces pending reads; clients reject older revisions.
+// The metrics worker is the single publisher; clients reject older revisions.
 func SendMetricsUpdate(update models.MetricsUpdateEvent) {
 	if sseHandler != nil {
-		sseHandler.SendEvent("metrics_update", update)
+		sseHandler.sendCountSnapshot(update)
 	}
 }
 

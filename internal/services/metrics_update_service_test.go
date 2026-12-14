@@ -92,3 +92,44 @@ func TestMetricsServiceRefreshesBeforeNextSample(t *testing.T) {
 	receive(second)
 	db.AssertExpectations(t)
 }
+
+func TestCountRefreshBurstKeepsTrailingObservation(t *testing.T) {
+	setupTestLogger()
+	db := new(database.MockDatabase)
+	for i := int64(1); i <= 3; i++ {
+		db.On("ObserveJobCounts", mock.Anything).Return(models.MetricsUpdateEvent{Epoch: "server", Revision: i}, nil).Once()
+	}
+	db.On("GetCurrentJobCountsByLabel", mock.Anything).Return([]database.LabelJobCount{}, nil).Once()
+	db.On("InsertMetricsSnapshot", mock.Anything, 0, 0).Return(nil).Once()
+	type publication struct {
+		revision int64
+		at       time.Time
+	}
+	published := make(chan publication, 3)
+	service := NewMetricsUpdateService(db, time.Hour, context.Background(), func(update models.MetricsUpdateEvent) {
+		published <- publication{update.Revision, time.Now()}
+	})
+	go service.Start()
+	defer service.Stop()
+	receive := func() publication {
+		t.Helper()
+		select {
+		case update := <-published:
+			return update
+		case <-time.After(time.Second):
+			t.Fatal("count refresh did not publish")
+			return publication{}
+		}
+	}
+	require.Equal(t, int64(1), receive().revision)
+	service.RequestCountRefresh()
+	first := receive()
+	require.Equal(t, int64(2), first.revision)
+	for i := 0; i < 100; i++ {
+		service.RequestCountRefresh()
+	}
+	trailing := receive()
+	require.Equal(t, int64(3), trailing.revision)
+	require.GreaterOrEqual(t, trailing.at.Sub(first.at), minCountRefreshInterval)
+	db.AssertExpectations(t)
+}

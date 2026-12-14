@@ -12,6 +12,10 @@ import (
 	"go.uber.org/zap"
 )
 
+// Bound viewer-driven reads to ten per second in sustained bursts while
+// keeping the first read after idle immediate. History cadence is independent.
+const minCountRefreshInterval = 100 * time.Millisecond
+
 type MetricsUpdateService struct {
 	db       database.DatabaseInterface
 	registry *metrics.Registry
@@ -46,6 +50,10 @@ func (s *MetricsUpdateService) Start() {
 
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
+	cooldown := time.NewTimer(minCountRefreshInterval)
+	cooldown.Stop()
+	defer cooldown.Stop()
+	refresh := (<-chan struct{})(s.refresh)
 
 	// Update immediately on start
 	s.updateMetrics()
@@ -57,8 +65,14 @@ func (s *MetricsUpdateService) Start() {
 			return
 		case <-ticker.C:
 			s.updateMetrics()
-		case <-s.refresh:
+		case <-refresh:
 			s.refreshCounts()
+			// Leave subsequent signals in the single-slot mailbox until the
+			// cooldown expires. Its trailing read observes the final state.
+			refresh = nil
+			cooldown.Reset(minCountRefreshInterval)
+		case <-cooldown.C:
+			refresh = s.refresh
 		}
 	}
 }
@@ -85,6 +99,9 @@ func (s *MetricsUpdateService) refreshCounts() {
 	counts, err := s.db.ObserveJobCounts(s.ctx)
 	if err != nil {
 		logger.Logger.Error("Failed to refresh current counts", zap.Error(err))
+		// Retry publication on the next successful periodic observation,
+		// including a subscriber's initial snapshot if this read failed.
+		s.hasLast = false
 		return
 	}
 	// Always publish the committed-change observation: a REST client may

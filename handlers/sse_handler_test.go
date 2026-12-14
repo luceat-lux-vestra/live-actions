@@ -323,12 +323,34 @@ func TestSendMetricsUpdate(t *testing.T) {
 	SendMetricsUpdate(testUpdate)
 
 	select {
-	case event := <-sub.ch:
+	case event := <-sub.counts:
 		assert.Equal(t, "metrics_update", event.Type)
 		assert.Equal(t, testUpdate, event.Data)
 	default:
 		t.Fatal("Metrics update was not published immediately")
 	}
+}
+
+func TestCountSnapshotsReplaceSlowSubscriberPendingCounts(t *testing.T) {
+	setupSSETest()
+	InitSSEHandler()
+	slow := sseHandler.subscribe()
+	defer sseHandler.unsubscribe(slow)
+	fast := sseHandler.subscribe()
+	defer sseHandler.unsubscribe(fast)
+
+	for i := 0; i < subscriberBufferSize; i++ {
+		sseHandler.SendEvent("workflow_update", i)
+	}
+	for i := int64(1); i <= int64(subscriberBufferSize*2); i++ {
+		update := models.MetricsUpdateEvent{RunningJobs: int(i), Epoch: "server", Revision: i}
+		SendMetricsUpdate(update)
+		require.Equal(t, update, (<-fast.counts).Data)
+	}
+	require.Len(t, slow.ch, subscriberBufferSize)
+	require.Len(t, slow.counts, 1)
+	event := <-slow.counts
+	require.Equal(t, int64(subscriberBufferSize*2), event.Data.(models.MetricsUpdateEvent).Revision)
 }
 
 func TestSendMetricsUpdate_NilHandler(t *testing.T) {
