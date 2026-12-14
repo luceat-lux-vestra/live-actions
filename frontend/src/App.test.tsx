@@ -127,6 +127,7 @@ describe('native metrics refresh', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
     // The idle fallback and throttled SSE invalidation can coincide; neither
     // may publish the obsolete event payload.
+    expect(getMetrics.mock.calls.length).toBeGreaterThanOrEqual(2)
     expect(getMetrics.mock.calls.length).toBeLessThanOrEqual(3)
     expect(screen.getByTestId('job-counts')).toHaveTextContent('0:0')
   })
@@ -144,5 +145,26 @@ describe('native metrics refresh', () => {
     await act(async () => { old.resolve({ current_metrics: { running_jobs: 8, queued_jobs: 9 } }) })
     expect(screen.getByTestId('job-counts')).toHaveTextContent('2:0')
     expect(getMetrics).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps last good metrics through a failed poll and recovers on the next poll', async () => {
+    vi.useFakeTimers()
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      getMetrics.mockResolvedValueOnce({ current_metrics: { running_jobs: 4, queued_jobs: 1 } })
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockResolvedValue({ current_metrics: { running_jobs: 0, queued_jobs: 0 } })
+      render(<App />)
+      await act(async () => {})
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('4:1')
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('4:1')
+      expect(screen.getByRole('status')).toHaveTextContent('Metrics refresh failed')
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('0:0')
+      expect(screen.queryByText(/Metrics refresh failed/)).not.toBeInTheDocument()
+    } finally {
+      error.mockRestore()
+    }
   })
 })

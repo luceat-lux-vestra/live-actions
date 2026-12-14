@@ -124,4 +124,20 @@ describe('native workflow background refresh', () => {
     await act(async () => {})
     expect(getWorkflowRuns).toHaveBeenCalledTimes(3)
   })
+
+  it('keeps the expanded run on a rerun and refreshes its attempt evidence', async () => {
+    getWorkflowRuns.mockResolvedValueOnce(response([run], 1))
+      .mockResolvedValue(response([{ ...run, run_attempt: 2 }], 1))
+    getWorkflowJobs.mockResolvedValueOnce({ workflow_jobs: [job] })
+      .mockResolvedValue({ workflow_jobs: [job, { ...job, id: 11, name: 'Rerun tests', run_attempt: 2 }] })
+    const { rerender } = render(<WorkflowTable ready refreshSignal={0} repo="" status="" />)
+    const row = (await screen.findByRole('link', { name: '#1' })).closest('tr')!
+    fireEvent.click(row)
+    await screen.findByText('Unit tests')
+    rerender(<WorkflowTable ready refreshSignal={1} repo="" status="" />)
+    await screen.findByText('Rerun tests')
+    await screen.findByText('Earlier attempt')
+    expect(screen.getByText('Current attempt')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: '#1' }).closest('tr')).toBe(row)
+  })
 })

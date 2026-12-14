@@ -25,4 +25,20 @@ describe('useQueuedRefresh fallback', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(20_000) })
     expect(load).toHaveBeenCalledTimes(3)
   })
+
+  it('coalesces invalidations received during a request into one trailing batch', async () => {
+    let complete!: () => void
+    const first = new Promise<void>(resolve => { complete = resolve })
+    const load = vi.fn(async (_signal: AbortSignal) => {}).mockReturnValueOnce(first)
+    const { rerender } = renderHook(({ refresh }) => useQueuedRefresh(true, load, refresh, true, 0), {
+      initialProps: { refresh: 0 },
+    })
+    await act(async () => {})
+    rerender({ refresh: 1 })
+    rerender({ refresh: 2 })
+    rerender({ refresh: 3 })
+    expect(load).toHaveBeenCalledTimes(1)
+    await act(async () => { complete() })
+    expect(load).toHaveBeenCalledTimes(2)
+  })
 })
