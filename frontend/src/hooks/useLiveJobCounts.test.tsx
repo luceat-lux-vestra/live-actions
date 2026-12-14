@@ -20,19 +20,19 @@ describe('ordered live job counts', () => {
   it('rejects delayed REST and SSE snapshots in either direction', () => {
     const { result } = renderHook(useLiveJobCounts)
     act(() => result.current.acceptREST(rest('a', 10, 1), null))
-    const epoch = result.current.currentEpoch()
+    const epoch = result.current.currentObservation()
     act(() => result.current.acceptSSE(sse('a', 12, 3, 2)))
     act(() => result.current.acceptREST(rest('a', 11, 0), epoch))
-    expect(result.current.counts).toEqual({ running: 3, queued: 2 })
+    expect(result.current.counts).toMatchObject({ running: 3, queued: 2 })
     act(() => result.current.acceptREST(rest('a', 14, 0), epoch))
     act(() => result.current.acceptSSE(sse('a', 13, 9)))
-    expect(result.current.counts).toEqual({ running: 0, queued: 0 })
+    expect(result.current.counts).toMatchObject({ running: 0, queued: 0 })
   })
 
   it('resynchronizes a restarted server via REST and rejects the old epoch', () => {
     const { result } = renderHook(useLiveJobCounts)
     act(() => result.current.acceptSSE(sse('old', 90, 9)))
-    const epoch = result.current.currentEpoch()
+    const epoch = result.current.currentObservation()
     act(() => result.current.acceptSSE(sse('new', 1, 0)))
     expect(result.current.counts?.running).toBe(9)
     act(() => result.current.acceptREST(rest('new', 2, 0), epoch))
@@ -43,7 +43,7 @@ describe('ordered live job counts', () => {
 
   it('does not allow an older initial REST request to replace an intervening SSE epoch', () => {
     const { result } = renderHook(useLiveJobCounts)
-    const epoch = result.current.currentEpoch()
+    const epoch = result.current.currentObservation()
     act(() => result.current.acceptSSE(sse('new', 1, 2)))
     act(() => result.current.acceptREST(rest('old', 99, 9), epoch))
     expect(result.current.counts?.running).toBe(2)
@@ -56,5 +56,34 @@ describe('ordered live job counts', () => {
     act(() => result.current.acceptSSE(sse('a', 3, 2)))
     act(() => result.current.acceptSSE(sse('a', 2, 9)))
     expect(result.current.counts).toBe(previous)
+  })
+
+  it('publishes the latest buffered run and job counts after REST confirms a restart', () => {
+    const { result } = renderHook(useLiveJobCounts)
+    act(() => result.current.acceptSSE(sse('old', 90, 9)))
+    const observation = result.current.currentObservation()
+    act(() => result.current.acceptSSE({ ...sse('new', 3, 12, 8), running_runs: 6, queued_runs: 3 }))
+    act(() => result.current.acceptSSE(sse('new', 2, 9)))
+    act(() => result.current.acceptREST(rest('new', 1, 2), observation))
+    expect(result.current.counts).toEqual({ running: 12, queued: 8, runningRuns: 6, queuedRuns: 3 })
+    act(() => result.current.acceptSSE({ ...sse('new', 4, 12, 8), running_runs: 5, queued_runs: 2 }))
+    expect(result.current.counts).toEqual({ running: 12, queued: 8, runningRuns: 5, queuedRuns: 2 })
+  })
+
+  it('recovers legacy REST after rollback without accepting an older in-flight result', () => {
+    const { result } = renderHook(useLiveJobCounts)
+    act(() => result.current.acceptSSE(sse('a', 1, 3)))
+    const earlier = result.current.currentObservation()
+    const legacy = { ...rest('a', 1, 0), job_counts_epoch: undefined, job_counts_revision: undefined }
+    act(() => result.current.acceptSSE(sse('a', 2, 4)))
+    act(() => result.current.acceptREST(legacy, earlier))
+    expect(result.current.counts?.running).toBe(4)
+    const fresh = result.current.currentObservation()
+    act(() => result.current.acceptREST(legacy, fresh))
+    expect(result.current.counts).toEqual({ running: 0, queued: 0, runningRuns: null, queuedRuns: null })
+    act(() => result.current.acceptSSE(sse('a', 3, 9)))
+    expect(result.current.counts?.running).toBe(0)
+    act(() => result.current.acceptREST(rest('b', 1, 2), result.current.currentObservation()))
+    expect(result.current.counts?.running).toBe(2)
   })
 })

@@ -55,6 +55,8 @@ export interface WorkflowJobsResponse {
 export interface MetricsUpdateEvent {
   running_jobs: number
   queued_jobs: number
+  running_runs?: number
+  queued_runs?: number
   timestamp: string
   epoch?: string
   revision?: number

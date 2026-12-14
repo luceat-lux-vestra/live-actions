@@ -13,8 +13,9 @@ vi.mock('./api/client', () => ({ getRepositories, getMetrics, initCsrf }))
 vi.mock('./hooks/useSSE', () => ({ useSSE }))
 vi.mock('./components/Sidebar', () => ({ Sidebar: () => null }))
 vi.mock('./components/MetricsCards', () => ({
-  MetricsCards: ({ running, queued }: { running: number | null; queued: number | null }) =>
-    <span data-testid="job-counts">{running}:{queued}</span>,
+  MetricsCards: ({ running, queued, runningRuns, queuedRuns }: {
+    running: number | null; queued: number | null; runningRuns: number | null; queuedRuns: number | null
+  }) => <><span data-testid="job-counts">{running}:{queued}</span><span data-testid="run-counts">{runningRuns}:{queuedRuns}</span></>,
 }))
 vi.mock('./components/DemandChart', () => ({
   DemandChart: ({ onPeriodChange }: { onPeriodChange: (period: 'hour') => void }) =>
@@ -115,7 +116,7 @@ describe('native metrics refresh', () => {
   it('applies fresh SSE immediately, ignores older SSE and does not refetch chart per event', async () => {
     vi.useFakeTimers()
     getMetrics.mockResolvedValue({
-      current_metrics: { running_jobs: 0, queued_jobs: 0 },
+      current_metrics: { running_jobs: 0, queued_jobs: 0, running_runs: 0, queued_runs: 0 },
       job_counts_epoch: 'server-a', job_counts_revision: 10,
     })
     render(<App />)
@@ -123,9 +124,10 @@ describe('native metrics refresh', () => {
     expect(screen.getByTestId('job-counts')).toHaveTextContent('0:0')
     const callbacks = useSSE.mock.lastCall![0]
     act(() => {
-      callbacks.onMetricsUpdate({ running_jobs: 3, queued_jobs: 1, epoch: 'server-a', revision: 11 })
+      callbacks.onMetricsUpdate({ running_jobs: 3, queued_jobs: 1, running_runs: 2, queued_runs: 1, epoch: 'server-a', revision: 11 })
     })
     expect(screen.getByTestId('job-counts')).toHaveTextContent('3:1')
+    expect(screen.getByTestId('run-counts')).toHaveTextContent('2:1')
     act(() => {
       for (let i = 0; i < 20; i++) callbacks.onMetricsUpdate({
         running_jobs: 9, queued_jobs: 7, epoch: 'server-a', revision: 9,
@@ -175,6 +177,22 @@ describe('native metrics refresh', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
       expect(screen.getByTestId('job-counts')).toHaveTextContent('0:0')
       expect(screen.queryByText(/Metrics refresh failed/)).not.toBeInTheDocument()
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  it('does not show a last-values claim on initial failure or carry it into a new period', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const next = deferred<unknown>()
+      getMetrics.mockRejectedValueOnce(new Error('offline')).mockReturnValueOnce(next.promise)
+      render(<App />)
+      expect(await screen.findByText(/Metrics refresh failed/)).not.toHaveTextContent('Showing last available values')
+      fireEvent.click(screen.getByRole('button', { name: 'Hour' }))
+      expect(screen.queryByText(/Metrics refresh failed/)).not.toBeInTheDocument()
+      await act(async () => { next.resolve({ current_metrics: { running_jobs: 1, queued_jobs: 0 } }) })
+      expect(screen.getByTestId('job-counts')).toHaveTextContent('1:0')
     } finally {
       error.mockRestore()
     }

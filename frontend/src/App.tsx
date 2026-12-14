@@ -41,7 +41,7 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [period, setPeriod] = useState<Period>('day')
   const [metricsSnapshot, setMetricsSnapshot] = useState<{ period: Period; data: MetricsResponse } | null>(null)
-  const [metricsFailed, setMetricsFailed] = useState(false)
+  const [metricsFailedPeriod, setMetricsFailedPeriod] = useState<Period | null>(null)
   const [ready, setReady] = useState(false)
   const [selectedRepo, setSelectedRepo] = useState('')
   const [selectedStatus, setSelectedStatus] = useState('')
@@ -53,7 +53,7 @@ export default function App() {
 
   // Counts use ordered SSE snapshots, with REST for reconciliation.
   // Charts remain on the existing 30s REST cadence.
-  const { counts, currentEpoch, acceptSSE, acceptREST } = useLiveJobCounts()
+  const { counts, currentObservation, acceptSSE, acceptREST } = useLiveJobCounts()
   const [workflowRefresh, bumpWorkflowRefresh] = useThrottledLive(0, { intervalMs: 5_000 })
   const workflowRefreshTickRef = useRef(0)
   const [checkRefresh, bumpCheckRefresh] = useThrottledLive(0)
@@ -85,19 +85,19 @@ export default function App() {
   }, [ready, repoLoadAttempt])
 
   const loadMetrics = useCallback(async (signal: AbortSignal) => {
-    const epochAtStart = currentEpoch()
+    const observationAtStart = currentObservation()
     try {
       const data = await getMetrics(period, signal)
       if (signal.aborted) return
-      acceptREST(data, epochAtStart)
+      acceptREST(data, observationAtStart)
       setMetricsSnapshot({ period, data })
-      setMetricsFailed(false)
+      setMetricsFailedPeriod(null)
     } catch (err) {
       if (signal.aborted) return
       console.error('Failed to load metrics', err)
-      setMetricsFailed(true)
+      setMetricsFailedPeriod(period)
     }
-  }, [period, currentEpoch, acceptREST])
+  }, [period, currentObservation, acceptREST])
 
   const { connected } = useSSE({
     onMetricsUpdate: acceptSSE,
@@ -122,6 +122,7 @@ export default function App() {
   useQueuedRefresh(ready && activePage === 'dashboard', loadMetrics, 0, connected, 0)
 
   const metricsData = metricsSnapshot?.period === period ? metricsSnapshot.data : null
+  const metricsFailed = metricsFailedPeriod === period
   // Job counts are global and independent of chart period. Other metrics
   // must not be presented as belonging to a newly selected period.
   const running = counts?.running ?? null
@@ -271,16 +272,23 @@ export default function App() {
               <MetricsCards
                 running={running}
                 queued={queued}
+                runningRuns={counts?.runningRuns ?? null}
+                queuedRuns={counts?.queuedRuns ?? null}
                 avgQueueTime={avgQueueTime}
                 avgRunTime={avgRunTime}
                 peakDemand={peakDemand}
               />
               {metricsFailed && (
                 <p className="text-xs text-amber-400" role="status">
-                  Metrics refresh failed. Showing last available values; retrying automatically.
+                  Metrics refresh failed. {metricsData ? 'Showing last available values; retrying automatically.' : 'Retrying automatically.'}
                 </p>
               )}
-              <DemandChart data={metricsData} period={period} onPeriodChange={setPeriod} />
+              <DemandChart data={metricsData} period={period} failed={metricsFailed} onPeriodChange={(next) => {
+                if (next !== period) {
+                  setMetricsFailedPeriod(null)
+                  setPeriod(next)
+                }
+              }} />
               <WorkflowTable
                 key={`${selectedRepo}:${selectedStatus}`}
                 ready={ready}

@@ -4,6 +4,8 @@ import type { MetricsResponse, MetricsUpdateEvent } from '../api/types'
 interface Counts {
   running: number
   queued: number
+  runningRuns: number | null
+  queuedRuns: number | null
 }
 
 interface Observation extends Counts {
@@ -23,55 +25,80 @@ function validRevision(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 }
 
+function readCounts(data: { running_jobs?: unknown; queued_jobs?: unknown; running_runs?: unknown; queued_runs?: unknown }): Counts | null {
+  if (!validCount(data.running_jobs) || !validCount(data.queued_jobs)) return null
+  // Legacy servers have no run counts; absence is not zero and must not
+  // be inferred from the number of active jobs.
+  if (data.running_runs !== undefined && !validCount(data.running_runs)) return null
+  if (data.queued_runs !== undefined && !validCount(data.queued_runs)) return null
+  return {
+    running: data.running_jobs, queued: data.queued_jobs,
+    runningRuns: data.running_runs ?? null, queuedRuns: data.queued_runs ?? null,
+  }
+}
+
 export function useLiveJobCounts() {
   const [counts, setCounts] = useState<Counts | null>(null)
   const latest = useRef<Observation | null>(null)
-  const currentEpoch = useCallback(() => latest.current?.epoch ?? null, [])
+  const pending = useRef<Observation | null>(null)
+  const legacyMode = useRef(false)
+  const currentObservation = useCallback(() => latest.current, [])
 
-  const display = useCallback((running: number, queued: number) => {
-    setCounts(previous => previous?.running === running && previous.queued === queued
-      ? previous : { running, queued })
+  const display = useCallback((next: Counts) => {
+    setCounts(previous => previous?.running === next.running && previous.queued === next.queued
+      && previous.runningRuns === next.runningRuns && previous.queuedRuns === next.queuedRuns
+      ? previous : {
+        running: next.running, queued: next.queued,
+        runningRuns: next.runningRuns, queuedRuns: next.queuedRuns,
+      })
   }, [])
 
-  const accept = useCallback((next: Observation, source: 'sse' | 'rest', epochAtStart: string | null) => {
-    const previous = latest.current
-    if (previous) {
-      if (next.epoch === previous.epoch) {
-        if (next.revision <= previous.revision) return
-      } else {
-        // A new server epoch must be established by a fresh REST request.
-        // Do not let a delayed response from a request started before an
-        // intervening SSE seed replace that seed's server identity.
-        if (source === 'sse' || previous.epoch !== epochAtStart) return
-      }
-    }
+  const publish = useCallback((next: Observation) => {
     latest.current = next
-    display(next.running, next.queued)
+    legacyMode.current = false
+    display(next)
   }, [display])
 
   const acceptSSE = useCallback((data: MetricsUpdateEvent) => {
-    if (!data || !validCount(data.running_jobs) || !validCount(data.queued_jobs)
-      || !validEpoch(data.epoch) || !validRevision(data.revision)) return
-    accept({
-      running: data.running_jobs, queued: data.queued_jobs,
-      epoch: data.epoch, revision: data.revision,
-    }, 'sse', null)
-  }, [accept])
-
-  const acceptREST = useCallback((data: MetricsResponse, epochAtStart: string | null) => {
-    const running = data.current_metrics?.running_jobs
-    const queued = data.current_metrics?.queued_jobs
-    if (!validCount(running) || !validCount(queued)) return
-    if (!validEpoch(data.job_counts_epoch) || !validRevision(data.job_counts_revision)) {
-      // Compatibility with an older server: accept REST only until a
-      // versioned snapshot has established an ordering barrier.
-      if (!latest.current) display(running, queued)
+    if (!data || !validEpoch(data.epoch) || !validRevision(data.revision)) return
+    const values = readCounts(data)
+    if (!values) return
+    const next = { ...values, epoch: data.epoch, revision: data.revision }
+    const previous = latest.current
+    if (legacyMode.current || (previous && previous.epoch !== next.epoch)) {
+      // Buffer the latest candidate without trusting its server identity
+      // until a REST reconciliation establishes that epoch.
+      if (pending.current?.epoch !== next.epoch || pending.current.revision < next.revision) pending.current = next
       return
     }
-    accept({
-      running, queued, epoch: data.job_counts_epoch, revision: data.job_counts_revision,
-    }, 'rest', epochAtStart)
-  }, [accept, display])
+    if (previous && next.revision <= previous.revision) return
+    publish(next)
+  }, [publish])
 
-  return { counts, currentEpoch, acceptSSE, acceptREST }
+  const acceptREST = useCallback((data: MetricsResponse, observationAtStart: Observation | null) => {
+    const values = readCounts(data.current_metrics ?? {})
+    if (!values) return
+    const previous = latest.current
+    if (!validEpoch(data.job_counts_epoch) || !validRevision(data.job_counts_revision)) {
+      // Both fields must be absent for a legacy response. A response from
+      // before an intervening versioned observation may not reset ordering.
+      if (data.job_counts_epoch !== undefined || data.job_counts_revision !== undefined || previous !== observationAtStart) return
+      latest.current = null
+      pending.current = null
+      legacyMode.current = true
+      display(values)
+      return
+    }
+    let next = { ...values, epoch: data.job_counts_epoch, revision: data.job_counts_revision }
+    if (previous?.epoch === next.epoch) {
+      if (next.revision <= previous.revision) return
+    } else if (previous?.epoch !== observationAtStart?.epoch) {
+      return
+    }
+    if (pending.current?.epoch === next.epoch && pending.current.revision > next.revision) next = pending.current
+    pending.current = null
+    publish(next)
+  }, [display, publish])
+
+  return { counts, currentObservation, acceptSSE, acceptREST }
 }
