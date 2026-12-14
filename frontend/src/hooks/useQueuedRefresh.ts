@@ -12,6 +12,7 @@ export function useQueuedRefresh(
   refreshSignal: number,
   connected: boolean,
   retry: number,
+  { refreshOnDisconnect = true }: { refreshOnDisconnect?: boolean } = {},
 ) {
   const requestRef = useRef<(() => void) | null>(null)
   const previous = useRef({ refreshSignal, connected, retry })
@@ -61,8 +62,9 @@ export function useQueuedRefresh(
   useEffect(() => {
     const old = previous.current
     previous.current = { refreshSignal, connected, retry }
-    if (old.refreshSignal !== refreshSignal || old.connected !== connected || old.retry !== retry) {
+    const connectionRefresh = old.connected !== connected && (connected || refreshOnDisconnect)
+    if (old.refreshSignal !== refreshSignal || connectionRefresh || old.retry !== retry) {
       requestRef.current?.()
     }
-  }, [refreshSignal, connected, retry])
+  }, [refreshSignal, connected, retry, refreshOnDisconnect])
 }

@@ -25,7 +25,7 @@ export function MetricsCards({ running, queued, runningRuns, queuedRuns, avgQueu
   return (
     <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5 mb-6">
       <MetricCard icon={Activity} label="Running" value={<RunJobCount runs={runningRuns} jobs={running} />} accent="emerald" />
-      <MetricCard icon={Layers} label="Queued" value={<RunJobCount runs={queuedRuns} jobs={queued} />} accent={(queuedRuns ?? queued ?? 0) > 0 ? 'amber' : 'default'} />
+      <MetricCard icon={Layers} label="Queued" value={<RunJobCount runs={queuedRuns} jobs={queued} />} accent={(queuedRuns ?? 0) > 0 || (queued ?? 0) > 0 ? 'amber' : 'default'} />
       <MetricCard icon={Clock} label="Avg Queue" value={avgQueueTime === null ? '—' : formatSeconds(avgQueueTime)} />
       <MetricCard icon={Timer} label="Avg Runtime" value={avgRunTime === null ? '—' : formatSeconds(avgRunTime)} />
       <MetricCard icon={TrendingUp} label="Peak Demand" value={peakDemand ?? '—'} />

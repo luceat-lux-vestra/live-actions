@@ -109,7 +109,7 @@ function RunRow({ run, refresh, connected }: { run: WorkflowRun; refresh: number
       setFailed(true)
     }
   }, [run.id])
-  useQueuedRefresh(expanded, load, refresh, connected, run.run_attempt ?? 0)
+  useQueuedRefresh(expanded, load, refresh, connected, run.run_attempt ?? 0, { refreshOnDisconnect: false })
 
   return (
     <>
@@ -197,10 +197,12 @@ export function WorkflowTable({ ready, refreshSignal, repo, status, connected = 
   ready: boolean; refreshSignal: number; repo: string; status: string; connected?: boolean
 }) {
   const [page, setPage] = useState(1)
+  const scopeKey = JSON.stringify([repo, status])
   const queryKey = JSON.stringify([page, repo, status])
   const [snapshot, setSnapshot] = useState<{
-    key: string; data: WorkflowRunsResponse | null; failed: boolean
+    key: string; scope: string; data: WorkflowRunsResponse
   } | null>(null)
+  const [failedKey, setFailedKey] = useState<string | null>(null)
 
   const load = useCallback(async (signal: AbortSignal) => {
     try {
@@ -211,22 +213,21 @@ export function WorkflowTable({ ready, refreshSignal, repo, status, connected = 
         setPage(lastPage)
         return
       }
-      setSnapshot({ key: queryKey, data: response, failed: false })
+      setSnapshot({ key: queryKey, scope: scopeKey, data: response })
+      setFailedKey(null)
     } catch (err) {
       if (signal.aborted) return
       console.error('Failed to load workflow runs', err)
-      setSnapshot(previous => ({
-        key: queryKey, data: previous?.key === queryKey ? previous.data : null, failed: true,
-      }))
+      setFailedKey(queryKey)
     }
-  }, [page, repo, status, queryKey])
+  }, [page, repo, status, queryKey, scopeKey])
 
-  useQueuedRefresh(ready, load, refreshSignal, connected, 0)
+  useQueuedRefresh(ready, load, refreshSignal, connected, 0, { refreshOnDisconnect: false })
 
   const current = snapshot?.key === queryKey ? snapshot : null
   const runs = current?.data?.workflow_runs ?? []
-  const pagination = current?.data?.pagination
-  const failed = current?.failed ?? false
+  const pagination = snapshot?.scope === scopeKey ? snapshot.data.pagination : undefined
+  const failed = failedKey === queryKey
   const loading = !current?.data && !failed
   const totalPages = pagination?.total_pages ?? 1
 
@@ -241,7 +242,7 @@ export function WorkflowTable({ ready, refreshSignal, repo, status, connected = 
             </span>
           )}
         </h3>
-        {totalPages > 1 && (
+        {(totalPages > 1 || page > 1) && (
           <div className="flex items-center gap-1">
             <button
               disabled={page <= 1}

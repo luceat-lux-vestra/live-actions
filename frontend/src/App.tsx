@@ -119,7 +119,7 @@ export default function App() {
     },
   })
 
-  useQueuedRefresh(ready && activePage === 'dashboard', loadMetrics, 0, connected, 0)
+  useQueuedRefresh(ready && activePage === 'dashboard', loadMetrics, 0, connected, 0, { refreshOnDisconnect: false })
 
   const metricsData = metricsSnapshot?.period === period ? metricsSnapshot.data : null
   const metricsFailed = metricsFailedPeriod === period
