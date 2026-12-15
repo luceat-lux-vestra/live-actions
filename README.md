@@ -48,6 +48,8 @@ Real-time monitoring for GitHub Actions workflows and runners. A single self-con
 
 ## Quick Start
 
+**Trusted operator UI:** The dashboard, read APIs, SSE and metrics are not authenticated by the application's origin/CSRF checks. For non-public repository data, keep these routes private or behind an authenticated reverse proxy; expose only the signature-validated webhook intake to GitHub. Do not publish the entire listener through a tunnel or a public Docker port. See [SECURITY.md](SECURITY.md).
+
 ### Option 1: Download Binary
 
 Download the latest release for your platform from the [Releases](https://github.com/gateixeira/live-actions/releases) page.
@@ -105,6 +107,91 @@ The UI updates in real time via Server-Sent Events — no manual refresh needed.
 | `GITHUB_EVENTS` | `workflow_run,workflow_job` | Comma-separated event types for the WebSocket subscription (use `*` for all). |
 | `GITHUB_HOST` | `github.com` | GitHub host. Use your `<customer>.ghe.com` subdomain for Enterprise Cloud with data residency, or your GHES hostname for GitHub Enterprise Server. |
 
+### Optional workflow run and job reconciliation
+
+By default, Live Actions continues to operate using webhooks only. If a
+completion delivery is lost, an old run can remain non-terminal.
+To repair such runs using GitHub's authoritative state, configure:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RUN_RECONCILIATION_TOKEN` | unset (disabled) | Separate read-only GitHub token with Actions read permission for monitored repositories |
+| `RUN_RECONCILIATION_INTERVAL_MINUTES` | `15` | Interval between bounded reconciliation sweeps |
+| `RUN_RECONCILIATION_MIN_AGE_MINUTES` | `60` | Minimum age of the stored run update or local job update (with creation/start fallback) before querying GitHub; inferred stale jobs are eligible immediately |
+
+The service checks up to 20 eligible runs and 20 eligible jobs per sweep, starting at startup. Both scans share the same API rate-limit backoff.
+The run scan captures the maximum run ID, and the job scan captures the maximum
+job ID. Continuous arrivals cannot indefinitely postpone revisiting older records.
+It uses the configured `GITHUB_HOST` and validates stored run URLs against
+that host. Repository rename or transfer redirects are followed only within
+the original HTTPS API origin, up to three redirects per request.
+Nonterminal responses, missing records, and API failures do not
+invent a completed status. A confirmed completion updates a local row only if
+its ID, nonterminal status, attempt, repository, stored update and creation timestamps, and run URL
+still match the selected snapshot. The authoritative completion must not be
+older than the stored update (or creation time when missing). It also restores
+the run start time if supplied and emits the existing workflow SSE update.
+No extra API calls occur without the separate reconciliation token, even
+when the WebSocket transport is configured.
+
+Job reconciliation checks aged waiting, requested, queued and in-progress jobs
+and locally inferred stale jobs, including children of completed runs and jobs
+without a parent record. It validates modern and legacy job links (or the
+parent run link when the job link is absent), derives the API job ID from the
+stored identity, and requires matching response job/run IDs and a real
+completion conclusion and timestamp. Explicit attempts must not conflict.
+If GitHub omits the attempt, the existing attempt is preserved, including
+unknown (0); the parent's latest attempt is never assigned to a job.
+Missing jobs (HTTP 404) are retried after a one-hour bounded in-memory
+cooldown, or immediately after a candidate snapshot changes. Only an unchanged
+local snapshot can be repaired. Valid delayed completion
+webhooks can also repair stale jobs. Local cleanup is not a GitHub conclusion.
+Current counts and future snapshots reflect repairs; historical time-series
+samples and process-local counters are not backfilled. Existing run
+identity remains run ID, with the latest known attempt persisted. Higher known
+attempts may supersede earlier terminal states; lower or missing attempts cannot
+overwrite a known attempt. Existing rows have unknown attempt (0), and reopening
+a legacy terminal row requires an explicit rerun number and a strictly newer
+native update timestamp. Per-attempt history and job grouping are unchanged.
+Confirmed repository names and validated run URLs are refreshed on reconciliation.
+
+## Review activity
+
+Review classification uses the ordered declarative registry in [models/review_activity_rules.yaml](models/review_activity_rules.yaml). The bundled registry is the default. Set `REVIEW_ACTIVITY_RULES_FILE` to the path of a complete replacement YAML registry and restart to change rules without rebuilding. Invalid files fail startup; rules are loaded once, not hot-reloaded. Comment rules declare actor type, optional exact logins, event/action, optional exact body/header/standalone marker/reply prefix and the evidence label. Submitted-review alias rules must use actor_type: Bot, a nonempty exact actors list, event: pull_request_review, actions: [submitted], provider, and kind: review_published; omit mode and all body selectors. First matching rule wins. Put provider-specific rules before generic fallbacks. A standard submitted bot review is publication evidence even when the bot is not registered or a replacement rule file omits it (its actual actor login is displayed). See [architecture decision](docs/adr-external-evidence-architecture.md). Qodo progress and review headings are classified only for its verified webhook actor; PR summaries and arbitrary comments are not review completions. Multiple observed signals can belong to one review execution, so counts are evidence counts, not distinct execution counts.
+
+The Review activity tab records recognized standalone review commands and
+observed bot progress, published reviews, rate-limit notices and explicit failures from PR
+comments and submitted reviews. Subscribe to `issue_comment` and
+`pull_request_review` in addition to existing events. No extra API token or
+review bot modification is required. The view shows timestamped evidence,
+not an authoritative execution status: responses are not attributed to
+individual requests, review publication does not mean the code passed, and
+unrecognized provider messages remain unknown. Generic preparation and unmarked failure messages are
+shown with an unclassified provider and the actual bot actor. No historical backfill.
+Shared /review and /review -i commands are classified as Unclassified requests, not as PR-Agent or Qodo executions. Only classified metadata is retained in the review activity table, under
+the existing retention policy; comment bodies do not enter the spill queue.
+WebSocket ingestion distinguishes queue saturation (`ws_queue_full`) from other
+unavailability (`ws_unavailable`), including synchronous persistence failures.
+
+## External Dashboard
+
+Commit statuses have separate latest-publication counters (including stale pending). Review activity shows a rolling 24-hour evidence count and latest observed signals by repository, PR, provider classification and actor. Neither is a verified execution count or added to check-run totals.
+
+The External Activity chart shows observed check completions and native failure conclusions over a selectable period (1h, 1d, 1w, 30d). Average timestamp duration is calculated only from valid non-skipped start/end pairs, with sample counts. Missing timestamps and webhook history are not reconstructed. The chart does not represent provider runner demand or concurrent executions.
+
+The Check overview counts retained check identities across the selected repository and app, independently of table pagination. Observed running and pending counts are not verified provider execution counts. Aged nonterminal observations are marked stale using the independent `EXTERNAL_CHECK_STALE_HOURS` setting (default 24). Unknown or ambiguous nonterminal observations are excluded from running. Commit statuses and review activity remain separate evidence views; they are not added to these counts.
+
+The External Checks page displays observed GitHub Check Runs and legacy commit
+statuses independently from the workflow dashboard. No provider-specific
+credentials or integrations are required beyond the GitHub webhook setup.
+Enable **Check runs** and **Statuses** in the repository/organization webhook,
+or include `check_run,status` in `GITHUB_EVENTS` for the WebSocket transport
+alongside `workflow_run,workflow_job`. Existing subscription defaults do not
+change. The view starts collecting after subscription; historical backfill is
+not included. Observed state is not a live query of a provider, and a missed
+delivery can leave an old status visible until a later observation or retention
+cleanup. The existing `DATA_RETENTION_DAYS` policy also applies to these records.
+
 ## GitHub Webhook Configuration
 
 1. **Generate a secure webhook secret**:
@@ -125,7 +212,7 @@ The UI updates in real time via Server-Sent Events — no manual refresh needed.
 
 ### **Local Development with ngrok**
 
-For local development and testing:
+For local development with public or synthetic test data only. The following tunnel exposes the entire unauthenticated dashboard; do not use it with nonpublic repositories or retained private metadata. For production, expose only the signed webhook route and protect all read routes as described in [SECURITY.md](SECURITY.md).
 
 ```bash
 # Start the app
@@ -267,3 +354,5 @@ While GitHub offers [Actions Usage Metrics](https://docs.github.com/en/enterpris
 - **Metrics Reconciliation Delays**: Slight delays possible due to webhook processing.
 - **GitHub Webhook Reliability**: GitHub may occasionally fail to send events for completed workflow runs.
 - **Event Ordering**: GitHub does not guarantee webhook event order; reordering is handled on a best-effort basis.
+
+Before upgrading to the current schema (14), back up the database. Rolling back to a binary that reapplies the old unscoped shared-command repair requires restoring that backup; a binary-only downgrade against the upgraded volume is not supported.

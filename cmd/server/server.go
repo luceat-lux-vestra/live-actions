@@ -18,6 +18,7 @@ import (
 	"github.com/gateixeira/live-actions/internal/middleware"
 	"github.com/gateixeira/live-actions/internal/services"
 	"github.com/gateixeira/live-actions/internal/services/ghws"
+	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
 	pkgmetrics "github.com/gateixeira/live-actions/pkg/metrics"
 	"github.com/gin-gonic/gin"
@@ -29,9 +30,9 @@ import (
 // dependency on the handlers package.
 type ingestAdapter struct{ h *handlers.WebhookHandler }
 
-func (a ingestAdapter) Ingest(eventType, deliveryID string, body []byte) ghws.IngestResult {
-	r := a.h.Ingest(eventType, deliveryID, body)
-	return ghws.IngestResult{Status: r.Status, Message: r.Message}
+func (a ingestAdapter) Ingest(ctx context.Context, eventType, deliveryID string, body []byte) ghws.IngestResult {
+	r := a.h.Ingest(ctx, eventType, deliveryID, body)
+	return ghws.IngestResult{Status: r.Status, Message: r.Message, QueueFull: r.QueueFull}
 }
 
 // SetupAndRun configures the router and starts the server
@@ -47,6 +48,11 @@ func SetupAndRun(staticFS embed.FS) {
 
 	if cfg.IsProduction() {
 		gin.SetMode(gin.ReleaseMode)
+	}
+
+	classifier, err := models.LoadReviewClassifier(cfg.Vars.ReviewActivityRulesFile)
+	if err != nil {
+		logger.Logger.Fatal("Invalid review activity rules", zap.Error(err))
 	}
 
 	// Ensure data directory exists for SQLite
@@ -73,17 +79,43 @@ func SetupAndRun(staticFS embed.FS) {
 	}()
 
 	db := database.NewDBWrapper(writeDB, readDB)
+	defer db.StopExternalQueries()
 
 	ctx := context.Background()
 
 	cleanupService := services.NewCleanupService(cfg, db, ctx)
-	metricsService := services.NewMetricsUpdateService(db, 2*time.Second, ctx)
+	metricsService := services.NewMetricsUpdateService(db, 2*time.Second, ctx, handlers.SendMetricsUpdate)
 
 	handlers.InitSSEHandler()
 	sseHandler := handlers.GetSSEHandler()
-	webhookHandler := handlers.NewWebhookHandler(cfg, db)
+	webhookHandler := handlers.NewWebhookHandlerWithCountRefresh(cfg, db, classifier, func() {
+		// Without a connected viewer the periodic sample is sufficient.
+		if sseHandler.SubscriberCount() > 0 {
+			metricsService.RequestCountRefresh()
+		}
+	})
 	apiHandler := handlers.NewAPIHandler(cfg, db)
 	metricsHandler := handlers.NewMetricsHandler()
+
+	reconcileCtx, stopReconcile := context.WithCancel(ctx)
+	defer stopReconcile()
+	var reconcileWG sync.WaitGroup
+	if cfg.Vars.RunReconciliationToken != "" {
+		reconciler, err := services.NewRunReconciler(
+			db, cfg.Vars.GitHubHost, cfg.Vars.RunReconciliationToken,
+			time.Duration(cfg.Vars.RunReconciliationIntervalMinutes)*time.Minute,
+			time.Duration(cfg.Vars.RunReconciliationMinAgeMinutes)*time.Minute,
+			handlers.SendWorkflowUpdate,
+		)
+		if err != nil {
+			logger.Logger.Fatal("Invalid workflow run reconciliation configuration", zap.Error(err))
+		}
+		reconcileWG.Add(1)
+		go func() {
+			defer reconcileWG.Done()
+			reconciler.Run(reconcileCtx)
+		}()
+	}
 
 	// Register dynamic Prometheus collectors now that pools and services exist.
 	pmReg := pkgmetrics.GetRegistry()
@@ -123,12 +155,21 @@ func SetupAndRun(staticFS embed.FS) {
 	r.POST("/webhook", handlers.ValidateGitHubWebhook(cfg), webhookHandler.Handle())
 	r.GET("/api/csrf", apiHandler.GetCSRFToken())
 	r.GET("/api/workflow-runs", handlers.ValidateOrigin(), apiHandler.GetWorkflowRuns())
+	r.GET("/api/external-checks", handlers.ValidateOrigin(), apiHandler.ListCheckRunStates())
+	r.GET("/api/review-activity/summary", handlers.ValidateOrigin(), apiHandler.GetReviewActivitySummary())
+	r.GET("/api/commit-statuses/summary", handlers.ValidateOrigin(), apiHandler.GetCommitStatusSummary())
+	r.GET("/api/review-activity", handlers.ValidateOrigin(), apiHandler.ListReviewActivity())
+	r.GET("/api/commit-statuses", handlers.ValidateOrigin(), apiHandler.ListCommitStatusStates())
+	r.GET("/api/external-checks/summary", handlers.ValidateOrigin(), apiHandler.GetExternalCheckSummary())
+	r.GET("/api/external-checks/history", handlers.ValidateOrigin(), apiHandler.GetExternalCheckHistory())
+	r.GET("/api/external-checks/options", handlers.ValidateOrigin(), apiHandler.GetCheckRunOptions())
+	r.GET("/api/external-checks/:repository_id/:check_run_id", handlers.ValidateOrigin(), apiHandler.GetCheckRunState())
 	r.GET("/api/workflow-jobs/:run_id", handlers.ValidateOrigin(), apiHandler.GetWorkflowJobsByRunID())
 	r.GET("/api/metrics/query_range", handlers.ValidateOrigin(), apiHandler.GetCurrentMetrics())
 	r.GET("/api/analytics/failures", handlers.ValidateOrigin(), apiHandler.GetFailureAnalytics())
 	r.GET("/api/analytics/labels", handlers.ValidateOrigin(), apiHandler.GetLabelDemand())
 	r.GET("/api/repositories", handlers.ValidateOrigin(), apiHandler.GetRepositories())
-	r.GET("/events", handlers.ValidateSSEOrigin(), sseHandler.HandleSSE())
+	r.GET("/events", handlers.ValidateSSEOrigin(), sseHandler.HandleSSE(metricsService.RequestCountRefresh))
 	r.GET("/metrics", metricsHandler.Metrics())
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
@@ -224,6 +265,8 @@ func SetupAndRun(staticFS embed.FS) {
 		wsCancel()
 		<-wsDone
 	}
+	stopReconcile()
+	reconcileWG.Wait()
 	webhookHandler.Shutdown()
 	cleanupService.Stop()
 	metricsService.Stop()

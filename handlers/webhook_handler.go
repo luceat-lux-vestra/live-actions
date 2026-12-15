@@ -118,14 +118,16 @@ func ValidateGitHubWebhook(config *config.Config) gin.HandlerFunc {
 // independent of the transport (HTTP POST or WebSocket relay frame).
 // `Status` mirrors the HTTP status code semantics so a transport can map
 // it directly into its own response (HTTP status code, WS ack frame, etc.).
-//   - 202: accepted and enqueued for processing
+//   - 202: accepted (queued or synchronously persisted)
 //   - 200: ignored (no handler registered for this event type)
 //   - 400: payload rejected (bad JSON, missing fields, unknown status)
-//   - 503: ingest queue saturated; the caller should retry the delivery
+//   - 503: ingest unavailable (queue saturation or persistence failure); redelivery required
 //   - 500: internal failure not classified above
 type IngestResult struct {
-	Status  int
-	Message string
+	Status    int
+	Message   string
+	Persisted bool // The accepted delivery was persisted synchronously.
+	QueueFull bool // The delivery was rejected because the ingest queue is saturated.
 }
 
 // Ingest performs the transport-agnostic part of accepting a webhook
@@ -134,7 +136,7 @@ type IngestResult struct {
 // caller's responsibility (HTTP middleware verifies HMAC; the WebSocket
 // relay is authenticated by token at connection time and does not need
 // per-frame verification).
-func (h *WebhookHandler) Ingest(eventType, deliveryID string, body []byte) IngestResult {
+func (h *WebhookHandler) Ingest(ctx context.Context, eventType, deliveryID string, body []byte) IngestResult {
 	if eventType == "" {
 		return IngestResult{Status: http.StatusBadRequest, Message: "Missing event type"}
 	}
@@ -161,6 +163,12 @@ func (h *WebhookHandler) Ingest(eventType, deliveryID string, body []byte) Inges
 		jsonData = []byte(decodedBody[len(prefix):])
 	}
 
+	// These event types are reserved for synchronous, metadata-only ingest.
+	// Do not enqueue their raw comment/review bodies for spill or replay.
+	if eventType == "issue_comment" || eventType == "pull_request_review" {
+		return h.ingestReviewActivity(ctx, eventType, deliveryID, jsonData)
+	}
+
 	var payload map[string]interface{}
 	if err := json.Unmarshal(jsonData, &payload); err != nil {
 		logger.Logger.Error("Failed to parse JSON payload",
@@ -177,6 +185,10 @@ func (h *WebhookHandler) Ingest(eventType, deliveryID string, body []byte) Inges
 	}
 
 	extractedTime, err := handler.ExtractEventTimestamp(jsonData)
+	if errors.Is(err, errIgnoredCheckAction) {
+		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "ignored").Inc()
+		return IngestResult{Status: http.StatusOK, Message: "Event action not supported"}
+	}
 	if err != nil {
 		logger.Logger.Error("Failed to extract event timestamp",
 			zap.Error(err),
@@ -225,7 +237,7 @@ func (h *WebhookHandler) Ingest(eventType, deliveryID string, body []byte) Inges
 				zap.String("delivery_id", deliveryID),
 				zap.String("event_type", eventType))
 			metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "rejected_queue_full").Inc()
-			return IngestResult{Status: http.StatusServiceUnavailable, Message: "Server overloaded; manual redelivery required"}
+			return IngestResult{Status: http.StatusServiceUnavailable, Message: "Server overloaded; manual redelivery required", QueueFull: true}
 		}
 		logger.Logger.Error("Failed to add event to ordering service", zap.Error(err))
 		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "rejected_invalid").Inc()
@@ -269,8 +281,10 @@ func (h *WebhookHandler) Handle() gin.HandlerFunc {
 
 		deliveryID := c.GetHeader(GitHubDeliveryHeader)
 
-		result := h.Ingest(eventTypeStr, deliveryID, body)
+		result := h.Ingest(c.Request.Context(), eventTypeStr, deliveryID, body)
 		switch {
+		case result.Status == http.StatusAccepted && result.Persisted:
+			c.JSON(result.Status, gin.H{"status": "persisted", "message": result.Message})
 		case result.Status == http.StatusAccepted:
 			c.JSON(result.Status, gin.H{"status": "queued", "message": result.Message})
 		case result.Status == http.StatusOK:
@@ -281,6 +295,9 @@ func (h *WebhookHandler) Handle() gin.HandlerFunc {
 	}
 }
 
+// A failed cold-path delivery must yield to other pending deliveries.
+const persistedEventRetryDelay = 30 * time.Second
+
 func (h *WebhookHandler) processOrderedEvent(event *models.OrderedEvent) error {
 	// On the happy path the event arrives straight from the in-memory ingest
 	// channel and was never written to webhook_events; only spilled events
@@ -290,7 +307,11 @@ func (h *WebhookHandler) processOrderedEvent(event *models.OrderedEvent) error {
 
 	if !exists {
 		logger.Logger.Warn("No handler registered for event type", zap.String("event_type", event.EventType))
-		return fmt.Errorf("event type %s: %w", event.EventType, services.ErrPermanent)
+		err := fmt.Errorf("event type %s: %w", event.EventType, services.ErrPermanent)
+		if event.Persisted {
+			h.recordReplayFailure(event, err)
+		}
+		return err
 	}
 
 	jsonData := event.RawPayload
@@ -301,13 +322,16 @@ func (h *WebhookHandler) processOrderedEvent(event *models.OrderedEvent) error {
 			zap.String("event_type", event.EventType),
 			zap.String("delivery_id", event.Sequence.DeliveryID))
 		if event.Persisted {
-			_ = h.db.MarkEventFailed(context.TODO(), event.Sequence.DeliveryID)
+			h.recordReplayFailure(event, err)
 		}
 		return fmt.Errorf("failed to handle event: %w", err)
 	}
 
 	if event.Persisted {
-		return h.db.MarkEventProcessed(context.TODO(), event.Sequence.DeliveryID)
+		if err := h.db.MarkEventProcessed(context.TODO(), event.Sequence.DeliveryID); err != nil {
+			h.recordReplayFailure(event, err)
+			return err
+		}
 	}
 	return nil
 }
@@ -316,5 +340,19 @@ func (h *WebhookHandler) Shutdown() {
 	if h.orderingService != nil {
 		h.orderingService.Stop()
 		logger.Logger.Info("WebhookHandler ordering service stopped")
+	}
+}
+
+func (h *WebhookHandler) recordReplayFailure(event *models.OrderedEvent, cause error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var err error
+	if services.IsPermanent(cause) {
+		err = h.db.MarkEventFailed(ctx, event.Sequence.DeliveryID)
+	} else {
+		err = h.db.DeferEventRetry(ctx, event.Sequence.DeliveryID, time.Now().Add(persistedEventRetryDelay))
+	}
+	if err != nil {
+		logger.Logger.Error("Failed to persist webhook retry state", zap.String("delivery_id", event.Sequence.DeliveryID), zap.Error(err))
 	}
 }

@@ -7,13 +7,15 @@ import (
 	"time"
 
 	"github.com/gateixeira/live-actions/internal/database"
+	"github.com/gateixeira/live-actions/internal/services"
 	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
 	"go.uber.org/zap"
 )
 
 type WorkflowRunHandler struct {
-	db database.DatabaseInterface
+	db            database.DatabaseInterface
+	refreshCounts func()
 }
 
 func NewWorkflowRunHandler(db database.DatabaseInterface) *WorkflowRunHandler {
@@ -34,7 +36,7 @@ func (h *WorkflowRunHandler) HandleEvent(eventData []byte, sequence *models.Even
 		logger.Logger.Debug("Raw event data",
 			zap.ByteString("data", eventData),
 			zap.String("delivery_id", sequence.DeliveryID))
-		return fmt.Errorf("invalid JSON payload: %w", err)
+		return fmt.Errorf("invalid JSON payload: %v: %w", err, services.ErrPermanent)
 	}
 
 	event.WorkflowRun.Status = models.JobStatus(event.Action)
@@ -76,6 +78,10 @@ func (h *WorkflowRunHandler) HandleEvent(eventData []byte, sequence *models.Even
 			zap.Time("event_timestamp", sequence.Timestamp),
 			zap.String("delivery_id", sequence.DeliveryID))
 		return nil
+	}
+
+	if h.refreshCounts != nil {
+		h.refreshCounts()
 	}
 
 	// Send SSE event for workflow run update

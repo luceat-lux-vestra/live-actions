@@ -18,23 +18,43 @@ type EventHandler interface {
 }
 
 type WebhookHandler struct {
-	db              database.DatabaseInterface
-	handlers        map[string]EventHandler
-	orderingService *services.EventOrderingService
+	db               database.DatabaseInterface
+	handlers         map[string]EventHandler
+	orderingService  *services.EventOrderingService
+	reviewClassifier *models.ReviewClassifier
 }
 
-func NewWebhookHandler(config *config.Config, db database.DatabaseInterface) *WebhookHandler {
+func NewWebhookHandler(config *config.Config, db database.DatabaseInterface, classifier ...*models.ReviewClassifier) *WebhookHandler {
+	var selected *models.ReviewClassifier
+	if len(classifier) > 0 {
+		selected = classifier[0]
+	}
+	return NewWebhookHandlerWithCountRefresh(config, db, selected, nil)
+}
+
+// NewWebhookHandlerWithCountRefresh wires the optional committed-change
+// callback before starting replay workers.
+func NewWebhookHandlerWithCountRefresh(config *config.Config, db database.DatabaseInterface, classifier *models.ReviewClassifier, refreshCounts func()) *WebhookHandler {
 	wh := &WebhookHandler{
 		db:       db,
 		handlers: make(map[string]EventHandler),
 	}
 
+	wh.reviewClassifier = classifier
+
 	wh.orderingService = services.NewEventOrderingService(db, wh.processOrderedEvent)
+
+	jobHandler := NewWorkflowJobHandler(config, db)
+	jobHandler.refreshCounts = refreshCounts
+	runHandler := NewWorkflowRunHandler(db)
+	runHandler.refreshCounts = refreshCounts
+	wh.RegisterHandler(jobHandler)
+	wh.RegisterHandler(runHandler)
+	wh.RegisterHandler(NewCheckRunHandler(db))
+	wh.RegisterHandler(NewCommitStatusHandler(db))
+
+	// Replay workers must not observe an incomplete handler registry.
 	wh.orderingService.Start()
-
-	wh.RegisterHandler(NewWorkflowJobHandler(config, db))
-	wh.RegisterHandler(NewWorkflowRunHandler(db))
-
 	return wh
 }
 

@@ -37,6 +37,21 @@ export TLS_ENABLED=true
 - Use private networks for database connections
 - Implement network-level rate limiting
 
+### Dashboard access boundary
+
+CSRF, Referer and Origin checks are not authentication or repository authorization.
+The dashboard (including External Dashboard, review activity, REST APIs, SSE,
+metrics and static UI) must be treated as a trusted-operator interface.
+Do not expose it publicly when collecting nonpublic repository metadata.
+At the reverse proxy, allow unauthenticated access only to the exact signed
+`POST /webhook` route; require authenticated operator access to all other
+paths and methods, deny by default, and prevent direct access to the backend.
+Webhook HMAC validation must remain enabled. Verify the routing policy with
+unauthenticated API, SSE and UI requests before enabling private repositories.
+The application does not implement per-repository viewer authorization.
+A shared dashboard is appropriate only for operators authorized to see all
+collected repositories.
+
 ### 4. **Application Security Features**
 - **CSRF Protection**: All API endpoints include CSRF token validation
 - **Origin Validation**: Dashboard API endpoints validate referer headers

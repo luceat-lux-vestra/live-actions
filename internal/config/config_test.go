@@ -200,3 +200,26 @@ func TestNewConfigGitHubRepos(t *testing.T) {
 		}
 	})
 }
+
+func TestDisabledRunReconciliationIgnoresUnusedDurations(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "development")
+	t.Setenv("WEBHOOK_TRANSPORT", "http")
+	t.Setenv("RUN_RECONCILIATION_TOKEN", "")
+	t.Setenv("RUN_RECONCILIATION_INTERVAL_MINUTES", "invalid")
+	t.Setenv("RUN_RECONCILIATION_MIN_AGE_MINUTES", "0")
+	cfg, err := NewConfig()
+	if err != nil {
+		t.Fatalf("disabled reconciliation blocked startup: %v", err)
+	}
+	if cfg.Vars.RunReconciliationIntervalMinutes != 15 || cfg.Vars.RunReconciliationMinAgeMinutes != 60 {
+		t.Fatal("disabled reconciliation did not retain defaults")
+	}
+	t.Setenv("RUN_RECONCILIATION_TOKEN", "test-token")
+	if _, err := NewConfig(); err == nil {
+		t.Fatal("enabled reconciliation accepted invalid interval")
+	}
+	t.Setenv("RUN_RECONCILIATION_INTERVAL_MINUTES", "15")
+	if _, err := NewConfig(); err == nil {
+		t.Fatal("enabled reconciliation accepted invalid minimum age")
+	}
+}

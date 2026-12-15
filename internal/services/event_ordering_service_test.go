@@ -686,3 +686,26 @@ func TestEventOrderingService_CustomConfiguration(t *testing.T) {
 	assert.Equal(t, 5*time.Second, service.maxAge)
 	assert.Equal(t, 50, service.batchSize)
 }
+
+func TestPersistedReplaySkipsLaterSameKeyAfterTransientFailure(t *testing.T) {
+	setupTestLoggerForEventOrdering()
+	defer logger.SyncLogger()
+	var processed []string
+	s := NewEventOrderingService(new(database.MockDatabase), func(event *models.OrderedEvent) error {
+		processed = append(processed, event.Sequence.DeliveryID)
+		if event.Sequence.DeliveryID == "queued" {
+			return errors.New("transient")
+		}
+		return nil
+	})
+	events := []*models.OrderedEvent{
+		createTestEvent("queued", "workflow_job", "job_1", 1),
+		createTestEvent("completed", "workflow_job", "job_1", 3),
+		createTestEvent("unrelated", "workflow_job", "job_2", 3),
+	}
+	for _, event := range events {
+		event.Persisted = true
+	}
+	s.processEvents(events)
+	assert.Equal(t, []string{"queued", "unrelated"}, processed)
+}

@@ -9,18 +9,13 @@ import (
 	"github.com/gateixeira/live-actions/internal/config"
 	"github.com/gateixeira/live-actions/internal/database"
 	"github.com/gateixeira/live-actions/models"
-	"github.com/gateixeira/live-actions/pkg/logger"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 )
 
 func setupWorkflowJobTest() (*database.MockDatabase, *config.Config) {
-	stopLeakedSSECoalescer()
-	// Initialize logger for tests
-	logger.InitLogger("error")
-
-	// Initialize SSE handler to prevent panics
+	setupSSETest()
 	InitSSEHandler()
 
 	testConfig := &config.Config{
@@ -79,16 +74,16 @@ func TestWorkflowJobHandler_HandleEvent_Success(t *testing.T) {
 	assert.NoError(t, err, "Should be able to marshal test data")
 
 	// Set up mock expectations
-	mockDB.On("GetWorkflowJobByID", mock.Anything, int64(12345)).Return(models.WorkflowJob{
-		Status: models.JobStatusQueued, // Previous status
-	}, nil)
 
-	mockDB.On("AddOrUpdateJob", mock.Anything, mock.MatchedBy(func(job models.WorkflowJob) bool {
+	mockDB.On("MutateWorkflowJob", mock.Anything, mock.MatchedBy(func(job models.WorkflowJob) bool {
 		return job.ID == 12345 &&
 			job.Name == "Test Job" &&
 			job.Status == models.JobStatus("in_progress") &&
 			job.RunID == 67890
-	}), mock.AnythingOfType("time.Time")).Return(true, nil)
+	}), mock.AnythingOfType("time.Time")).Return(database.JobMutationResult{Changed: true, LifecycleWrite: true, PreviousStatus: models.JobStatusQueued}, nil)
+
+	sub := sseHandler.subscribe()
+	defer sseHandler.unsubscribe(sub)
 
 	// Execute the handler
 	err = handler.HandleEvent(eventData, sequence)
@@ -96,6 +91,18 @@ func TestWorkflowJobHandler_HandleEvent_Success(t *testing.T) {
 	// Verify results
 	assert.NoError(t, err, "HandleEvent should not return an error")
 	mockDB.AssertExpectations(t)
+	select {
+	case event := <-sub.ch:
+		assert.Equal(t, "workflow_update", event.Type)
+		update, ok := event.Data.(models.WorkflowUpdateEvent)
+		if assert.True(t, ok) {
+			assert.Equal(t, "job", update.Type)
+			assert.Equal(t, int64(12345), update.ID)
+			assert.Equal(t, "in_progress", update.Status)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("committed job lifecycle did not invalidate the workflow list")
+	}
 }
 
 func TestWorkflowJobHandler_HandleEvent_InvalidJSON(t *testing.T) {
@@ -114,51 +121,6 @@ func TestWorkflowJobHandler_HandleEvent_InvalidJSON(t *testing.T) {
 	assert.Error(t, err, "HandleEvent should return an error for invalid JSON")
 	assert.Contains(t, err.Error(), "invalid JSON payload", "Error should mention invalid JSON")
 	mockDB.AssertExpectations(t) // No database calls should have been made
-}
-
-func TestWorkflowJobHandler_HandleEvent_DatabaseGetJobError(t *testing.T) {
-	mockDB, testConfig := setupWorkflowJobTest()
-	handler := NewWorkflowJobHandler(testConfig, mockDB)
-
-	now := time.Now()
-	sequence := &models.EventSequence{
-		EventID:    "event123",
-		SequenceID: 1,
-		Timestamp:  now,
-		DeliveryID: "delivery123",
-		ReceivedAt: now,
-	}
-
-	workflowJobEvent := models.WorkflowJobEvent{
-		Action: "queued",
-		WorkflowJob: models.WorkflowJob{
-			ID:        12345,
-			Name:      "Test Job",
-			Status:    models.JobStatusInProgress,
-			Labels:    []string{"ubuntu-latest"},
-			CreatedAt: now,
-			RunID:     67890,
-		},
-	}
-
-	eventData, err := json.Marshal(workflowJobEvent)
-	assert.NoError(t, err, "Should be able to marshal test data")
-
-	// Set up mock expectations - database error for GetWorkflowJobByID
-	mockDB.On("GetWorkflowJobByID", mock.Anything, int64(12345)).Return(models.WorkflowJob{}, errors.New("database connection failed"))
-
-	// Should still proceed with AddOrUpdateJob
-	mockDB.On("AddOrUpdateJob", mock.Anything, mock.MatchedBy(func(job models.WorkflowJob) bool {
-		return job.ID == 12345 &&
-			job.Status == models.JobStatus("queued")
-	}), mock.AnythingOfType("time.Time")).Return(true, nil)
-
-	// Execute the handler
-	err = handler.HandleEvent(eventData, sequence)
-
-	// Should not fail even if GetWorkflowJobByID fails
-	assert.NoError(t, err, "HandleEvent should continue processing even if GetWorkflowJobByID fails")
-	mockDB.AssertExpectations(t)
 }
 
 func TestWorkflowJobHandler_HandleEvent_DatabaseAddJobError(t *testing.T) {
@@ -193,18 +155,15 @@ func TestWorkflowJobHandler_HandleEvent_DatabaseAddJobError(t *testing.T) {
 	assert.NoError(t, err, "Should be able to marshal test data")
 
 	// Set up mock expectations
-	mockDB.On("GetWorkflowJobByID", mock.Anything, int64(12345)).Return(models.WorkflowJob{
-		Status: models.JobStatusInProgress,
-	}, nil)
 
-	mockDB.On("AddOrUpdateJob", mock.Anything, mock.AnythingOfType("models.WorkflowJob"), mock.AnythingOfType("time.Time")).Return(false, errors.New("database save failed"))
+	mockDB.On("MutateWorkflowJob", mock.Anything, mock.AnythingOfType("models.WorkflowJob"), mock.AnythingOfType("time.Time")).Return(database.JobMutationResult{}, errors.New("database save failed"))
 
 	// Execute the handler
 	err = handler.HandleEvent(eventData, sequence)
 
-	// AddOrUpdateJob failures are now propagated so the ordering layer can
+	// MutateWorkflowJob failures are now propagated so the ordering layer can
 	// retry the event instead of silently dropping it.
-	assert.Error(t, err, "HandleEvent should surface AddOrUpdateJob errors")
+	assert.Error(t, err, "HandleEvent should surface MutateWorkflowJob errors")
 	mockDB.AssertExpectations(t)
 }
 
@@ -271,14 +230,11 @@ func TestWorkflowJobHandler_HandleEvent_DifferentActions(t *testing.T) {
 			assert.NoError(t, err, "Should be able to marshal test data")
 
 			// Set up mock expectations
-			mockDB.On("GetWorkflowJobByID", mock.Anything, int64(12345)).Return(models.WorkflowJob{
-				Status: models.JobStatusQueued,
-			}, nil)
 
-			mockDB.On("AddOrUpdateJob", mock.Anything, mock.MatchedBy(func(job models.WorkflowJob) bool {
+			mockDB.On("MutateWorkflowJob", mock.Anything, mock.MatchedBy(func(job models.WorkflowJob) bool {
 				return job.ID == 12345 &&
 					job.Status == tc.expectedStatus
-			}), mock.AnythingOfType("time.Time")).Return(true, nil)
+			}), mock.AnythingOfType("time.Time")).Return(database.JobMutationResult{Changed: true, LifecycleWrite: true, PreviousStatus: models.JobStatusQueued}, nil)
 
 			// Execute the handler
 			err = handler.HandleEvent(eventData, sequence)
@@ -354,14 +310,11 @@ func TestWorkflowJobHandler_HandleEvent_StatusTransitions(t *testing.T) {
 			assert.NoError(t, err, "Should be able to marshal test data")
 
 			// Set up mock expectations
-			mockDB.On("GetWorkflowJobByID", mock.Anything, int64(12345)).Return(models.WorkflowJob{
-				Status: tc.previousStatus,
-			}, nil)
 
-			mockDB.On("AddOrUpdateJob", mock.Anything, mock.MatchedBy(func(job models.WorkflowJob) bool {
+			mockDB.On("MutateWorkflowJob", mock.Anything, mock.MatchedBy(func(job models.WorkflowJob) bool {
 				return job.ID == 12345 &&
 					job.Status == tc.expectedStatus
-			}), mock.AnythingOfType("time.Time")).Return(true, nil)
+			}), mock.AnythingOfType("time.Time")).Return(database.JobMutationResult{Changed: true, LifecycleWrite: true, PreviousStatus: tc.previousStatus}, nil)
 
 			// Execute the handler
 			err = handler.HandleEvent(eventData, sequence)
@@ -406,17 +359,14 @@ func TestWorkflowJobHandler_HandleEvent_WithStartedAtTime(t *testing.T) {
 	assert.NoError(t, err, "Should be able to marshal test data")
 
 	// Set up mock expectations
-	mockDB.On("GetWorkflowJobByID", mock.Anything, int64(12345)).Return(models.WorkflowJob{
-		Status: models.JobStatusQueued,
-	}, nil)
 
 	// Capture the job to verify StartedAt is preserved
 	var capturedJob models.WorkflowJob
-	mockDB.On("AddOrUpdateJob", mock.Anything, mock.MatchedBy(func(job models.WorkflowJob) bool {
+	mockDB.On("MutateWorkflowJob", mock.Anything, mock.MatchedBy(func(job models.WorkflowJob) bool {
 		capturedJob = job
 		return job.ID == 12345 &&
 			job.Status == models.JobStatus("in_progress")
-	}), mock.AnythingOfType("time.Time")).Return(true, nil)
+	}), mock.AnythingOfType("time.Time")).Return(database.JobMutationResult{Changed: true, LifecycleWrite: true, PreviousStatus: models.JobStatusQueued}, nil)
 
 	// Execute the handler
 	err = handler.HandleEvent(eventData, sequence)
@@ -474,12 +424,11 @@ func TestWorkflowJobHandler_HandleEvent_MinimalRequiredFields(t *testing.T) {
 	assert.NoError(t, err, "Should be able to marshal minimal test data")
 
 	// Set up mock expectations
-	mockDB.On("GetWorkflowJobByID", mock.Anything, int64(1)).Return(models.WorkflowJob{}, nil)
 
-	mockDB.On("AddOrUpdateJob", mock.Anything, mock.MatchedBy(func(job models.WorkflowJob) bool {
+	mockDB.On("MutateWorkflowJob", mock.Anything, mock.MatchedBy(func(job models.WorkflowJob) bool {
 		return job.ID == 1 &&
 			job.Status == models.JobStatus("queued")
-	}), mock.AnythingOfType("time.Time")).Return(true, nil)
+	}), mock.AnythingOfType("time.Time")).Return(database.JobMutationResult{Changed: true, LifecycleWrite: true}, nil)
 
 	// Execute the handler
 	err = handler.HandleEvent(eventData, sequence)
