@@ -34,7 +34,8 @@ func TestJobReconcilerValidatesAuthoritativeResponse(t *testing.T) {
 		{"active", 200, `{"id":1,"run_id":10,"run_attempt":1,"status":"in_progress"}`, false},
 		{"wrong parent", 200, strings.Replace(completed, "run_id\":10", "run_id\":11", 1), false},
 		{"wrong attempt", 200, strings.Replace(completed, "run_attempt\":1", "run_attempt\":2", 1), false},
-		{"missing attempt", 200, strings.Replace(completed, "run_attempt\":1", "run_attempt\":0", 1), false},
+		{"missing attempt", 200, strings.Replace(completed, "\"run_attempt\":1,", "", 1), true},
+		{"negative attempt", 200, strings.Replace(completed, "run_attempt\":1", "run_attempt\":-1", 1), false},
 		{"missing conclusion", 200, strings.Replace(completed, "success", "", 1), false},
 		{"trailing JSON", 200, completed + " {}", false},
 		{"too large", 200, completed + strings.Repeat(" ", maxReconciliationResponseBytes), false},
@@ -129,4 +130,100 @@ func TestJobSweepPreservesCursorOnSharedRateLimit(t *testing.T) {
 	require.Zero(t, r.jobCursor)
 	require.Zero(t, r.jobUpperID)
 	db.AssertExpectations(t)
+}
+
+func TestJobReconcilerSupportsLegacyLinksAndMissingLinkFallback(t *testing.T) {
+	r, err := NewRunReconciler(nil, "github.com", "test-token", time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	for _, raw := range []string{
+		"https://github.com/owner/repo/actions/runs/10/job/1",
+		"https://github.com/owner/repo/actions/runs/10/jobs/99",
+		"https://github.com/owner/repo/runs/10/jobs/99",
+		"",
+	} {
+		endpoint, err := r.jobEndpoint(database.JobReconciliationCandidate{
+			ID: 1, RunID: 10, HTMLURL: raw,
+			ParentURL: "https://github.com/owner/repo/actions/runs/10",
+		})
+		require.NoError(t, err)
+		require.Equal(t, "https://api.github.com/repos/owner/repo/actions/jobs/1", endpoint)
+	}
+	for _, parent := range []string{
+		"https://evil.example/owner/repo/actions/runs/10",
+		"https://github.com/owner/repo/actions/runs/11",
+		"",
+	} {
+		_, err := r.jobEndpoint(database.JobReconciliationCandidate{ID: 1, RunID: 10, ParentURL: parent})
+		require.Error(t, err)
+	}
+	// A present but untrusted URL must not be silently replaced.
+	_, err = r.jobEndpoint(database.JobReconciliationCandidate{
+		ID: 1, RunID: 10, HTMLURL: "https://evil.example/owner/repo/runs/10/jobs/99",
+		ParentURL: "https://github.com/owner/repo/actions/runs/10",
+	})
+	require.Error(t, err)
+}
+
+func TestJobReconciler404CooldownDoesNotBlockOtherJobs(t *testing.T) {
+	logger.InitLogger("error")
+	db := new(database.MockDatabase)
+	c := database.JobReconciliationCandidate{
+		ID: 1, RunID: 10, RunAttempt: 1,
+		HTMLURL: "https://github.com/owner/repo/actions/runs/10/job/1",
+	}
+	other := c
+	other.ID = 2
+	other.HTMLURL = "https://github.com/owner/repo/actions/runs/10/job/2"
+	db.On("JobReconciliationUpperID", mock.Anything).Return(int64(2), nil).Twice()
+	db.On("ListJobReconciliationCandidates", mock.Anything, mock.Anything, int64(0), int64(2), reconciliationBatchSize).
+		Return([]database.JobReconciliationCandidate{c, other}, nil).Twice()
+	var missingRequests, otherRequests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/repos/owner/repo/actions/jobs/1":
+			missingRequests.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		case "/repos/owner/repo/actions/jobs/2":
+			otherRequests.Add(1)
+			_, _ = fmt.Fprint(w, `{"id":2,"run_id":10,"run_attempt":1,"status":"in_progress"}`)
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+	r, err := NewRunReconciler(db, "github.com", "test-token", time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	r.apiBase = srv.URL
+	ctx := context.Background()
+	r.sweepJobs(ctx)
+	r.sweepJobs(ctx)
+	require.EqualValues(t, 1, missingRequests.Load())
+	require.EqualValues(t, 2, otherRequests.Load())
+	require.Zero(t, r.retryAt)
+	require.Zero(t, r.jobCursor)
+
+	// A changed snapshot retries immediately.
+	c.UpdatedRaw = "changed"
+	require.Error(t, r.reconcileJob(ctx, c))
+	require.EqualValues(t, 2, missingRequests.Load())
+
+	// An expired negative entry also retries.
+	entry := r.jobMissing[c.ID]
+	entry.until = time.Now().Add(-time.Second)
+	r.jobMissing[c.ID] = entry
+	require.Error(t, r.reconcileJob(ctx, c))
+	require.EqualValues(t, 3, missingRequests.Load())
+	db.AssertExpectations(t)
+}
+
+func TestJobReconcilerMissingCacheBound(t *testing.T) {
+	r, err := NewRunReconciler(nil, "github.com", "test-token", time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	now := time.Now()
+	for i := int64(1); i <= maxMissingJobCache+1; i++ {
+		r.rememberMissingJob(database.JobReconciliationCandidate{ID: i}, now.Add(time.Duration(i)*time.Second))
+	}
+	require.Len(t, r.jobMissing, maxMissingJobCache)
+	require.False(t, r.skipMissingJob(database.JobReconciliationCandidate{ID: 1}, now))
+	require.True(t, r.skipMissingJob(database.JobReconciliationCandidate{ID: maxMissingJobCache + 1}, now))
 }

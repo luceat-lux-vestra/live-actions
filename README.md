@@ -135,11 +135,16 @@ No extra API calls occur without the separate reconciliation token, even
 when the WebSocket transport is configured.
 
 Job reconciliation checks aged waiting, requested, queued and in-progress jobs
-and locally inferred stale jobs, including children of completed runs and jobs without a parent
-record. It validates the stored job URL, job ID, parent run ID and attempt,
-and applies only an authoritative completed response with a real conclusion
-and completion timestamp to an unchanged local snapshot. Unknown local
-attempts can be enriched; known attempts must match. Valid delayed completion
+and locally inferred stale jobs, including children of completed runs and jobs
+without a parent record. It validates modern and legacy job links (or the
+parent run link when the job link is absent), derives the API job ID from the
+stored identity, and requires matching response job/run IDs and a real
+completion conclusion and timestamp. Explicit attempts must not conflict.
+If GitHub omits the attempt, the existing attempt is preserved, including
+unknown (0); the parent's latest attempt is never assigned to a job.
+Missing jobs (HTTP 404) are retried after a one-hour bounded in-memory
+cooldown, or immediately after a candidate snapshot changes. Only an unchanged
+local snapshot can be repaired. Valid delayed completion
 webhooks can also repair stale jobs. Local cleanup is not a GitHub conclusion.
 Current counts and future snapshots reflect repairs; historical time-series
 samples and process-local counters are not backfilled. Existing run

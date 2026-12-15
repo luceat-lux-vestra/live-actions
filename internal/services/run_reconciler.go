@@ -39,6 +39,7 @@ type RunReconciler struct {
 	jobCursor  int64
 	jobUpperID int64
 	jobFirst   bool
+	jobMissing map[int64]missingJobLookup
 	store      runReconciliationStore
 	client     *http.Client
 	host       string
@@ -238,6 +239,14 @@ func (r *RunReconciler) reconcile(ctx context.Context, candidate database.RunRec
 	return nil
 }
 
+type reconciliationHTTPError struct {
+	status int
+}
+
+func (e *reconciliationHTTPError) Error() string {
+	return fmt.Sprintf("GitHub Actions API returned HTTP %d", e.status)
+}
+
 // fetchReconciliation shares the same bounded HTTPS client and rate-limit
 // backoff between run and job lookups.
 func (r *RunReconciler) fetchReconciliation(ctx context.Context, endpoint string) ([]byte, error) {
@@ -268,7 +277,7 @@ func (r *RunReconciler) fetchReconciliation(ctx context.Context, endpoint string
 				}
 			}
 		}
-		return nil, fmt.Errorf("GitHub Actions API returned HTTP %d", resp.StatusCode)
+		return nil, &reconciliationHTTPError{status: resp.StatusCode}
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReconciliationResponseBytes+1))

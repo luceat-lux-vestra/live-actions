@@ -16,6 +16,7 @@ type JobReconciliationCandidate struct {
 	RunAttempt   int64
 	Status       models.JobStatus
 	HTMLURL      string
+	ParentURL    string
 	CreatedRaw   string
 	StartedRaw   string
 	CompletedRaw string
@@ -34,6 +35,7 @@ func (db *DBWrapper) JobReconciliationUpperID(ctx context.Context) (int64, error
 func (db *DBWrapper) ListJobReconciliationCandidates(ctx context.Context, cutoff time.Time, afterID, throughID int64, limit int) ([]JobReconciliationCandidate, error) {
 	rows, err := db.readDB.QueryContext(ctx, `
 		SELECT id, run_id, run_attempt, status, COALESCE(html_url, ''), created_at,
+		       COALESCE((SELECT html_url FROM workflow_runs WHERE id = workflow_jobs.run_id), ''),
 		       COALESCE(started_at, ''), COALESCE(completed_at, ''), COALESCE(updated_at, ''), COALESCE(conclusion, '')
 		FROM workflow_jobs
 		WHERE id > ? AND id <= ? AND status IN ('waiting', 'requested', 'queued', 'in_progress', 'stale')
@@ -48,7 +50,7 @@ func (db *DBWrapper) ListJobReconciliationCandidates(ctx context.Context, cutoff
 	for rows.Next() {
 		var c JobReconciliationCandidate
 		if err := rows.Scan(&c.ID, &c.RunID, &c.RunAttempt, &c.Status, &c.HTMLURL, &c.CreatedRaw,
-			&c.StartedRaw, &c.CompletedRaw, &c.UpdatedRaw, &c.Conclusion); err != nil {
+			&c.ParentURL, &c.StartedRaw, &c.CompletedRaw, &c.UpdatedRaw, &c.Conclusion); err != nil {
 			return nil, err
 		}
 		candidates = append(candidates, c)
@@ -72,20 +74,27 @@ const completeJobSQL = `UPDATE workflow_jobs
 	    completed_at = ?, run_attempt = ?, updated_at = datetime('now')`
 
 func (db *DBWrapper) CompleteReconciledJob(ctx context.Context, candidate JobReconciliationCandidate, job models.WorkflowJob) (bool, error) {
-	if job.ID != candidate.ID || job.RunID != candidate.RunID || job.RunAttempt <= 0 ||
-		(candidate.RunAttempt > 0 && job.RunAttempt != candidate.RunAttempt) ||
+	if job.ID != candidate.ID || job.RunID != candidate.RunID || job.RunAttempt < 0 ||
+		(candidate.RunAttempt > 0 && job.RunAttempt > 0 && job.RunAttempt != candidate.RunAttempt) ||
 		!validJobCompletion(job, parseTime(candidate.StartedRaw)) {
 		return false, nil
+	}
+	// The exact job ID identifies one attempt. An omitted attempt is not
+	// contradictory evidence and must not erase or invent attempt metadata.
+	if job.RunAttempt == 0 {
+		job.RunAttempt = candidate.RunAttempt
 	}
 	result, err := db.writeDB.ExecContext(ctx, completeJobSQL+`
 		WHERE id = ? AND run_id = ? AND run_attempt = ? AND status = ?
 		  AND status IN ('waiting', 'requested', 'queued', 'in_progress', 'stale')
 		  AND COALESCE(html_url, '') = ? AND created_at = ?
 		  AND COALESCE(started_at, '') = ? AND COALESCE(completed_at, '') = ?
-		  AND COALESCE(updated_at, '') = ? AND COALESCE(conclusion, '') = ?`,
+		  AND COALESCE(updated_at, '') = ? AND COALESCE(conclusion, '') = ?
+		  AND (COALESCE(html_url, '') <> '' OR
+		       COALESCE((SELECT html_url FROM workflow_runs WHERE id = workflow_jobs.run_id), '') = ?)`,
 		job.Conclusion, formatNullableTime(job.StartedAt.UTC()), formatNullableTime(job.CompletedAt.UTC()), job.RunAttempt,
 		candidate.ID, candidate.RunID, candidate.RunAttempt, candidate.Status, candidate.HTMLURL, candidate.CreatedRaw,
-		candidate.StartedRaw, candidate.CompletedRaw, candidate.UpdatedRaw, candidate.Conclusion)
+		candidate.StartedRaw, candidate.CompletedRaw, candidate.UpdatedRaw, candidate.Conclusion, candidate.ParentURL)
 	if err != nil {
 		return false, err
 	}

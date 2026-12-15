@@ -197,3 +197,68 @@ func TestJobReconciliationCoversEverySupportedNonterminalState(t *testing.T) {
 		require.Equal(t, "cancelled", got.Conclusion)
 	}
 }
+
+func TestJobReconciliationOmittedAttemptPreservesEvidence(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, attempt := range []int64{0, 2} {
+		job := newJob(attempt+1, models.JobStatusStale)
+		job.RunAttempt = attempt
+		_, err := db.AddOrUpdateJob(ctx, job, now)
+		require.NoError(t, err)
+		candidates, err := db.ListJobReconciliationCandidates(ctx, now, job.ID-1, job.ID, 1)
+		require.NoError(t, err)
+		require.Len(t, candidates, 1)
+		done := models.WorkflowJob{
+			ID: job.ID, RunID: job.RunID, Status: models.JobStatusCompleted,
+			Conclusion: "success", CompletedAt: now,
+		}
+		changed, err := db.CompleteReconciledJob(ctx, candidates[0], done)
+		require.NoError(t, err)
+		require.True(t, changed)
+		got, err := db.GetWorkflowJobByID(ctx, job.ID)
+		require.NoError(t, err)
+		require.Equal(t, attempt, got.RunAttempt)
+		require.Equal(t, models.JobStatusCompleted, got.Status)
+	}
+}
+
+func TestJobReconciliationMissingLinkParentSnapshotGuard(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	run := newRun(10, models.JobStatusInProgress)
+	run.HtmlUrl = "https://github.com/owner/old/actions/runs/10"
+	run.UpdatedAt = now.Add(-time.Minute)
+	_, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	job := newJob(1, models.JobStatusStale)
+	job.RunID = 10
+	job.HtmlUrl = ""
+	_, err = db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	candidates, err := db.ListJobReconciliationCandidates(ctx, now, 0, 1, 1)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	require.Equal(t, run.HtmlUrl, candidates[0].ParentURL)
+	run.HtmlUrl = "https://github.com/owner/new/actions/runs/10"
+	run.UpdatedAt = now
+	changed, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+	done := models.WorkflowJob{
+		ID: job.ID, RunID: 10, RunAttempt: 1, Status: models.JobStatusCompleted,
+		Conclusion: "success", CompletedAt: now,
+	}
+	changed, err = db.CompleteReconciledJob(ctx, candidates[0], done)
+	require.NoError(t, err)
+	require.False(t, changed)
+	candidates, err = db.ListJobReconciliationCandidates(ctx, now, 0, 1, 1)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	require.Equal(t, run.HtmlUrl, candidates[0].ParentURL)
+	changed, err = db.CompleteReconciledJob(ctx, candidates[0], done)
+	require.NoError(t, err)
+	require.True(t, changed)
+}
