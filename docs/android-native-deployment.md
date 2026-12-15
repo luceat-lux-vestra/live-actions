@@ -6,18 +6,21 @@ This is an operator runbook for the ARM64 Android/Termux deployment of this fork
 
 - Select the reviewed integration commit and verify its full SHA and Git tree against the accepted source. Start from a clean checkout. Build the frontend with the locked dependencies, or reuse the previously verified output only when the frontend source and build inputs are unchanged. Record artifact provenance. Before the Go build, verify the staged frontend against a trusted complete file manifest (relative paths and SHA-256 hashes) recorded from the successful locked frontend build, not generated from the staging copy. Require an exact file set and matching hashes, including nonempty `frontend/dist/index.html` and its JavaScript/CSS entry assets, dynamic chunks and other output assets. For reuse, verify the frontend source and build inputs against the manifest's recorded provenance. A successful embed/build alone does not establish that the frontend can start. If the manifest or its provenance is unavailable, rebuild the frontend from locked inputs and record a new manifest.
 - Use a compatible Android NDK ARM64 compiler (for example `aarch64-linux-android28-clang` on the build host for an Android device with API level >= 28), or native Termux Go and Clang. The compiler, Go version, dependencies and Android API level must be compatible with the target. Do not silently fall back to Linux when the Android build fails.
-- Build with `GOOS=android GOARCH=arm64 CGO_ENABLED=1` and the `netcgo` build tag. Set `CC` to the verified compiler path. Use the repository's Go module requirements; do not change module versions to make a deployment succeed without separate review. The following example is only for a verified Git checkout at the repository root. Set `CC`, `SOURCE_SHA` and `SOURCE_TREE` to the approved compiler and exact reviewed commit/tree IDs, and `FRONTEND_MANIFEST` to an absolute path outside the checkout containing the trusted JSON object mapping repository-relative file paths to lowercase SHA-256 hex digests (for example, `{"frontend/dist/index.html":"<64 hex digits>", ...}`). Record that object from the accepted frontend build, never the staging copy. The example requires Bash and Python 3 on the build host; it compares the complete staged regular-file map with the trusted manifest and rejects symlinks or special files. Use a fresh checkout with only the approved frontend output as untracked/ignored files; keep caches, staging and the manifest outside the checkout. For an archive build, independently verify the archive digest and its association with the approved commit/tree before extracting into a clean workspace; do not use this Git-checkout example or stamp an unverified SHA.
+- Build with `GOOS=android GOARCH=arm64 CGO_ENABLED=1` and the `netcgo` build tag. Set `CC` to the verified compiler path. Use the repository's Go module requirements; do not change module versions to make a deployment succeed without separate review. The following example is only for a verified Git checkout at the repository root. Set `CC`, `SOURCE_SHA` and `SOURCE_TREE` to the approved compiler and exact reviewed commit/tree IDs, and `FRONTEND_MANIFEST` to an absolute path outside the checkout containing the trusted JSON object mapping repository-relative file paths to lowercase SHA-256 hex digests (for example, `{"frontend/dist/index.html":"<64 hex digits>", ...}`). Record that object from the accepted frontend build, never the staging copy. The example requires Bash and Python 3 on the build host. Use trusted toolchain executables and environment; the verifier uses Python isolated mode without site initialization so imports do not load modules from the checkout or user site. Each prerequisite explicitly exits on failure, including when the enclosing shell tests the block's exit status. It compares the complete staged regular-file map with the trusted manifest and rejects symlinks or special files. Use a fresh checkout with only the approved frontend output as untracked/ignored files; keep caches, staging and the manifest outside the checkout. For an archive build, independently verify the archive digest and its association with the approved commit/tree before extracting into a clean workspace; do not use this Git-checkout example or stamp an unverified SHA.
 
 ```bash
 (
   set -euo pipefail
-  test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-  test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
-  checkout_status=$(git status --porcelain --untracked-files=all)
-  test -z "$checkout_status"
-  test -s frontend/dist/index.html
-  test -d frontend/dist/assets
-  python3 - "$FRONTEND_MANIFEST" <<'PY'
+  head=$(git rev-parse HEAD) || exit 1
+  tree=$(git rev-parse HEAD^{tree}) || exit 1
+  test "$head" = "$SOURCE_SHA" || exit 1
+  test "$tree" = "$SOURCE_TREE" || exit 1
+  checkout_status=$(git status --porcelain --untracked-files=all) || exit 1
+  test -z "$checkout_status" || exit 1
+  test -s frontend/dist/index.html || exit 1
+  test -d frontend/dist/assets || exit 1
+  # Explicit exits also protect callers using if or || around this block.
+  python3 -I -S - "$FRONTEND_MANIFEST" <<'PY' || exit 1
 import hashlib
 import json
 import os
