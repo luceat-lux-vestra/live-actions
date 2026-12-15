@@ -53,9 +53,11 @@ for directory, dirs, files in os.walk(root, onerror=fail):
 if not actual or actual != expected:
     sys.exit('frontend manifest file set or digest mismatch')
 PY
+  build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ) || exit 1
+  test -n "$build_date" || exit 1
   GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC="$CC" \
     go build -mod=readonly -tags netcgo -trimpath \
-    -ldflags "-X main.commit=$SOURCE_SHA -X main.date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    -ldflags "-X main.commit=$SOURCE_SHA -X main.date=$build_date" \
     -o /path/to/staging/live-actions.next .
 )
 ```
