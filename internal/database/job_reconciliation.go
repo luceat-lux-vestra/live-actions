@@ -29,14 +29,14 @@ func (db *DBWrapper) JobReconciliationUpperID(ctx context.Context) (int64, error
 	return id, err
 }
 
-// Scan aged active jobs as well as locally inferred stale jobs. Do not
+// Scan all supported aged nonterminal jobs and locally inferred stale jobs. Do not
 // require a parent run: the run event may itself be missing.
 func (db *DBWrapper) ListJobReconciliationCandidates(ctx context.Context, cutoff time.Time, afterID, throughID int64, limit int) ([]JobReconciliationCandidate, error) {
 	rows, err := db.readDB.QueryContext(ctx, `
 		SELECT id, run_id, run_attempt, status, COALESCE(html_url, ''), created_at,
 		       COALESCE(started_at, ''), COALESCE(completed_at, ''), COALESCE(updated_at, ''), COALESCE(conclusion, '')
 		FROM workflow_jobs
-		WHERE id > ? AND id <= ? AND status IN ('queued', 'in_progress', 'stale')
+		WHERE id > ? AND id <= ? AND status IN ('waiting', 'requested', 'queued', 'in_progress', 'stale')
 		  AND (status = 'stale' OR julianday(COALESCE(NULLIF(updated_at, ''), NULLIF(started_at, ''), created_at)) <= julianday(?))
 		ORDER BY id LIMIT ?`, afterID, throughID, cutoff.UTC().Format(time.RFC3339), limit)
 	if err != nil {
@@ -79,7 +79,7 @@ func (db *DBWrapper) CompleteReconciledJob(ctx context.Context, candidate JobRec
 	}
 	result, err := db.writeDB.ExecContext(ctx, completeJobSQL+`
 		WHERE id = ? AND run_id = ? AND run_attempt = ? AND status = ?
-		  AND status IN ('queued', 'in_progress', 'stale')
+		  AND status IN ('waiting', 'requested', 'queued', 'in_progress', 'stale')
 		  AND COALESCE(html_url, '') = ? AND created_at = ?
 		  AND COALESCE(started_at, '') = ? AND COALESCE(completed_at, '') = ?
 		  AND COALESCE(updated_at, '') = ? AND COALESCE(conclusion, '') = ?`,

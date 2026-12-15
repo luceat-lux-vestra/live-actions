@@ -134,3 +134,66 @@ func TestStaleAcceptsValidDelayedCompletionOnly(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, result.Changed)
 }
+
+func TestJobReconciliationCoversEverySupportedNonterminalState(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	statuses := []models.JobStatus{
+		models.JobStatusWaiting,
+		models.JobStatusRequested,
+		models.JobStatusQueued,
+		models.JobStatusInProgress,
+		models.JobStatusStale,
+		models.JobStatusCompleted,
+		models.JobStatusCancelled,
+	}
+	for i, status := range statuses {
+		job := newJob(int64(i+1), status)
+		job.CreatedAt = now.Add(-2 * time.Hour)
+		job.RunAttempt = 1
+		if status == models.JobStatusCompleted || status == models.JobStatusCancelled {
+			job.Conclusion = "cancelled"
+			job.CompletedAt = now
+		}
+		changed, err := db.AddOrUpdateJob(ctx, job, now)
+		require.NoError(t, err)
+		require.True(t, changed)
+	}
+	upper, err := db.JobReconciliationUpperID(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, len(statuses), upper)
+
+	// Fresh nonterminal rows must respect the age gate. Stale is eligible immediately.
+	fresh, err := db.ListJobReconciliationCandidates(ctx, now.Add(-time.Hour), 0, upper, 20)
+	require.NoError(t, err)
+	require.Len(t, fresh, 1)
+	require.Equal(t, models.JobStatusStale, fresh[0].Status)
+
+	candidates, err := db.ListJobReconciliationCandidates(ctx, now.Add(time.Minute), 0, upper, 20)
+	require.NoError(t, err)
+	require.Len(t, candidates, 5)
+	for i, c := range candidates {
+		require.Equal(t, statuses[i], c.Status)
+		done := models.WorkflowJob{
+			ID: c.ID, RunID: c.RunID, RunAttempt: 1,
+			Status: models.JobStatusCompleted, Conclusion: "success", CompletedAt: now,
+		}
+		changed, err := db.CompleteReconciledJob(ctx, c, done)
+		require.NoError(t, err)
+		require.True(t, changed)
+		got, err := db.GetWorkflowJobByID(ctx, c.ID)
+		require.NoError(t, err)
+		require.Equal(t, models.JobStatusCompleted, got.Status)
+		require.Equal(t, "success", got.Conclusion)
+	}
+	remaining, err := db.ListJobReconciliationCandidates(ctx, now.Add(time.Minute), 0, upper, 20)
+	require.NoError(t, err)
+	require.Empty(t, remaining)
+	for i := 5; i < len(statuses); i++ {
+		got, err := db.GetWorkflowJobByID(ctx, int64(i+1))
+		require.NoError(t, err)
+		require.Equal(t, statuses[i], got.Status)
+		require.Equal(t, "cancelled", got.Conclusion)
+	}
+}

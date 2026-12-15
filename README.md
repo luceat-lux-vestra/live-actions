@@ -120,8 +120,8 @@ To repair such runs using GitHub's authoritative state, configure:
 | `RUN_RECONCILIATION_MIN_AGE_MINUTES` | `60` | Minimum age of the stored run update or local job update (with creation/start fallback) before querying GitHub; inferred stale jobs are eligible immediately |
 
 The service checks up to 20 eligible runs and 20 eligible jobs per sweep, starting at startup. Both scans share the same API rate-limit backoff.
-Each scan captures a maximum run ID, so continuous new arrivals cannot
-indefinitely postpone revisiting older runs.
+The run scan captures the maximum run ID, and the job scan captures the maximum
+job ID. Continuous arrivals cannot indefinitely postpone revisiting older records.
 It uses the configured `GITHUB_HOST` and validates stored run URLs against
 that host. Repository rename or transfer redirects are followed only within
 the original HTTPS API origin, up to three redirects per request.
@@ -134,8 +134,8 @@ the run start time if supplied and emits the existing workflow SSE update.
 No extra API calls occur without the separate reconciliation token, even
 when the WebSocket transport is configured.
 
-Job reconciliation checks aged queued/running jobs and locally inferred
-stale jobs, including children of completed runs and jobs without a parent
+Job reconciliation checks aged waiting, requested, queued and in-progress jobs
+and locally inferred stale jobs, including children of completed runs and jobs without a parent
 record. It validates the stored job URL, job ID, parent run ID and attempt,
 and applies only an authoritative completed response with a real conclusion
 and completion timestamp to an unchanged local snapshot. Unknown local
