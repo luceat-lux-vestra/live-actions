@@ -6,20 +6,55 @@ This is an operator runbook for the ARM64 Android/Termux deployment of this fork
 
 - Select the reviewed integration commit and verify its full SHA and Git tree against the accepted source. Start from a clean checkout. Build the frontend with the locked dependencies, or reuse the previously verified output only when the frontend source and build inputs are unchanged. Record artifact provenance. Before the Go build, verify the staged frontend against a trusted complete file manifest (relative paths and SHA-256 hashes) recorded from the successful locked frontend build, not generated from the staging copy. Require an exact file set and matching hashes, including nonempty `frontend/dist/index.html` and its JavaScript/CSS entry assets, dynamic chunks and other output assets. For reuse, verify the frontend source and build inputs against the manifest's recorded provenance. A successful embed/build alone does not establish that the frontend can start. If the manifest or its provenance is unavailable, rebuild the frontend from locked inputs and record a new manifest.
 - Use a compatible Android NDK ARM64 compiler (for example `aarch64-linux-android28-clang` on the build host for an Android device with API level >= 28), or native Termux Go and Clang. The compiler, Go version, dependencies and Android API level must be compatible with the target. Do not silently fall back to Linux when the Android build fails.
-- Build with `GOOS=android GOARCH=arm64 CGO_ENABLED=1` and the `netcgo` build tag. Set `CC` to the verified compiler path. Use the repository's Go module requirements; do not change module versions to make a deployment succeed without separate review. The following example is only for a verified Git checkout at the repository root. Set `CC`, `SOURCE_SHA` and `SOURCE_TREE` to the approved compiler and exact reviewed commit/tree IDs, and `FRONTEND_MANIFEST` to an absolute path outside the checkout containing the trusted SHA-256 manifest (paths relative to the repository root). First verify the manifest covers the exact frontend file set as required above. Use the installed SHA-256 checker (the example uses macOS `shasum`; on Termux use `sha256sum -c` instead). For an archive build, independently verify the archive digest and its association with the approved commit/tree before extracting into a clean workspace; do not use this Git-checkout example or stamp an unverified SHA.
+- Build with `GOOS=android GOARCH=arm64 CGO_ENABLED=1` and the `netcgo` build tag. Set `CC` to the verified compiler path. Use the repository's Go module requirements; do not change module versions to make a deployment succeed without separate review. The following example is only for a verified Git checkout at the repository root. Set `CC`, `SOURCE_SHA` and `SOURCE_TREE` to the approved compiler and exact reviewed commit/tree IDs, and `FRONTEND_MANIFEST` to an absolute path outside the checkout containing the trusted JSON object mapping repository-relative file paths to lowercase SHA-256 hex digests (for example, `{"frontend/dist/index.html":"<64 hex digits>", ...}`). Record that object from the accepted frontend build, never the staging copy. The example requires Bash and Python 3 on the build host; it compares the complete staged regular-file map with the trusted manifest and rejects symlinks or special files. Use a fresh checkout with only the approved frontend output as untracked/ignored files; keep caches, staging and the manifest outside the checkout. For an archive build, independently verify the archive digest and its association with the approved commit/tree before extracting into a clean workspace; do not use this Git-checkout example or stamp an unverified SHA.
 
-```sh
-# Run in a clean, verified Git checkout after exact manifest coverage validation.
-test -n "$SOURCE_SHA" && test -n "$SOURCE_TREE" && \
-  test "$(git rev-parse HEAD)" = "$SOURCE_SHA" && \
-  test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE" && \
-  test -z "$(git status --porcelain)" && \
-  test -s frontend/dist/index.html && test -d frontend/dist/assets && \
-  test -s "$FRONTEND_MANIFEST" && shasum -a 256 -c "$FRONTEND_MANIFEST" && \
-GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC="$CC" \
-  go build -mod=readonly -tags netcgo -trimpath \
-  -ldflags "-X main.commit=$SOURCE_SHA -X main.date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  -o /path/to/staging/live-actions.next .
+```bash
+(
+  set -euo pipefail
+  test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+  test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+  checkout_status=$(git status --porcelain --untracked-files=all)
+  test -z "$checkout_status"
+  test -s frontend/dist/index.html
+  test -d frontend/dist/assets
+  python3 - "$FRONTEND_MANIFEST" <<'PY'
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+root = Path('frontend/dist')
+if root.is_symlink() or root.parent.is_symlink():
+    sys.exit('symlink in frontend output path')
+# Without exclude rules, ls-files also lists ignored untracked files.
+others = subprocess.check_output(['git', 'ls-files', '--others', '-z'])
+if any(p and not p.startswith(b'frontend/dist/') for p in others.split(b'\0')):
+    sys.exit('unexpected untracked/ignored file outside frontend output')
+
+expected = json.loads(Path(sys.argv[1]).read_text())
+actual = {}
+def fail(error):
+    raise error
+for directory, dirs, files in os.walk(root, onerror=fail):
+    for name in dirs + files:
+        p = Path(directory) / name
+        if p.is_symlink():
+            sys.exit(f'symlink in frontend output: {p}')
+    for name in files:
+        p = Path(directory) / name
+        if not p.is_file():
+            sys.exit(f'non-regular frontend output: {p}')
+        actual[p.as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+if not actual or actual != expected:
+    sys.exit('frontend manifest file set or digest mismatch')
+PY
+  GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC="$CC" \
+    go build -mod=readonly -tags netcgo -trimpath \
+    -ldflags "-X main.commit=$SOURCE_SHA -X main.date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    -o /path/to/staging/live-actions.next .
+)
 ```
 
 - Inspect `go version -m` (target OS/architecture, CGO, compiler/build flags where present, and VCS metadata where available); record the source commit/tree, actual toolchain and SHA-256 of the staged binary. A source archive build without VCS stamping requires independent archive provenance verification.
@@ -39,8 +74,8 @@ Check the runit service, actual supervised application PID and /proc/PID/exe SHA
 2. Copy and verify the previous executable in a protected evidence directory. Stage the replacement on the same filesystem with executable permissions. Record the UTC start of the intake interruption. Where possible, quiesce intake at the ingress/relay without falsely acknowledging new events (use durable buffering or a retryable failure), then let in-flight requests and accepted work drain while the old service is still running. Verify processing or durable persistence of accepted deliveries, including any in-flight batch, and check processing/spill errors. Queue depth zero alone is not proof of durability. An HTTP 202 queued response acknowledges an in-memory event, not a DB commit. If full quiescence or drain cannot be established, extend the verification window back to the earliest accepted delivery that may still be in memory; if that boundary is unknown, record the unresolved coverage as a gap rather than asserting no loss. Gracefully stop the actual service with runit; confirm the service is down before replacing the binary.
 3. Take a fresh SQLite backup with the SQLite backup API while the service is stopped (do not copy only the main file of a WAL database). Verify backup quick_check, migration version and target rows. Retain prior evidence; do not overwrite the previous backup.
 4. Atomically rename the staged executable into place, restart the service, and verify the supervised PID's running executable hash, effective config, /healthz, /readyz, database integrity/schema and SSE. Compare with the approved artifact, not just a filename or PID. Also load the actual dashboard with the intended base path in a browser or equivalent client, and verify the entry scripts/styles load successfully and the UI initializes. Health/readiness/SSE alone do not test the frontend.
-5. On technical failure, stop the replacement and inspect the actual post-failure schema and migration state read-only; startup can commit migrations before serving HTTP. Restore the verified previous executable atomically and start it only if compatibility with the actual DB state has been established. If compatibility is absent or uncertain, keep writers stopped and follow the preapproved recovery plan before starting any binary. Verify the previous running hash, health/readiness and SSE after a compatible rollback. If rollback fails, retain the deployment lock and evidence for manual recovery. Do not automatically restore an older database: valid events and reconciliation writes may have arrived since backup. An incompatible schema requires an explicit recovery plan before cutover. Record the result.
-6. After successful cutover or rollback, record when intake actually resumed and verify deliveries across the entire interruption window and any earlier accepted-but-unconfirmed interval identified in step 2 using available ingress/relay logs, GitHub delivery history, processing logs and durable state. Check shutdown processing/spill failures. Confirm buffered, retried or authorized redelivered events were actually processed or durably persisted for retry, then verify final processing. Include previously successful HTTP 202 deliveries that lack processing evidence; the failed-delivery helper below does not select them. Use authorized delivery-specific replay where available, or record the unresolved gap. Do not treat a 2xx response alone as proof of durable processing. Reconciliation only scans existing rows; it cannot reconstruct an entirely missing run/job. For organization HTTP hooks, [the existing redelivery script](../scripts/redeliver_failed_org_webhooks.sh) can request redelivery of failed GUIDs without a successful attempt in its last-hour window; it requires authorized organization-hook administration, `gh` and `jq`, and performs remote POSTs. Use only when authorized and applicable; for longer windows or other transports use the corresponding delivery history/replay procedure. A successful redelivery request is not proof of processing: verify the resulting delivery and local state. Record any unverified coverage as a gap, not a pass.
+5. On technical failure, stop the replacement and inspect the actual post-failure schema and migration state read-only; startup can commit migrations before serving HTTP. Restore the verified previous executable atomically and start it only if compatibility with the actual DB state has been established. If compatibility is absent or uncertain, keep writers stopped and follow the preapproved recovery plan before starting any binary. Verify the previous running hash, health/readiness, SSE and dashboard initialization (including its actual entry assets) after a compatible rollback. If rollback fails, retain the deployment lock and evidence for manual recovery. Do not automatically restore an older database: valid events and reconciliation writes may have arrived since backup. An incompatible schema requires an explicit recovery plan before cutover. Record the result.
+6. After validating the replacement or restored service, explicitly undo temporary intake restrictions, resume forwarding/subscriptions as applicable, and release any durable buffer through its normal replay path. Verify the real webhook intake path is accepting and processing deliveries (local health/readiness alone is insufficient). If intake cannot resume, record the outage as unresolved and follow the approved recovery plan. Record when intake actually resumed and verify deliveries across the entire interruption window and any earlier accepted-but-unconfirmed interval identified in step 2 using available ingress/relay logs, GitHub delivery history, processing logs and durable state. Check shutdown processing/spill failures. Confirm buffered, retried or authorized redelivered events were actually processed or durably persisted for retry, then verify final processing. Include previously successful HTTP 202 deliveries that lack processing evidence; the failed-delivery helper below does not select them. Use authorized delivery-specific replay where available, or record the unresolved gap. Do not treat a 2xx response alone as proof of durable processing. Reconciliation only scans existing rows; it cannot reconstruct an entirely missing run/job. For organization HTTP hooks, [the existing redelivery script](../scripts/redeliver_failed_org_webhooks.sh) can request redelivery of failed GUIDs without a successful attempt in its last-hour window; it requires authorized organization-hook administration, `gh` and `jq`, and performs remote POSTs. Use only when authorized and applicable; for longer windows or other transports use the corresponding delivery history/replay procedure. A successful redelivery request is not proof of processing: verify the resulting delivery and local state. Record any unverified coverage as a gap, not a pass.
 
 For the S10 runit deployment, the service is `$PREFIX/var/service/live-actions`, the executable is `$HOME/server/apps/live-actions/live-actions`, and the DB is `$HOME/server/data/live-actions/live-actions.db`. Confirm these paths from the actual running service rather than treating them as portable defaults.
 
