@@ -48,9 +48,10 @@ func (d *DBWrapper) GetMetricsHistory(ctx context.Context, since time.Duration) 
 	return snapshots, rows.Err()
 }
 
-// GetMetricsSummary computes running_jobs, queued_jobs, avg_queue_time, and peak_demand
-// from the database for the given time window.
-func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) (map[string]float64, error) {
+// GetMetricsSummary returns ordered live counts and period aggregates.
+// The summary is all-or-nothing: an aggregate query failure is reported to
+// the caller rather than presenting an unknown value as a measured zero.
+func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) (map[string]float64, models.MetricsUpdateEvent, error) {
 	result := map[string]float64{
 		"running_jobs":   0,
 		"queued_jobs":    0,
@@ -59,17 +60,15 @@ func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) 
 		"peak_demand":    0,
 	}
 
-	// Current running and queued counts (live from workflow_jobs)
-	row := d.readDB.QueryRowContext(ctx, `SELECT
-		COALESCE(SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0)
-		FROM workflow_jobs`)
-	var running, queued float64
-	if err := row.Scan(&running, &queued); err != nil {
-		return result, fmt.Errorf("failed to get current job counts: %w", err)
+	// Use the same ordered observation as the periodic SSE publisher.
+	counts, err := d.ObserveJobCounts(ctx)
+	if err != nil {
+		return result, models.MetricsUpdateEvent{}, fmt.Errorf("failed to get current job counts: %w", err)
 	}
-	result["running_jobs"] = running
-	result["queued_jobs"] = queued
+	result["running_jobs"] = float64(counts.RunningJobs)
+	result["queued_jobs"] = float64(counts.QueuedJobs)
+	result["running_runs"] = float64(counts.RunningRuns)
+	result["queued_runs"] = float64(counts.QueuedRuns)
 
 	// workflow_jobs stores timestamps as RFC3339
 	jobsCutoff := time.Now().UTC().Add(-since).Format(time.RFC3339)
@@ -77,13 +76,14 @@ func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) 
 	// Average queue time: average seconds between created_at and started_at for
 	// jobs that started within the period.
 	var avgQueue float64
-	err := d.readDB.QueryRowContext(ctx, `SELECT COALESCE(AVG(
+	err = d.readDB.QueryRowContext(ctx, `SELECT COALESCE(AVG(
 		(julianday(started_at) - julianday(created_at)) * 86400
 	), 0) FROM workflow_jobs
 	WHERE started_at IS NOT NULL AND started_at >= ?`, jobsCutoff).Scan(&avgQueue)
-	if err == nil {
-		result["avg_queue_time"] = avgQueue
+	if err != nil {
+		return result, models.MetricsUpdateEvent{}, fmt.Errorf("failed to get avg queue time: %w", err)
 	}
+	result["avg_queue_time"] = avgQueue
 
 	// Average run time: average seconds between started_at and completed_at for
 	// jobs that completed within the period.
@@ -92,9 +92,10 @@ func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) 
 		(julianday(completed_at) - julianday(started_at)) * 86400
 	), 0) FROM workflow_jobs
 	WHERE completed_at IS NOT NULL AND started_at IS NOT NULL AND completed_at >= ?`, jobsCutoff).Scan(&avgRun)
-	if err == nil {
-		result["avg_run_time"] = avgRun
+	if err != nil {
+		return result, models.MetricsUpdateEvent{}, fmt.Errorf("failed to get avg run time: %w", err)
 	}
+	result["avg_run_time"] = avgRun
 
 	// metrics_snapshots stores timestamps as datetime (no T, no Z)
 	snapshotsCutoff := time.Now().UTC().Add(-since).Format("2006-01-02 15:04:05")
@@ -103,11 +104,12 @@ func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) 
 	var peak float64
 	err = d.readDB.QueryRowContext(ctx, `SELECT COALESCE(MAX(running_jobs + queued_jobs), 0)
 		FROM metrics_snapshots WHERE timestamp >= ?`, snapshotsCutoff).Scan(&peak)
-	if err == nil {
-		result["peak_demand"] = peak
+	if err != nil {
+		return result, models.MetricsUpdateEvent{}, fmt.Errorf("failed to get peak demand: %w", err)
 	}
+	result["peak_demand"] = peak
 
-	return result, nil
+	return result, counts, nil
 }
 
 // LabelJobCount holds running/queued counts for a single runner label.

@@ -24,17 +24,28 @@ type WebhookHandler struct {
 }
 
 func NewWebhookHandler(config *config.Config, db database.DatabaseInterface) *WebhookHandler {
+	return NewWebhookHandlerWithCountRefresh(config, db, nil)
+}
+
+// NewWebhookHandlerWithCountRefresh wires the optional committed-change
+// callback before starting replay workers.
+func NewWebhookHandlerWithCountRefresh(config *config.Config, db database.DatabaseInterface, refreshCounts func()) *WebhookHandler {
 	wh := &WebhookHandler{
 		db:       db,
 		handlers: make(map[string]EventHandler),
 	}
 
 	wh.orderingService = services.NewEventOrderingService(db, wh.processOrderedEvent)
+
+	jobHandler := NewWorkflowJobHandler(config, db)
+	jobHandler.refreshCounts = refreshCounts
+	runHandler := NewWorkflowRunHandler(db)
+	runHandler.refreshCounts = refreshCounts
+	wh.RegisterHandler(jobHandler)
+	wh.RegisterHandler(runHandler)
+
+	// Replay workers must not observe an incomplete handler registry.
 	wh.orderingService.Start()
-
-	wh.RegisterHandler(NewWorkflowJobHandler(config, db))
-	wh.RegisterHandler(NewWorkflowRunHandler(db))
-
 	return wh
 }
 

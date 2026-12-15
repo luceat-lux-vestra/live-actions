@@ -1,11 +1,13 @@
 package handlers
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -319,16 +321,38 @@ func TestSendMetricsUpdate(t *testing.T) {
 		Timestamp:   time.Now().Format(time.RFC3339),
 	}
 
-	// Send metrics update (coalesced; flushed within ~defaultCoalesceInterval)
+	// Absolute count snapshots bypass the invalidation coalescer.
 	SendMetricsUpdate(testUpdate)
 
 	select {
-	case event := <-sub.ch:
+	case event := <-sub.counts:
 		assert.Equal(t, "metrics_update", event.Type)
 		assert.Equal(t, testUpdate, event.Data)
-	case <-time.After(1 * time.Second):
-		t.Fatal("Metrics update event was not received")
+	default:
+		t.Fatal("Metrics update was not published immediately")
 	}
+}
+
+func TestCountSnapshotsReplaceSlowSubscriberPendingCounts(t *testing.T) {
+	setupSSETest()
+	InitSSEHandler()
+	slow := sseHandler.subscribe()
+	defer sseHandler.unsubscribe(slow)
+	fast := sseHandler.subscribe()
+	defer sseHandler.unsubscribe(fast)
+
+	for i := 0; i < subscriberBufferSize; i++ {
+		sseHandler.SendEvent("workflow_update", i)
+	}
+	for i := int64(1); i <= int64(subscriberBufferSize*2); i++ {
+		update := models.MetricsUpdateEvent{RunningJobs: int(i), Epoch: "server", Revision: i}
+		SendMetricsUpdate(update)
+		require.Equal(t, update, (<-fast.counts).Data)
+	}
+	require.Len(t, slow.ch, subscriberBufferSize)
+	require.Len(t, slow.counts, 1)
+	event := <-slow.counts
+	require.Equal(t, int64(subscriberBufferSize*2), event.Data.(models.MetricsUpdateEvent).Revision)
 }
 
 func TestSendMetricsUpdate_NilHandler(t *testing.T) {
@@ -556,4 +580,67 @@ func TestSSEHandler_HandleSSE_JSONMarshalError(t *testing.T) {
 	body := w.Body.String()
 	assert.Contains(t, body, "connected", "Handler should still send initial connection event")
 	assert.NotContains(t, body, "bad_event", "Bad event should not appear in output")
+}
+
+func requireCountFrame(t *testing.T, sub *sseSubscriber, expected models.MetricsUpdateEvent) {
+	t.Helper()
+	select {
+	case event := <-sub.counts:
+		require.Equal(t, "metrics_update", event.Type)
+		require.Equal(t, expected, event.Data)
+	default:
+		t.Fatal("expected a pending count frame")
+	}
+}
+
+func TestNewSubscriberReceivesCachedCountsWithoutRebroadcast(t *testing.T) {
+	setupSSETest()
+	handler := &SSEHandler{}
+	first := models.MetricsUpdateEvent{Epoch: "server", Revision: 1, RunningJobs: 2}
+	handler.sendCountSnapshot(first)
+	one := handler.subscribe()
+	requireCountFrame(t, one, first)
+
+	two := handler.subscribe()
+	requireCountFrame(t, two, first)
+	require.Empty(t, one.counts)
+
+	next := models.MetricsUpdateEvent{Epoch: "server", Revision: 2, RunningJobs: 1}
+	handler.sendCountSnapshot(next)
+	requireCountFrame(t, one, next)
+	requireCountFrame(t, two, next)
+}
+
+func TestSSEStreamSurvivesServerWriteTimeout(t *testing.T) {
+	setupSSETest()
+	handler := &SSEHandler{}
+	router := gin.New()
+	router.GET("/events", handler.HandleSSE())
+	server := httptest.NewUnstartedServer(router)
+	server.Config.WriteTimeout = 250 * time.Millisecond
+	server.Start()
+	defer server.Close()
+
+	client := server.Client()
+	client.Timeout = 3 * time.Second
+	resp, err := client.Get(server.URL + "/events")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	scanner := bufio.NewScanner(resp.Body)
+	readData := func() string {
+		t.Helper()
+		for scanner.Scan() {
+			if strings.HasPrefix(scanner.Text(), "data:") {
+				return scanner.Text()
+			}
+		}
+		t.Fatalf("stream ended: %v", scanner.Err())
+		return ""
+	}
+	require.Contains(t, readData(), "connected")
+	// Wait beyond the ordinary HTTP response timeout, then publish.
+	time.Sleep(2 * server.Config.WriteTimeout)
+	handler.sendCountSnapshot(models.MetricsUpdateEvent{Epoch: "server", Revision: 1, RunningJobs: 2})
+	require.Contains(t, readData(), "metrics_update")
 }

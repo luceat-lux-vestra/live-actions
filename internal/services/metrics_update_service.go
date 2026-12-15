@@ -6,10 +6,15 @@ import (
 	"time"
 
 	"github.com/gateixeira/live-actions/internal/database"
+	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
 	"github.com/gateixeira/live-actions/pkg/metrics"
 	"go.uber.org/zap"
 )
+
+// Bound committed-change reads to ten per second in sustained bursts while
+// keeping the first read after idle immediate. History cadence is independent.
+const minCountRefreshInterval = 100 * time.Millisecond
 
 type MetricsUpdateService struct {
 	db       database.DatabaseInterface
@@ -19,9 +24,13 @@ type MetricsUpdateService struct {
 	cancel   context.CancelFunc
 	done     chan struct{}
 	mutex    sync.RWMutex
+	publish  func(models.MetricsUpdateEvent)
+	refresh  chan struct{}
+	last     models.MetricsUpdateEvent
+	hasLast  bool
 }
 
-func NewMetricsUpdateService(db database.DatabaseInterface, interval time.Duration, ctx context.Context) *MetricsUpdateService {
+func NewMetricsUpdateService(db database.DatabaseInterface, interval time.Duration, ctx context.Context, publish func(models.MetricsUpdateEvent)) *MetricsUpdateService {
 	ctx, cancel := context.WithCancel(ctx)
 
 	return &MetricsUpdateService{
@@ -31,6 +40,8 @@ func NewMetricsUpdateService(db database.DatabaseInterface, interval time.Durati
 		ctx:      ctx,
 		cancel:   cancel,
 		done:     make(chan struct{}),
+		publish:  publish,
+		refresh:  make(chan struct{}, 1),
 	}
 }
 
@@ -39,6 +50,10 @@ func (s *MetricsUpdateService) Start() {
 
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
+	cooldown := time.NewTimer(minCountRefreshInterval)
+	cooldown.Stop()
+	defer cooldown.Stop()
+	refresh := (<-chan struct{})(s.refresh)
 
 	// Update immediately on start
 	s.updateMetrics()
@@ -50,6 +65,14 @@ func (s *MetricsUpdateService) Start() {
 			return
 		case <-ticker.C:
 			s.updateMetrics()
+		case <-refresh:
+			s.refreshCounts()
+			// Leave subsequent signals in the single-slot mailbox until the
+			// cooldown expires. Its trailing read observes the final state.
+			refresh = nil
+			cooldown.Reset(minCountRefreshInterval)
+		case <-cooldown.C:
+			refresh = s.refresh
 		}
 	}
 }
@@ -59,18 +82,62 @@ func (s *MetricsUpdateService) Stop() {
 	<-s.done // Wait for completion
 }
 
+// RequestCountRefresh signals a committed run/job change without waiting on
+// the database. A one-slot mailbox coalesces bursts; a commit during a read
+// can enqueue one trailing refresh. The existing service owns all reads.
+func (s *MetricsUpdateService) RequestCountRefresh() {
+	if s.ctx.Err() != nil {
+		return
+	}
+	select {
+	case s.refresh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *MetricsUpdateService) refreshCounts() {
+	counts, err := s.db.ObserveJobCounts(s.ctx)
+	if err != nil {
+		logger.Logger.Error("Failed to refresh current counts", zap.Error(err))
+		// Retry publication on the next successful periodic observation,
+		// including a subscriber's initial snapshot if this read failed.
+		s.hasLast = false
+		return
+	}
+	s.publishCounts(counts)
+}
+
+func (s *MetricsUpdateService) publishCounts(counts models.MetricsUpdateEvent) {
+	previous, hadLast := s.last, s.hasLast
+	s.last, s.hasLast = counts, true
+	if s.publish == nil {
+		return
+	}
+	// The shared observer versions count transitions, not reads. A newer
+	// revision may reflect a REST-only intermediate value even if the
+	// worker's visible tuple has returned to its previous value.
+	if !hadLast || previous.Epoch != counts.Epoch || previous.Revision != counts.Revision {
+		s.publish(counts)
+	}
+}
+
 func (s *MetricsUpdateService) updateMetrics() {
 	// Lock to prevent concurrent updates
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	running, queued, err := s.db.GetCurrentJobCounts(s.ctx)
+	counts, err := s.db.ObserveJobCounts(s.ctx)
 	if err != nil {
 		logger.Logger.Error("Failed to get current job counts", zap.Error(err))
 		return
 	}
 
+	running, queued := counts.RunningJobs, counts.QueuedJobs
 	s.registry.UpdateCurrentJobCounts(running, queued)
+
+	// Retain periodic history/gauges and detect changes from cleanup or
+	// reconciliation paths. Only publish a new count state revision.
+	s.publishCounts(counts)
 
 	// Update per-label gauges
 	labelCounts, err := s.db.GetCurrentJobCountsByLabel(s.ctx)

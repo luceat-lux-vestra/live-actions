@@ -7,6 +7,7 @@ export type JobStatus =
   | 'cancelled'
 
 export interface WorkflowRun {
+  run_attempt?: number
   id: number
   name: string
   status: JobStatus
@@ -17,10 +18,10 @@ export interface WorkflowRun {
   run_started_at: string
   updated_at: string
   repository_name: string
-  run_attempt?: number
 }
 
 export interface WorkflowJob {
+  run_attempt?: number
   id: number
   name: string
   status: JobStatus
@@ -31,7 +32,6 @@ export interface WorkflowJob {
   started_at: string
   completed_at: string
   run_id: number
-  run_attempt?: number
 }
 
 export interface Pagination {
@@ -55,7 +55,11 @@ export interface WorkflowJobsResponse {
 export interface MetricsUpdateEvent {
   running_jobs: number
   queued_jobs: number
+  running_runs?: number
+  queued_runs?: number
   timestamp: string
+  epoch?: string
+  revision?: number
 }
 
 export interface WorkflowUpdateEvent {
@@ -82,6 +86,8 @@ export interface TimeSeriesData {
 }
 
 export interface MetricsResponse {
+  job_counts_epoch?: string
+  job_counts_revision?: number
   current_metrics: Record<string, number>
   time_series: {
     running_jobs: TimeSeriesData

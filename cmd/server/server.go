@@ -77,11 +77,16 @@ func SetupAndRun(staticFS embed.FS) {
 	ctx := context.Background()
 
 	cleanupService := services.NewCleanupService(cfg, db, ctx)
-	metricsService := services.NewMetricsUpdateService(db, 2*time.Second, ctx)
+	metricsService := services.NewMetricsUpdateService(db, 2*time.Second, ctx, handlers.SendMetricsUpdate)
 
 	handlers.InitSSEHandler()
 	sseHandler := handlers.GetSSEHandler()
-	webhookHandler := handlers.NewWebhookHandler(cfg, db)
+	webhookHandler := handlers.NewWebhookHandlerWithCountRefresh(cfg, db, func() {
+		// Without a connected viewer the periodic sample is sufficient.
+		if sseHandler.SubscriberCount() > 0 {
+			metricsService.RequestCountRefresh()
+		}
+	})
 	apiHandler := handlers.NewAPIHandler(cfg, db)
 	metricsHandler := handlers.NewMetricsHandler()
 

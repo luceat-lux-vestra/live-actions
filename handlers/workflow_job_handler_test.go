@@ -9,18 +9,13 @@ import (
 	"github.com/gateixeira/live-actions/internal/config"
 	"github.com/gateixeira/live-actions/internal/database"
 	"github.com/gateixeira/live-actions/models"
-	"github.com/gateixeira/live-actions/pkg/logger"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 )
 
 func setupWorkflowJobTest() (*database.MockDatabase, *config.Config) {
-	stopLeakedSSECoalescer()
-	// Initialize logger for tests
-	logger.InitLogger("error")
-
-	// Initialize SSE handler to prevent panics
+	setupSSETest()
 	InitSSEHandler()
 
 	testConfig := &config.Config{
@@ -87,12 +82,27 @@ func TestWorkflowJobHandler_HandleEvent_Success(t *testing.T) {
 			job.RunID == 67890
 	}), mock.AnythingOfType("time.Time")).Return(database.JobMutationResult{Changed: true, LifecycleWrite: true, PreviousStatus: models.JobStatusQueued}, nil)
 
+	sub := sseHandler.subscribe()
+	defer sseHandler.unsubscribe(sub)
+
 	// Execute the handler
 	err = handler.HandleEvent(eventData, sequence)
 
 	// Verify results
 	assert.NoError(t, err, "HandleEvent should not return an error")
 	mockDB.AssertExpectations(t)
+	select {
+	case event := <-sub.ch:
+		assert.Equal(t, "workflow_update", event.Type)
+		update, ok := event.Data.(models.WorkflowUpdateEvent)
+		if assert.True(t, ok) {
+			assert.Equal(t, "job", update.Type)
+			assert.Equal(t, int64(12345), update.ID)
+			assert.Equal(t, "in_progress", update.Status)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("committed job lifecycle did not invalidate the workflow list")
+	}
 }
 
 func TestWorkflowJobHandler_HandleEvent_InvalidJSON(t *testing.T) {
