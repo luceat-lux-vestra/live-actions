@@ -5,12 +5,20 @@ import { useLiveJobCounts } from './useLiveJobCounts'
 
 const sse = (epoch: string, revision: number, running: number, queued = 0) =>
   ({ epoch, revision, running_jobs: running, queued_jobs: queued, timestamp: '' })
-const rest = (epoch: string, revision: number, running: number, queued = 0): MetricsResponse => ({
-  job_counts_epoch: epoch, job_counts_revision: revision,
+const legacyREST = (running: number, queued = 0): MetricsResponse => ({
   current_metrics: { running_jobs: running, queued_jobs: queued },
   time_series: {
     running_jobs: { status: 'success', data: { resultType: 'matrix', result: [] } },
     queued_jobs: { status: 'success', data: { resultType: 'matrix', result: [] } },
+  },
+})
+const rest = (epoch: string, revision: number, running: number, queued = 0,
+  runningRuns = 0, queuedRuns = 0): MetricsResponse => ({
+  ...legacyREST(running, queued),
+  job_counts_epoch: epoch, job_counts_revision: revision,
+  current_metrics: {
+    running_jobs: running, queued_jobs: queued,
+    running_runs: runningRuns, queued_runs: queuedRuns,
   },
 })
 
@@ -19,14 +27,16 @@ describe('ordered live job counts', () => {
 
   it('rejects delayed REST and SSE snapshots in either direction', () => {
     const { result } = renderHook(useLiveJobCounts)
-    act(() => result.current.acceptREST(rest('a', 10, 1), result.current.captureRESTContext()))
+    act(() => result.current.acceptREST(rest('a', 10, 8, 5, 3, 2), result.current.captureRESTContext()))
+    expect(result.current.counts).toEqual({ running: 8, queued: 5, runningRuns: 3, queuedRuns: 2 })
     const epoch = result.current.captureRESTContext()
-    act(() => result.current.acceptSSE(sse('a', 12, 3, 2)))
+    act(() => result.current.acceptSSE({ ...sse('a', 12, 9, 6), running_runs: 4, queued_runs: 3 }))
     act(() => result.current.acceptREST(rest('a', 11, 0), epoch))
-    expect(result.current.counts).toMatchObject({ running: 3, queued: 2 })
-    act(() => result.current.acceptREST(rest('a', 14, 0), epoch))
-    act(() => result.current.acceptSSE(sse('a', 13, 9)))
-    expect(result.current.counts).toMatchObject({ running: 0, queued: 0 })
+    expect(result.current.counts).toEqual({ running: 9, queued: 6, runningRuns: 4, queuedRuns: 3 })
+    act(() => result.current.acceptREST(rest('a', 14, 7, 4, 2, 1), epoch))
+    expect(result.current.counts).toEqual({ running: 7, queued: 4, runningRuns: 2, queuedRuns: 1 })
+    act(() => result.current.acceptSSE({ ...sse('a', 13, 9, 6), running_runs: 4, queued_runs: 3 }))
+    expect(result.current.counts).toEqual({ running: 7, queued: 4, runningRuns: 2, queuedRuns: 1 })
   })
 
   it('resynchronizes a restarted server via REST and rejects the old epoch', () => {
@@ -74,7 +84,7 @@ describe('ordered live job counts', () => {
     const { result } = renderHook(useLiveJobCounts)
     act(() => result.current.acceptSSE(sse('a', 1, 3)))
     const earlier = result.current.captureRESTContext()
-    const legacy = { ...rest('a', 1, 0), job_counts_epoch: undefined, job_counts_revision: undefined }
+    const legacy = legacyREST(0)
     act(() => result.current.acceptSSE(sse('a', 2, 4)))
     act(() => result.current.acceptREST(legacy, earlier))
     expect(result.current.counts?.running).toBe(4)
@@ -131,7 +141,7 @@ describe('ordered live job counts', () => {
     const { result } = renderHook(useLiveJobCounts)
     act(() => result.current.acceptSSE(sse('old', 90, 9)))
     const before = result.current.captureRESTContext()
-    const legacy = { ...rest('old', 1, 0), job_counts_epoch: undefined, job_counts_revision: undefined }
+    const legacy = legacyREST(0)
     act(() => result.current.beginStream())
     act(() => result.current.acceptREST(legacy, before))
     expect(result.current.counts?.running).toBe(9)
@@ -142,7 +152,7 @@ describe('ordered live job counts', () => {
   it('does not let a delayed first stream snapshot undo a fresh legacy reconciliation', () => {
     const { result } = renderHook(useLiveJobCounts)
     act(() => result.current.beginStream())
-    const legacy = { ...rest('old', 1, 0), job_counts_epoch: undefined, job_counts_revision: undefined }
+    const legacy = legacyREST(0)
     act(() => result.current.acceptREST(legacy, result.current.captureRESTContext()))
     act(() => result.current.acceptSSE(sse('old', 90, 3)))
     act(() => result.current.acceptSSE(sse('old', 91, 4)))
@@ -170,7 +180,7 @@ describe('ordered live job counts', () => {
   it('seeds blank cards from a legacy initial response without granting it stream authority', () => {
     const { result } = renderHook(useLiveJobCounts)
     const initial = result.current.captureRESTContext()
-    const legacy = { ...rest('old', 1, 3), job_counts_epoch: undefined, job_counts_revision: undefined }
+    const legacy = legacyREST(3)
     act(() => result.current.beginStream())
     act(() => result.current.acceptREST(legacy, initial))
     expect(result.current.counts?.running).toBe(3)
@@ -209,7 +219,7 @@ describe('ordered live job counts', () => {
     const initial = result.current.captureRESTContext()
     act(() => result.current.beginStream())
     act(() => result.current.acceptREST(rest('a', 12, 2), initial))
-    const legacy = { ...rest('a', 1, 0), job_counts_epoch: undefined, job_counts_revision: undefined }
+    const legacy = legacyREST(0)
     act(() => result.current.acceptREST(legacy, result.current.captureRESTContext()))
     expect(result.current.counts?.running).toBe(0)
     act(() => result.current.beginStream())
