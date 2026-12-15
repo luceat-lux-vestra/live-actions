@@ -39,8 +39,8 @@ func (r *RunReconciler) sweepAll(ctx context.Context) {
 	r.jobFirst = !r.jobFirst
 }
 
-// Browser links identify the repository and run, not necessarily the REST
-// job ID (legacy check-suite links can use a different numeric ID).
+// Browser links identify the repository, but legacy links do not always
+// encode the run or REST job ID. Validate the response against stored IDs.
 func (r *RunReconciler) jobEndpoint(c database.JobReconciliationCandidate) (string, error) {
 	if c.ID <= 0 || c.RunID <= 0 {
 		return "", fmt.Errorf("invalid workflow job identity")
@@ -62,6 +62,16 @@ func (r *RunReconciler) jobEndpoint(c database.JobReconciliationCandidate) (stri
 		return "", fmt.Errorf("invalid workflow job repository")
 	}
 	path := parts[2:]
+	// Older workflow_job payloads use /runs/{jobID}?check_suite_focus=true.
+	// The short browser path lacks a parent run ID; the REST response must
+	// still match both stored identities before any write.
+	if len(path) == 2 && path[0] == "runs" {
+		browserID, err := strconv.ParseInt(path[1], 10, 64)
+		if err != nil || browserID <= 0 || path[1] != strconv.FormatInt(browserID, 10) {
+			return "", fmt.Errorf("invalid workflow job link identity")
+		}
+		return r.apiBase + "/repos/" + parts[0] + "/" + parts[1] + "/actions/jobs/" + strconv.FormatInt(c.ID, 10), nil
+	}
 	if len(path) == 5 && path[0] == "actions" {
 		path = path[1:]
 	}

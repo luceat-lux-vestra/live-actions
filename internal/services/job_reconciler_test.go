@@ -32,6 +32,7 @@ func TestJobReconcilerValidatesAuthoritativeResponse(t *testing.T) {
 	}{
 		{"completed", 200, completed, true},
 		{"active", 200, `{"id":1,"run_id":10,"run_attempt":1,"status":"in_progress"}`, false},
+		{"wrong job", 200, strings.Replace(completed, "\"id\":1", "\"id\":2", 1), false},
 		{"wrong parent", 200, strings.Replace(completed, "run_id\":10", "run_id\":11", 1), false},
 		{"wrong attempt", 200, strings.Replace(completed, "run_attempt\":1", "run_attempt\":2", 1), false},
 		{"missing attempt", 200, strings.Replace(completed, "\"run_attempt\":1,", "", 1), true},
@@ -90,6 +91,16 @@ func TestJobReconcilerRejectsUntrustedURLs(t *testing.T) {
 		"https://github.com/owner/repo/actions/runs/10/job/2",
 		"https://github.com/../repo/actions/runs/10/job/1",
 		"http://github.com/owner/repo/actions/runs/10/job/1",
+		"https://evil.example/owner/repo/runs/1?check_suite_focus=true",
+		"http://github.com/owner/repo/runs/1?check_suite_focus=true",
+		"https://user@github.com/owner/repo/runs/1?check_suite_focus=true",
+		"https://github.com/../repo/runs/1?check_suite_focus=true",
+		"https://github.com/owner/repo/runs/not-a-number?check_suite_focus=true",
+		"https://github.com/owner/repo/runs/0?check_suite_focus=true",
+		"https://github.com/owner/repo/runs/-1?check_suite_focus=true",
+		"https://github.com/owner/repo/runs/01?check_suite_focus=true",
+		"https://github.com/owner/repo/runs/9223372036854775808?check_suite_focus=true",
+		"https://github.com/owner/repo/actions/runs/1?check_suite_focus=true",
 	} {
 		_, err := r.jobEndpoint(database.JobReconciliationCandidate{ID: 1, RunID: 10, HTMLURL: raw})
 		require.Error(t, err)
@@ -139,6 +150,8 @@ func TestJobReconcilerSupportsLegacyLinksAndMissingLinkFallback(t *testing.T) {
 		"https://github.com/owner/repo/actions/runs/10/job/1",
 		"https://github.com/owner/repo/actions/runs/10/jobs/99",
 		"https://github.com/owner/repo/runs/10/jobs/99",
+		"https://github.com/owner/repo/runs/1?check_suite_focus=true",
+		"https://github.com/owner/repo/runs/99?check_suite_focus=true",
 		"",
 	} {
 		endpoint, err := r.jobEndpoint(database.JobReconciliationCandidate{
@@ -162,6 +175,51 @@ func TestJobReconcilerSupportsLegacyLinksAndMissingLinkFallback(t *testing.T) {
 		ParentURL: "https://github.com/owner/repo/actions/runs/10",
 	})
 	require.Error(t, err)
+}
+
+func TestJobReconcilerShortLegacyLinkValidatesStoredIdentity(t *testing.T) {
+	logger.InitLogger("error")
+	candidate := database.JobReconciliationCandidate{
+		ID: 6653410527, RunID: 2408553341, RunAttempt: 1, Status: models.JobStatusStale,
+		HTMLURL: "https://github.com/gsmet/quarkus-bot-java-playground/runs/6653410527?check_suite_focus=true",
+	}
+	for _, tc := range []struct {
+		name  string
+		id    int64
+		runID int64
+		want  bool
+	}{
+		{"matching", candidate.ID, candidate.RunID, true},
+		{"wrong job", candidate.ID + 1, candidate.RunID, false},
+		{"wrong run", candidate.ID, candidate.RunID + 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := new(database.MockDatabase)
+			if tc.want {
+				db.On("CompleteReconciledJob", mock.Anything, candidate, mock.MatchedBy(func(job models.WorkflowJob) bool {
+					return job.ID == candidate.ID && job.RunID == candidate.RunID && job.RunAttempt == candidate.RunAttempt
+				})).Return(true, nil).Once()
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path != "/repos/gsmet/quarkus-bot-java-playground/actions/jobs/6653410527" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"id":%d,"run_id":%d,"run_attempt":1,"status":"completed","conclusion":"success","completed_at":"2026-01-01T00:01:00Z"}`, tc.id, tc.runID)
+			}))
+			defer srv.Close()
+			r, err := NewRunReconciler(db, "github.com", "test-token", time.Minute, time.Hour, nil)
+			require.NoError(t, err)
+			r.apiBase = srv.URL
+			err = r.reconcileJob(context.Background(), candidate)
+			if tc.want {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "GitHub response job identity mismatch")
+			}
+			db.AssertExpectations(t)
+		})
+	}
 }
 
 func TestJobReconciler404CooldownDoesNotBlockOtherJobs(t *testing.T) {
