@@ -159,6 +159,21 @@ func (m *MockDatabase) CompleteReconciledRun(ctx context.Context, candidate RunR
 	return args.Bool(0), args.Error(1)
 }
 
+func (m *MockDatabase) JobReconciliationUpperID(ctx context.Context) (int64, error) {
+	args := m.Called(ctx)
+	return args.Get(0).(int64), args.Error(1)
+}
+
+func (m *MockDatabase) ListJobReconciliationCandidates(ctx context.Context, cutoff time.Time, afterID, throughID int64, limit int) ([]JobReconciliationCandidate, error) {
+	args := m.Called(ctx, cutoff, afterID, throughID, limit)
+	return args.Get(0).([]JobReconciliationCandidate), args.Error(1)
+}
+
+func (m *MockDatabase) CompleteReconciledJob(ctx context.Context, candidate JobReconciliationCandidate, job models.WorkflowJob) (bool, error) {
+	args := m.Called(ctx, candidate, job)
+	return args.Bool(0), args.Error(1)
+}
+
 // StoreCheckRunObservation returns the configured result of an observation insert.
 func (m *MockDatabase) StoreCheckRunObservation(ctx context.Context, event models.CheckRunEvent, deliveryID string, receivedAt time.Time) (bool, error) {
 	args := m.Called(ctx, event, deliveryID, receivedAt)

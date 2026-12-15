@@ -101,6 +101,30 @@ func (db *DBWrapper) MutateWorkflowJob(ctx context.Context, workflowJob models.W
 			workflowJob.RunAttempt = existingAttempt
 		}
 		existing := models.JobStatus(existingStatus)
+		// Stale is a local timeout inference, not a GitHub conclusion.
+		// Accept only a confirmed completion with valid timing, not a late
+		// queued/running event. Preserve identity and unrelated metadata.
+		if existing == models.JobStatusStale && workflowJob.Status == models.JobStatusCompleted {
+			var startedRaw string
+			if err := tx.QueryRowContext(ctx, "SELECT COALESCE(started_at, '') FROM workflow_jobs WHERE id = ?", workflowJob.ID).Scan(&startedRaw); err != nil {
+				_ = tx.Rollback()
+				return JobMutationResult{}, err
+			}
+			if !validJobCompletion(workflowJob, parseTime(startedRaw)) {
+				_ = tx.Rollback()
+				return JobMutationResult{}, nil
+			}
+			if _, err := tx.ExecContext(ctx, completeJobSQL+" WHERE id = ?",
+				workflowJob.Conclusion, formatNullableTime(workflowJob.StartedAt.UTC()),
+				formatNullableTime(workflowJob.CompletedAt.UTC()), workflowJob.RunAttempt, workflowJob.ID); err != nil {
+				_ = tx.Rollback()
+				return JobMutationResult{}, err
+			}
+			if err := tx.Commit(); err != nil {
+				return JobMutationResult{}, err
+			}
+			return JobMutationResult{Changed: true, LifecycleWrite: true, PreviousStatus: existing}, nil
+		}
 		existingPrio, existingKnown := models.JobStatusPriority(existing)
 		blocked := models.IsTerminalJobStatus(existing) || (existingKnown && incomingPrio < existingPrio)
 		// The job ID and parent run identify the same job even when its
