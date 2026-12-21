@@ -6,6 +6,14 @@
 
 Real-time monitoring for GitHub Actions workflows and runners. A single self-contained binary.
 
+## This fork
+
+This integration branch builds on [upstream Live Actions](https://github.com/gateixeira/live-actions). The binary and Docker quick-start links below point to upstream releases, not builds of this branch.
+
+- **External checks and review activity:** Observe GitHub check runs, commit statuses, and review bot signals separately from native workflow counts. These are webhook observations, not verified provider executions.
+- **Workflow and job reliability:** Optional read-only GitHub reconciliation repairs stale run and job state. The fork also fixes [idle SSE streams closing before their heartbeat](https://github.com/luceat-lux-vestra/live-actions/pull/16).
+- **Native Android/Termux:** The [ARM64 operator runbook](docs/android-native-deployment.md) covers staging, manual rollout, dashboard and SSE checks, and rollback. Merging to this branch does not deploy to a device.
+
 ## Overview
 
 **Live Actions** provides real-time monitoring and analytics for GitHub Actions workflows. It works with GitHub Enterprise Cloud and Server at Enterprise, Organization and Repository levels.
