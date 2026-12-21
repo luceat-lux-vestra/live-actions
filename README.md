@@ -6,13 +6,14 @@
 
 Real-time monitoring for GitHub Actions workflows and runners. A single self-contained binary.
 
-## This fork
+## What this fork changes
 
 This integration branch builds on [upstream Live Actions](https://github.com/gateixeira/live-actions). The binary and Docker quick-start links below point to upstream releases, not builds of this branch.
 
-- **External checks and review activity:** Observe GitHub check runs, commit statuses, and review bot signals separately from native workflow counts. These are webhook observations, not verified provider executions.
-- **Workflow and job reliability:** Optional read-only GitHub reconciliation repairs stale run and job state. The fork also fixes [idle SSE streams closing before their heartbeat](https://github.com/luceat-lux-vestra/live-actions/pull/16).
-- **Native Android/Termux:** The [ARM64 operator runbook](docs/android-native-deployment.md) covers staging, manual rollout, dashboard and SSE checks, and rollback. Merging to this branch does not deploy to a device.
+- **Separate external signals from runner activity.** View GitHub check runs, commit statuses, and review bot activity without mixing them into native workflow counts. These are webhook observations, not verified provider executions.
+- **Repair stale runs and jobs after missed completions.** Optional read-only GitHub reconciliation updates matching run and [job rows](https://github.com/luceat-lux-vestra/live-actions/pull/14) after GitHub confirms completion. It does not backfill unseen events or rewrite historical samples.
+- **Keep idle streams alive between heartbeats.** The [SSE fix](https://github.com/luceat-lux-vestra/live-actions/pull/16) bounds each frame write instead of expiring the stream while idle. The regression covers later heartbeats and a fresh count snapshot after reconnect.
+- **Run natively on ARM64 Android/Termux.** The [operator runbook](docs/android-native-deployment.md) covers building, staging, manual cutover, health and dashboard checks, and rollback. Merging to this branch does not deploy to a device.
 
 ## Overview
 
