@@ -2,6 +2,8 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
+	"net/http"
 	"sync"
 	"time"
 
@@ -24,6 +26,11 @@ type SSEEvent struct {
 // most recent payload. The UI re-fetches detail data via the REST API on each
 // update, so dropping intermediate states is safe.
 const defaultCoalesceInterval = 500 * time.Millisecond
+
+const (
+	sseHeartbeatInterval = 30 * time.Second
+	sseFrameWriteTimeout = 30 * time.Second
+)
 
 // SSEHandler handles server-sent events. It maintains a registry of connected
 // clients and fans every emitted event out to all of them.
@@ -226,6 +233,10 @@ func (h *SSEHandler) SubscriberCount() int {
 func (h *SSEHandler) subscriberCount() int { return h.SubscriberCount() }
 
 func (h *SSEHandler) HandleSSE(onSubscribe ...func()) gin.HandlerFunc {
+	return h.handleSSE(sseHeartbeatInterval, sseFrameWriteTimeout, onSubscribe...)
+}
+
+func (h *SSEHandler) handleSSE(heartbeatInterval, frameWriteTimeout time.Duration, onSubscribe ...func()) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
@@ -234,49 +245,84 @@ func (h *SSEHandler) HandleSSE(onSubscribe ...func()) gin.HandlerFunc {
 		sub := h.subscribe()
 		defer h.unsubscribe(sub)
 
-		// Send initial connection event
-		c.SSEvent("message", map[string]interface{}{
+		// Use the underlying writer for Flush: Gin's Flush discards write
+		// errors. Keep Gin's renderer so the event wire format is unchanged.
+		var writer http.ResponseWriter = c.Writer
+		if wrapped, ok := writer.(interface{ Unwrap() http.ResponseWriter }); ok {
+			writer = wrapped.Unwrap()
+		}
+		controller := http.NewResponseController(writer)
+		setDeadline := func(deadline time.Time) bool {
+			if err := controller.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				logger.Logger.Debug("Failed to set SSE write deadline", zap.Error(err))
+				return false
+			}
+			return true
+		}
+		writeFrame := func(name string, data interface{}) bool {
+			if !setDeadline(time.Now().Add(frameWriteTimeout)) {
+				return false
+			}
+			c.SSEvent(name, data)
+			if c.IsAborted() {
+				return false
+			}
+			if err := controller.Flush(); err != nil {
+				logger.Logger.Debug("SSE flush failed", zap.Error(err))
+				return false
+			}
+			// Clear the deadline while idle: it bounds this frame, not
+			// the lifetime of the stream.
+			return setDeadline(time.Time{})
+		}
+
+		if !writeFrame("message", map[string]interface{}{
 			"type": "connected",
 			"data": map[string]string{
 				"message":   "SSE connection established",
 				"timestamp": time.Now().Format(time.RFC3339),
 			},
-		})
-		c.Writer.Flush()
+		}) {
+			return
+		}
 		// A new stream needs a fresh count even when no workflow changes.
 		if len(onSubscribe) > 0 && onSubscribe[0] != nil {
 			onSubscribe[0]()
 		}
 
-		writeEvent := func(event SSEEvent) {
+		writeEvent := func(event SSEEvent) bool {
 			jsonData, err := json.Marshal(event)
 			if err != nil {
 				logger.Logger.Error("Failed to marshal SSE event", zap.Error(err))
-				return
+				return true
 			}
-			c.SSEvent("message", string(jsonData))
-			c.Writer.Flush()
+			return writeFrame("message", string(jsonData))
 		}
 
-		keepalive := time.NewTicker(30 * time.Second)
+		keepalive := time.NewTicker(heartbeatInterval)
 		defer keepalive.Stop()
 
 		for {
 			select {
 			case event := <-sub.ch:
-				writeEvent(event)
+				if !writeEvent(event) {
+					return
+				}
 			case event := <-sub.counts:
-				writeEvent(event)
+				if !writeEvent(event) {
+					return
+				}
 
 			case <-c.Request.Context().Done():
 				logger.Logger.Debug("SSE client disconnected")
 				return
 
 			case <-keepalive.C:
-				c.SSEvent("ping", map[string]string{
+				if !writeFrame("ping", map[string]string{
 					"timestamp": time.Now().Format(time.RFC3339),
-				})
-				c.Writer.Flush()
+				}) {
+					return
+				}
 			}
 		}
 	}
