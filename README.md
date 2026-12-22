@@ -11,7 +11,7 @@ Real-time monitoring for GitHub Actions workflows and runners. A single self-con
 This integration branch builds on [upstream Live Actions](https://github.com/gateixeira/live-actions). The binary and Docker quick-start links below point to upstream releases, not builds of this branch.
 
 - **Separate external signals from runner activity.** View GitHub check runs, commit statuses, and review bot activity without mixing them into native workflow counts. These are webhook observations, not verified provider executions.
-- **Repair stale runs and jobs after missed completions.** Optional read-only GitHub reconciliation updates matching run and [job rows](https://github.com/luceat-lux-vestra/live-actions/pull/14) after GitHub confirms completion. It does not backfill unseen events or rewrite historical samples.
+- **Repair stale native workflow runs and jobs after missed completions.** Disabled by default, optional reconciliation uses separate read-only GitHub access to update matching local run and [job rows](https://github.com/luceat-lux-vestra/live-actions/pull/14) after GitHub confirms completion. It does not reconcile external check runs, commit statuses, or review activity, backfill unseen events, or rewrite historical samples.
 - **Keep idle streams alive between heartbeats.** The [SSE fix](https://github.com/luceat-lux-vestra/live-actions/pull/16) bounds each frame write instead of expiring the stream while idle. The regression covers later heartbeats and a fresh count snapshot after reconnect.
 - **Run natively on ARM64 Android/Termux.** The [operator runbook](docs/android-native-deployment.md) covers building, staging, manual cutover, health and dashboard checks, and rollback. Merging to this branch does not deploy to a device.
 
@@ -87,9 +87,10 @@ docker run -p 8080:8080 \
 
 ## Accessing the UI
 
-Once the application is running, open **`http://localhost:8080`** (or your configured port) in a browser. The UI has three tabs:
+Once the application is running, open **`http://localhost:8080`** (or your configured port) in a browser. The integration build exposes four primary views:
 
 - **Dashboard** — Metrics cards (running, queued, avg queue time, peak demand), historical demand chart with period filters, and a paginated workflow runs table with expandable job details.
+- **External Dashboard** — Webhook-observed check runs, commit statuses, and review activity, kept separate from native runner metrics. Observed pending and stale check counts are not live provider execution counts.
 - **Failure Analytics** — Summary cards (total failures, failure rate, cancellations), failure trend chart over time, and a ranked table of top failing jobs with links to GitHub.
 - **Runner Labels** — Current demand cards per active runner label, job volume chart by label over time, and a summary table with per-label totals and average queue times.
 
