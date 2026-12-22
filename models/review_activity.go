@@ -109,4 +109,3 @@ func (c *ReviewClassifier) Decode(eventType string, data []byte) (ReviewActivity
 	}
 	return a, true, nil
 }
-

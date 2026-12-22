@@ -29,8 +29,8 @@ type checkOptionsCache struct {
 type checkOptionsFlight struct {
 	done   chan struct{}
 	cancel context.CancelFunc
-	value models.CheckRunOptions
-	err   error
+	value  models.CheckRunOptions
+	err    error
 }
 
 func cloneCheckOptions(value models.CheckRunOptions) models.CheckRunOptions {

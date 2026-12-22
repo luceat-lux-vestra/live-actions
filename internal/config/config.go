@@ -13,15 +13,15 @@ const defaultExternalCheckStaleHours = 24
 type Vars struct {
 	ReviewActivityRulesFile string
 	ExternalCheckStaleHours int
-	WebhookSecret          string
-	Port                   string
-	DatabasePath           string
-	LogLevel               string
-	TLSEnabled             bool
-	Environment            string
-	DataRetentionDays      int
-	CleanupIntervalHours   int
-	StaleJobThresholdHours int
+	WebhookSecret           string
+	Port                    string
+	DatabasePath            string
+	LogLevel                string
+	TLSEnabled              bool
+	Environment             string
+	DataRetentionDays       int
+	CleanupIntervalHours    int
+	StaleJobThresholdHours  int
 
 	// RunReconciliationToken authorizes read-only Actions API requests; empty disables reconciliation.
 	// RunReconciliationIntervalMinutes sets the sweep interval.
@@ -88,15 +88,15 @@ func NewConfig() (*Config, error) {
 	vars := Vars{
 		ReviewActivityRulesFile: os.Getenv("REVIEW_ACTIVITY_RULES_FILE"),
 		ExternalCheckStaleHours: externalCheckStaleHours,
-		WebhookSecret:          os.Getenv("WEBHOOK_SECRET"),
-		Port:                   getEnvOrDefault("PORT", "8080"),
-		DatabasePath:           getEnvOrDefault("DATABASE_PATH", "./data/live-actions.db"),
-		LogLevel:               getEnvOrDefault("LOG_LEVEL", "info"),
-		TLSEnabled:             getEnvOrDefault("TLS_ENABLED", "false") == "true",
-		Environment:            getEnvOrDefault("ENVIRONMENT", "development"),
-		DataRetentionDays:      dataRetentionDays,      // Default 1 month
-		CleanupIntervalHours:   cleanupIntervalHours,   // Daily cleanup
-		StaleJobThresholdHours: staleJobThresholdHours, // Jobs queued/in_progress longer than this are considered stale
+		WebhookSecret:           os.Getenv("WEBHOOK_SECRET"),
+		Port:                    getEnvOrDefault("PORT", "8080"),
+		DatabasePath:            getEnvOrDefault("DATABASE_PATH", "./data/live-actions.db"),
+		LogLevel:                getEnvOrDefault("LOG_LEVEL", "info"),
+		TLSEnabled:              getEnvOrDefault("TLS_ENABLED", "false") == "true",
+		Environment:             getEnvOrDefault("ENVIRONMENT", "development"),
+		DataRetentionDays:       dataRetentionDays,      // Default 1 month
+		CleanupIntervalHours:    cleanupIntervalHours,   // Daily cleanup
+		StaleJobThresholdHours:  staleJobThresholdHours, // Jobs queued/in_progress longer than this are considered stale
 
 		RunReconciliationToken:           runReconciliationToken,
 		RunReconciliationIntervalMinutes: runReconciliationInterval,

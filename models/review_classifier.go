@@ -19,8 +19,8 @@ var bundledReviewRules []byte
 
 const (
 	maxReviewRulesBytes = 256 * 1024
-	maxReviewRules = 256
-	reviewHeaderLines = 10
+	maxReviewRules      = 256
+	reviewHeaderLines   = 10
 )
 
 // ReviewClassifier holds validated, immutable classification rules.
@@ -31,23 +31,23 @@ type ReviewClassifier struct {
 }
 
 type reviewRuleFile struct {
-	Version int `yaml:"version"`
-	Rules []reviewRule `yaml:"rules"`
+	Version int          `yaml:"version"`
+	Rules   []reviewRule `yaml:"rules"`
 }
 
 type reviewRule struct {
-	ID string `yaml:"id"`
-	ActorType string `yaml:"actor_type"`
-	Actors []string `yaml:"actors"`
-	Event string `yaml:"event"`
-	Actions []string `yaml:"actions"`
-	ExactBody string `yaml:"exact_body"`
-	Header string `yaml:"header"`
-	Marker string `yaml:"marker"`
-	ReplyPrefix string `yaml:"reply_prefix"`
-	Provider string `yaml:"provider"`
-	Kind string `yaml:"kind"`
-	Mode string `yaml:"mode"`
+	ID          string   `yaml:"id"`
+	ActorType   string   `yaml:"actor_type"`
+	Actors      []string `yaml:"actors"`
+	Event       string   `yaml:"event"`
+	Actions     []string `yaml:"actions"`
+	ExactBody   string   `yaml:"exact_body"`
+	Header      string   `yaml:"header"`
+	Marker      string   `yaml:"marker"`
+	ReplyPrefix string   `yaml:"reply_prefix"`
+	Provider    string   `yaml:"provider"`
+	Kind        string   `yaml:"kind"`
+	Mode        string   `yaml:"mode"`
 }
 
 var defaultReviewClassifier = sync.OnceValues(func() (*ReviewClassifier, error) {

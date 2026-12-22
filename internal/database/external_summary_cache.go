@@ -7,43 +7,43 @@ import (
 )
 
 const (
-	externalSummaryTTL = 2 * time.Second
-	externalSummaryTimeout = 4 * time.Second
+	externalSummaryTTL        = 2 * time.Second
+	externalSummaryTimeout    = 4 * time.Second
 	externalSummaryMaxEntries = 64
 	externalSummaryMaxFlights = 2
 )
 
 type externalSummaryKey struct {
 	repositoryID, appID int64
-	excludeNative bool
-	maxAge time.Duration
+	excludeNative       bool
+	maxAge              time.Duration
 }
 
 type externalSummaryEntry struct {
-	value ExternalCheckSummary
+	value   ExternalCheckSummary
 	expires time.Time
 }
 
 type externalSummaryFlightKey struct {
-	scope externalSummaryKey
+	scope      externalSummaryKey
 	generation uint64
 }
 
 type externalSummaryFlight struct {
 	generation uint64
-	done chan struct{}
-	cancel context.CancelFunc
-	value ExternalCheckSummary
-	err error
+	done       chan struct{}
+	cancel     context.CancelFunc
+	value      ExternalCheckSummary
+	err        error
 }
 
 type externalSummaryCache struct {
-	mu sync.Mutex
+	mu         sync.Mutex
 	generation uint64
-	entries map[externalSummaryKey]externalSummaryEntry
-	flights map[externalSummaryFlightKey]*externalSummaryFlight
-	changed chan struct{}
-	stopped bool
+	entries    map[externalSummaryKey]externalSummaryEntry
+	flights    map[externalSummaryFlightKey]*externalSummaryFlight
+	changed    chan struct{}
+	stopped    bool
 }
 
 func cloneExternalSummary(value ExternalCheckSummary) ExternalCheckSummary {
