@@ -3,15 +3,16 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { ExternalChecks } from './ExternalChecks'
 import type { CheckRunState } from '../api/types'
 
-const { getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary } = vi.hoisted(() => ({
+const { getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary, getExternalCheckVerification } = vi.hoisted(() => ({
   getCheckRunOptions: vi.fn(),
   getCheckRunStates: vi.fn(),
   getCommitStatusStates: vi.fn(),
   getExternalCheckSummary: vi.fn(),
+  getExternalCheckVerification: vi.fn(),
 }))
 vi.mock('./ExternalEvidenceOverview', () => ({ CommitStatusOverview: () => null }))
 vi.mock('./ExternalActivityChart', () => ({ ExternalActivityChart: () => null }))
-vi.mock('../api/client', () => ({ getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary }))
+vi.mock('../api/client', () => ({ getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary, getExternalCheckVerification }))
 
 const state: CheckRunState = {
   first_observation_id: 1,
@@ -128,6 +129,43 @@ describe('ExternalChecks', () => {
     render(<ExternalChecks ready refreshSignal={0} connected />)
     expect(await screen.findByText('External CI build')).toBeInTheDocument()
     expect(await screen.findByText('Quality Gate')).toBeInTheDocument()
+  })
+
+  it('inspects one verified snapshot without changing the observed stale and history counts', async () => {
+    const active = {
+      repository_id: 12, check_run_id: 91, repository: 'owner/repo', name: 'Stale review',
+      provider: 'Custom App', native_status: 'queued', category: 'stale',
+      started_at: null, observed_at: '2026-12-11T12:01:00Z',
+    }
+    getExternalCheckSummary.mockResolvedValue({
+      running: 0, pending: 0, stale: 2, unknown: 0, completed: 120,
+      active: [active, { ...active, check_run_id: 92, name: 'Other review' }],
+    })
+    getExternalCheckVerification.mockImplementation((_repositoryId, checkRunId) => Promise.resolve({
+      enabled: true, recheck_due_at: new Date(Date.now() + 3600_000).toISOString(),
+      verification: {
+        repository_id: 12, check_run_id: checkRunId, app_id: 88, head_sha: "0123456789012345678901234567890123456789", observation_id: 1, observation_revision: 1,
+        last_received_at: active.observed_at, verified_at: new Date().toISOString(), status: 'completed',
+        conclusion: checkRunId === 91 ? 'failure' : 'success',
+      },
+    }))
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    expect(await screen.findByText('Stale review')).toBeInTheDocument()
+    expect(getExternalCheckVerification).not.toHaveBeenCalled()
+    const overview = screen.getByRole('region', { name: 'Check overview' })
+    const observedPreview = screen.getByRole('region', { name: 'Nonterminal check preview' })
+    fireEvent.click(within(observedPreview).getByRole('button', { name: 'Inspect API snapshot for Stale review' }))
+    const first = screen.getByRole('region', { name: 'GitHub API snapshot for Stale review' })
+    expect(await within(first).findByText('failure')).toBeInTheDocument()
+    expect(within(overview).getByText('120')).toBeInTheDocument()
+    expect(within(overview).getByText('2')).toBeInTheDocument()
+    expect(within(observedPreview).getAllByText('stale')).toHaveLength(2)
+    expect(within(observedPreview).getAllByText('queued')).toHaveLength(2)
+    expect(getExternalCheckVerification).toHaveBeenCalledTimes(1)
+    fireEvent.click(within(observedPreview).getByRole('button', { name: 'Inspect API snapshot for Other review' }))
+    expect(await within(screen.getByRole('region', { name: 'GitHub API snapshot for Other review' })).findByText('success')).toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'GitHub API snapshot for Stale review' })).not.toBeInTheDocument()
+    expect(getExternalCheckVerification).toHaveBeenCalledTimes(2)
   })
 
   it('distinguishes an unavailable overview from zero evidence and recovers on retry', async () => {

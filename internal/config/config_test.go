@@ -223,3 +223,29 @@ func TestDisabledRunReconciliationIgnoresUnusedDurations(t *testing.T) {
 		t.Fatal("enabled reconciliation accepted invalid minimum age")
 	}
 }
+
+func TestExternalCheckReconciliationExplicitOptIn(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "development")
+	t.Setenv("WEBHOOK_TRANSPORT", "http")
+	t.Setenv("RUN_RECONCILIATION_TOKEN", "mock-only-token")
+	t.Setenv("RUN_RECONCILIATION_INTERVAL_MINUTES", "15")
+	t.Setenv("RUN_RECONCILIATION_MIN_AGE_MINUTES", "60")
+	t.Setenv("EXTERNAL_CHECK_RECONCILIATION_ENABLED", "")
+	cfg, err := NewConfig()
+	if err != nil || cfg.Vars.ExternalCheckReconciliationEnabled {
+		t.Fatalf("default must be disabled: %v", err)
+	}
+	t.Setenv("EXTERNAL_CHECK_RECONCILIATION_ENABLED", "true")
+	cfg, err = NewConfig()
+	if err != nil || !cfg.Vars.ExternalCheckReconciliationEnabled {
+		t.Fatalf("explicit opt-in failed: %v", err)
+	}
+	t.Setenv("RUN_RECONCILIATION_TOKEN", "")
+	if _, err := NewConfig(); err == nil {
+		t.Fatal("enabled external reconciliation missing read-only token")
+	}
+	t.Setenv("EXTERNAL_CHECK_RECONCILIATION_ENABLED", "invalid")
+	if _, err := NewConfig(); err == nil {
+		t.Fatal("malformed feature flag accepted")
+	}
+}

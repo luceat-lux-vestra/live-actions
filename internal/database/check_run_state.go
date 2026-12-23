@@ -47,12 +47,13 @@ type checkStateScanner interface {
 	Scan(...any) error
 }
 
-func scanCheckState(row checkStateScanner) (models.CheckRunState, error) {
+func scanCheckState(row checkStateScanner, extra ...any) (models.CheckRunState, error) {
 	var state models.CheckRunState
 	var receivedAt, lastReceivedAt int64
 	var snapshot string
-	err := row.Scan(&state.Observation.ID, &state.Observation.DeliveryID, &receivedAt, &snapshot,
-		&lastReceivedAt, &state.OrderingUncertain, &state.FirstObservationID)
+	columns := []any{&state.Observation.ID, &state.Observation.DeliveryID, &receivedAt, &snapshot,
+		&lastReceivedAt, &state.OrderingUncertain, &state.FirstObservationID}
+	err := row.Scan(append(columns, extra...)...)
 	if err != nil {
 		return models.CheckRunState{}, err
 	}

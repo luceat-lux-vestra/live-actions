@@ -11,7 +11,7 @@ Real-time monitoring for GitHub Actions workflows and runners. A single self-con
 This integration branch builds on [upstream Live Actions](https://github.com/gateixeira/live-actions). The binary and Docker quick-start links below point to upstream releases, not builds of this branch.
 
 - **Separate external signals from runner activity.** View GitHub check runs, commit statuses, and review bot activity without mixing them into native workflow counts. These are webhook observations, not verified provider executions.
-- **Repair stale native workflow runs and jobs after missed completions.** Disabled by default, optional reconciliation uses separate read-only GitHub access to update matching local run and [job rows](https://github.com/luceat-lux-vestra/live-actions/pull/14) after GitHub confirms completion. It does not reconcile external check runs, commit statuses, or review activity, backfill unseen events, or rewrite historical samples.
+- **Repair stale native workflow runs and jobs after missed completions.** Disabled by default, optional reconciliation uses separate read-only GitHub access to update matching local run and [job rows](https://github.com/luceat-lux-vestra/live-actions/pull/14) after GitHub confirms completion. Native reconciliation does not change external check runs, commit statuses, review activity, unseen events, or historical samples. External check API verification is a separate optional snapshot.
 - **Keep idle streams alive between heartbeats.** The [SSE fix](https://github.com/luceat-lux-vestra/live-actions/pull/16) bounds each frame write instead of expiring the stream while idle. The regression covers later heartbeats and a fresh count snapshot after reconnect.
 - **Run natively on ARM64 Android/Termux.** The [operator runbook](docs/android-native-deployment.md) covers building, staging, manual cutover, health and dashboard checks, and rollback. Merging to this branch does not deploy to a device.
 
@@ -164,6 +164,36 @@ overwrite a known attempt. Existing rows have unknown attempt (0), and reopening
 a legacy terminal row requires an explicit rerun number and a strictly newer
 native update timestamp. Per-attempt history and job grouping are unchanged.
 Confirmed repository names and validated run URLs are refreshed on reconciliation.
+
+### Optional external check API verification
+
+`EXTERNAL_CHECK_RECONCILIATION_ENABLED` defaults to `false`. Enabling it
+requires an already configured read-only `RUN_RECONCILIATION_TOKEN` with
+repository **Checks: read** permission in addition to its existing Actions
+read permission. The service does not assume the latter includes Checks read,
+and it never uses webhook or provider credentials for this purpose. Do not
+broaden existing permissions without operator review.
+
+The same worker checks aged nonterminal, unambiguous external observations
+after the native run/job sweeps, sharing API origin validation and rate-limit
+backoff. Each external sweep dispatches at most ten HTTP round trips,
+including allowed same-origin redirects. A positive response must match the
+repository ID, check ID, app ID, commit SHA and canonical API link. Failed or
+inaccessible lookups do not invent a result; their unchanged observation
+revision cools down for one hour. Fresh verified snapshots are eligible for rechecking after
+the longer of the reconciliation interval and minimum age. An intervening
+webhook observation invalidates the prior verification, even at the same
+receipt millisecond.
+
+Verified snapshots are retained in a separate SQLite table, expiring with
+their observed identity. The protected read-only API
+`GET /api/external-checks/:repository_id/:check_run_id/verification`
+returns the snapshot, its verification timestamp and the next recheck
+eligibility time, or null when disabled or unverified. It never makes a GitHub request on behalf of the caller. The dashboard offers a one-row API snapshot inspector in the nonterminal preview
+and observed check table. It retains the separate observed state, status and
+verification provenance, and labels recheck-due snapshots as stale. Webhook history, observed check counters, historical
+samples, native run/job metrics, commit statuses and review evidence are
+unchanged. A verification timestamp is not a provider heartbeat.
 
 ## Review activity
 
@@ -365,4 +395,4 @@ While GitHub offers [Actions Usage Metrics](https://docs.github.com/en/enterpris
 - **GitHub Webhook Reliability**: GitHub may occasionally fail to send events for completed workflow runs.
 - **Event Ordering**: GitHub does not guarantee webhook event order; reordering is handled on a best-effort basis.
 
-Before upgrading to the current schema (14), back up the database. Rolling back to a binary that reapplies the old unscoped shared-command repair requires restoring that backup; a binary-only downgrade against the upgraded volume is not supported.
+Before upgrading to schema 16, back up the database. Migration 16 adds only the separate external verification table and its retention index; verify rollback compatibility on the actual database before starting an older binary. Rolling back to a binary that reapplies the old unscoped shared-command repair requires restoring that backup; a binary-only downgrade against the upgraded volume is not supported.

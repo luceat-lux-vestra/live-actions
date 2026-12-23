@@ -110,6 +110,11 @@ func SetupAndRun(staticFS embed.FS) {
 		if err != nil {
 			logger.Logger.Fatal("Invalid workflow run reconciliation configuration", zap.Error(err))
 		}
+		if cfg.Vars.ExternalCheckReconciliationEnabled {
+			if err := reconciler.EnableExternalCheckVerification(db); err != nil {
+				logger.Logger.Fatal("Invalid external check verification configuration", zap.Error(err))
+			}
+		}
 		reconcileWG.Add(1)
 		go func() {
 			defer reconcileWG.Done()
@@ -164,6 +169,7 @@ func SetupAndRun(staticFS embed.FS) {
 	r.GET("/api/external-checks/history", handlers.ValidateOrigin(), apiHandler.GetExternalCheckHistory())
 	r.GET("/api/external-checks/options", handlers.ValidateOrigin(), apiHandler.GetCheckRunOptions())
 	r.GET("/api/external-checks/:repository_id/:check_run_id", handlers.ValidateOrigin(), apiHandler.GetCheckRunState())
+	r.GET("/api/external-checks/:repository_id/:check_run_id/verification", handlers.ValidateOrigin(), apiHandler.GetExternalCheckVerification())
 	r.GET("/api/workflow-jobs/:run_id", handlers.ValidateOrigin(), apiHandler.GetWorkflowJobsByRunID())
 	r.GET("/api/metrics/query_range", handlers.ValidateOrigin(), apiHandler.GetCurrentMetrics())
 	r.GET("/api/analytics/failures", handlers.ValidateOrigin(), apiHandler.GetFailureAnalytics())

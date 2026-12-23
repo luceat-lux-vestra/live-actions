@@ -26,9 +26,10 @@ type Vars struct {
 	// RunReconciliationToken authorizes read-only Actions API requests; empty disables reconciliation.
 	// RunReconciliationIntervalMinutes sets the sweep interval.
 	// RunReconciliationMinAgeMinutes sets the minimum age for eligible runs.
-	RunReconciliationToken           string
-	RunReconciliationIntervalMinutes int
-	RunReconciliationMinAgeMinutes   int
+	RunReconciliationToken             string
+	RunReconciliationIntervalMinutes   int
+	RunReconciliationMinAgeMinutes     int
+	ExternalCheckReconciliationEnabled bool
 
 	// WebhookTransport selects how GitHub deliveries reach this server.
 	// "http"      (default): the server only listens on POST /webhook and
@@ -73,6 +74,14 @@ func NewConfig() (*Config, error) {
 	// Reconciliation is optional; an inactive feature must not prevent
 	// webhook-only startup because of unused interval settings.
 	runReconciliationToken := os.Getenv("RUN_RECONCILIATION_TOKEN")
+	externalCheckReconciliation, err := strconv.ParseBool(getEnvOrDefault("EXTERNAL_CHECK_RECONCILIATION_ENABLED", "false"))
+	if err != nil {
+		return nil, fmt.Errorf("EXTERNAL_CHECK_RECONCILIATION_ENABLED must be boolean")
+	}
+	if externalCheckReconciliation && runReconciliationToken == "" {
+		return nil, fmt.Errorf("external check verification requires an explicitly configured read-only reconciliation token with Checks read access")
+	}
+
 	runReconciliationInterval, runReconciliationMinAge := 15, 60
 	if runReconciliationToken != "" {
 		runReconciliationInterval, err = getPositiveDurationEnvOrDefault("RUN_RECONCILIATION_INTERVAL_MINUTES", 15, time.Minute)
@@ -98,9 +107,10 @@ func NewConfig() (*Config, error) {
 		CleanupIntervalHours:    cleanupIntervalHours,   // Daily cleanup
 		StaleJobThresholdHours:  staleJobThresholdHours, // Jobs queued/in_progress longer than this are considered stale
 
-		RunReconciliationToken:           runReconciliationToken,
-		RunReconciliationIntervalMinutes: runReconciliationInterval,
-		RunReconciliationMinAgeMinutes:   runReconciliationMinAge,
+		RunReconciliationToken:             runReconciliationToken,
+		RunReconciliationIntervalMinutes:   runReconciliationInterval,
+		RunReconciliationMinAgeMinutes:     runReconciliationMinAge,
+		ExternalCheckReconciliationEnabled: externalCheckReconciliation,
 
 		WebhookTransport: getEnvOrDefault("WEBHOOK_TRANSPORT", "http"),
 		GitHubToken:      os.Getenv("GITHUB_TOKEN"),

@@ -172,6 +172,7 @@ export interface CheckRunState {
   last_received_at: string
   ordering_uncertain: boolean
   observation: {
+    id?: number
     event: {
       repository: { id: number; full_name: string }
       check_run: {
@@ -189,6 +190,29 @@ export interface CheckRunState {
       }
     }
   }
+}
+
+/** A retained GitHub API snapshot, never webhook history or runner activity. */
+export interface ExternalCheckVerification {
+  repository_id: number
+  check_run_id: number
+  app_id: number
+  head_sha: string
+  first_observation_id: number
+  observation_id: number
+  observation_revision: number
+  last_received_at: string
+  verified_at: string
+  status: string
+  conclusion: string
+  started_at: string | null
+  completed_at: string | null
+}
+
+export interface ExternalCheckVerificationResponse {
+  enabled: boolean
+  verification: ExternalCheckVerification | null
+  recheck_due_at?: string
 }
 
 export interface CheckRunStatesResponse {

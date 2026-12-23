@@ -35,6 +35,7 @@ type runReconciliationStore interface {
 // RunReconciler repairs missing terminal workflow events without changing
 // webhook-only installations or treating elapsed time as a conclusion.
 type RunReconciler struct {
+	external   *externalCheckReconciler
 	jobStore   jobReconciliationStore
 	jobCursor  int64
 	jobUpperID int64
@@ -250,13 +251,17 @@ func (e *reconciliationHTTPError) Error() string {
 // fetchReconciliation shares the same bounded HTTPS client and rate-limit
 // backoff between run and job lookups.
 func (r *RunReconciler) fetchReconciliation(ctx context.Context, endpoint string) ([]byte, error) {
+	return r.fetchReconciliationWithClient(ctx, r.client, endpoint)
+}
+
+func (r *RunReconciler) fetchReconciliationWithClient(ctx context.Context, client *http.Client, endpoint string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+r.token)
 	req.Header.Set("Accept", "application/vnd.github+json")
-	resp, err := r.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
