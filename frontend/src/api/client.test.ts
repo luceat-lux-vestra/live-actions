@@ -27,6 +27,15 @@ describe('CSRF refresh coordination', () => {
     vi.unstubAllGlobals()
   })
 
+  it('only reads the local verification snapshot using the selected identity', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ enabled: false, verification: null }) })
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(client.getExternalCheckVerification(12, 41)).resolves.toEqual({ enabled: false, verification: null })
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith('/api/external-checks/12/41/verification', expect.objectContaining({ credentials: 'same-origin' }))
+    await expect(client.getExternalCheckVerification(12, Number.MAX_SAFE_INTEGER + 1)).rejects.toThrow('Invalid check identity')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
   it('cancels an in-flight CSRF refresh when its only waiter leaves', async () => {
     const controller = new AbortController()
     const fetchMock = vi.fn()

@@ -53,6 +53,13 @@ type DatabaseInterface interface {
 
 	// GetCheckRunState returns the strongest observed state, not an authoritative live status.
 	GetCheckRunState(ctx context.Context, repositoryID, checkRunID int64) (models.CheckRunState, error)
+	// Optional external verification is separate from raw observations.
+	ExternalCheckVerificationUpperID(ctx context.Context) (int64, error)
+	ListExternalCheckVerificationCandidates(ctx context.Context, cutoff, reverifyBefore time.Time, afterID, throughID int64, limit int, excludeNative bool) ([]ExternalCheckVerificationCandidate, error)
+	StoreExternalCheckVerification(ctx context.Context, candidate ExternalCheckVerificationCandidate, verification models.ExternalCheckVerification) (bool, error)
+	// GetExternalCheckVerification returns a separate API snapshot, if its
+	// source revision still matches the retained webhook observations.
+	GetExternalCheckVerification(ctx context.Context, repositoryID, checkRunID int64) (models.ExternalCheckVerification, error)
 
 	// ListCheckRunStates returns a filtered page of representative observations.
 	ListCheckRunStates(ctx context.Context, filter models.CheckRunFilter) ([]models.CheckRunState, error)

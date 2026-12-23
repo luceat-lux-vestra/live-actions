@@ -8,6 +8,7 @@ import type {
   Period,
   CheckRunOptions,
   CheckRunStatesResponse,
+  ExternalCheckVerificationResponse,
   CheckRunQuery,
   CommitStatusQuery,
   CommitStatusStatesResponse,
@@ -244,6 +245,14 @@ export function getCheckRunStates(query: CheckRunQuery, signal?: AbortSignal): P
     limit: '25',
   })
   return fetchJson('/api/external-checks?' + params.toString(), signal)
+}
+
+/** Reads the local retained API snapshot. It never requests a provider review. */
+export async function getExternalCheckVerification(repositoryId: number, checkRunId: number, signal?: AbortSignal): Promise<ExternalCheckVerificationResponse> {
+  if (!Number.isSafeInteger(repositoryId) || !Number.isSafeInteger(checkRunId) || repositoryId <= 0 || checkRunId <= 0) {
+    throw new Error('Invalid check identity.')
+  }
+  return fetchJson(`/api/external-checks/${repositoryId}/${checkRunId}/verification`, signal)
 }
 
 export function getCommitStatusStates(query: CommitStatusQuery, signal?: AbortSignal): Promise<CommitStatusStatesResponse> {

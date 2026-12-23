@@ -52,7 +52,7 @@ func scanCheckState(row checkStateScanner) (models.CheckRunState, error) {
 	var receivedAt, lastReceivedAt int64
 	var snapshot string
 	err := row.Scan(&state.Observation.ID, &state.Observation.DeliveryID, &receivedAt, &snapshot,
-		&lastReceivedAt, &state.OrderingUncertain, &state.FirstObservationID)
+		&lastReceivedAt, &state.OrderingUncertain, &state.FirstObservationID, &state.ObservationRevision)
 	if err != nil {
 		return models.CheckRunState{}, err
 	}
@@ -83,7 +83,7 @@ func (db *DBWrapper) GetCheckRunState(ctx context.Context, repositoryID, checkRu
 		SELECT chosen.id, chosen.delivery_id, chosen.received_at_ms, chosen.snapshot,
 			(SELECT MAX(received_at_ms) FROM evidence),
 			(`+checkUncertaintyQuery+`),
-			(SELECT MIN(id) FROM evidence)
+			(SELECT MIN(id) FROM evidence), (SELECT MAX(id) FROM evidence)
 		FROM chosen`, repositoryID, checkRunID))
 }
 
@@ -141,7 +141,9 @@ func (db *DBWrapper) ListCheckRunStates(ctx context.Context, filter models.Check
 		SELECT chosen.id, chosen.delivery_id, chosen.received_at_ms, chosen.snapshot,
 			(SELECT MAX(received_at_ms) FROM check_run_observations other
 				WHERE other.repository_id = chosen.repository_id AND other.check_run_id = chosen.check_run_id),
-			(`+checkUncertaintyQuery+`), chosen.first_id
+			(`+checkUncertaintyQuery+`), chosen.first_id,
+			(SELECT MAX(id) FROM check_run_observations other
+				WHERE other.repository_id = chosen.repository_id AND other.check_run_id = chosen.check_run_id)
 		FROM page chosen ORDER BY chosen.first_id DESC`,
 		args...)
 	if err != nil {

@@ -192,6 +192,29 @@ func (m *MockDatabase) GetCheckRunState(ctx context.Context, repositoryID, check
 	return args.Get(0).(models.CheckRunState), args.Error(1)
 }
 
+func (m *MockDatabase) ExternalCheckVerificationUpperID(ctx context.Context) (int64, error) {
+	args := m.Called(ctx)
+	id, _ := args.Get(0).(int64)
+	return id, args.Error(1)
+}
+
+func (m *MockDatabase) ListExternalCheckVerificationCandidates(ctx context.Context, cutoff, reverifyBefore time.Time, afterID, throughID int64, limit int, excludeNative bool) ([]ExternalCheckVerificationCandidate, error) {
+	args := m.Called(ctx, cutoff, reverifyBefore, afterID, throughID, limit, excludeNative)
+	candidates, _ := args.Get(0).([]ExternalCheckVerificationCandidate)
+	return candidates, args.Error(1)
+}
+
+func (m *MockDatabase) StoreExternalCheckVerification(ctx context.Context, candidate ExternalCheckVerificationCandidate, verification models.ExternalCheckVerification) (bool, error) {
+	args := m.Called(ctx, candidate, verification)
+	return args.Bool(0), args.Error(1)
+}
+
+func (m *MockDatabase) GetExternalCheckVerification(ctx context.Context, repositoryID, checkRunID int64) (models.ExternalCheckVerification, error) {
+	args := m.Called(ctx, repositoryID, checkRunID)
+	verification, _ := args.Get(0).(models.ExternalCheckVerification)
+	return verification, args.Error(1)
+}
+
 // ListCheckRunStates returns the configured representative observation page.
 func (m *MockDatabase) ListCheckRunStates(ctx context.Context, filter models.CheckRunFilter) ([]models.CheckRunState, error) {
 	args := m.Called(ctx, filter)

@@ -37,6 +37,7 @@ func (r *RunReconciler) sweepAll(ctx context.Context) {
 		r.sweepJobs(ctx)
 	}
 	r.jobFirst = !r.jobFirst
+	r.sweepExternalChecks(ctx)
 }
 
 // Browser links identify the repository, but legacy links do not always

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
@@ -34,6 +35,38 @@ func (h *APIHandler) GetCheckRunState() gin.HandlerFunc {
 			return
 		}
 		c.JSON(http.StatusOK, state)
+	}
+}
+
+// GetExternalCheckVerification returns the independently verified GitHub API
+// snapshot, never a synchronous provider query or a native execution count.
+// Missing, stale-revision, or disabled verification remains null.
+func (h *APIHandler) GetExternalCheckVerification() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		repositoryID, repoErr := strconv.ParseInt(c.Param("repository_id"), 10, 64)
+		checkRunID, checkErr := strconv.ParseInt(c.Param("check_run_id"), 10, 64)
+		if repoErr != nil || checkErr != nil || repositoryID <= 0 || checkRunID <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid check identity"})
+			return
+		}
+		if h.config == nil || !h.config.Vars.ExternalCheckReconciliationEnabled {
+			c.JSON(http.StatusOK, gin.H{"enabled": false, "verification": nil})
+			return
+		}
+		verification, err := h.db.GetExternalCheckVerification(c.Request.Context(), repositoryID, checkRunID)
+		if errors.Is(err, sql.ErrNoRows) {
+			c.JSON(http.StatusOK, gin.H{"enabled": true, "verification": nil})
+			return
+		}
+		if err != nil {
+			logger.Logger.Error("Failed to retrieve external verification", zap.Error(err))
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve external verification"})
+			return
+		}
+		// A recheck is merely eligible at this timestamp, not guaranteed
+		// or proof of provider execution between reads.
+		recheckAfter := time.Duration(max(h.config.Vars.RunReconciliationIntervalMinutes, h.config.Vars.RunReconciliationMinAgeMinutes)) * time.Minute
+		c.JSON(http.StatusOK, gin.H{"enabled": true, "verification": verification, "recheck_due_at": verification.VerifiedAt.Add(recheckAfter)})
 	}
 }
 

@@ -1,4 +1,7 @@
 import { useCallback, useState } from 'react'
+import type { ReactNode } from 'react'
+import { ExternalCheckVerification } from './ExternalCheckVerification'
+import type { CheckVerificationTarget } from './ExternalCheckVerification'
 import { CommitStatusOverview } from './ExternalEvidenceOverview'
 import { ExternalActivityChart } from './ExternalActivityChart'
 import { ReviewActivityPanel } from './ReviewActivityPanel'
@@ -26,7 +29,7 @@ function safeCheckURL(value: string | null): string | undefined {
   } catch { /* Invalid or relative links are not rendered. */ }
 }
 
-function CheckRow({ state }: { state: CheckRunState }) {
+function CheckRow({ state, verification }: { state: CheckRunState; verification: ReactNode }) {
   const { repository, check_run: run } = state.observation.event
   const link = safeCheckURL(run.details_url) ?? safeCheckURL(run.html_url)
   const provider = run.app?.name || run.app?.slug || (run.app?.id ? 'App #' + run.app.id : 'Unidentified provider')
@@ -54,6 +57,7 @@ function CheckRow({ state }: { state: CheckRunState }) {
         {run.completed_at ? new Date(run.completed_at).toLocaleString() : '—'}
       </td>
       <td className="px-3 py-3 text-xs text-gray-400">{new Date(state.last_received_at).toLocaleString()}</td>
+      <td className="px-3 py-3">{verification}</td>
     </tr>
   )
 }
@@ -87,6 +91,7 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
   const [appId, setAppId] = useState('0')
   const [status, setStatus] = useState('')
   const [includeNative, setIncludeNative] = useState(false)
+  const [selectedVerification, setSelectedVerification] = useState<string | null>(null)
   const [statusInput, setStatusInput] = useState('')
   const statusTooLong = exceedsCharacterLimit(statusInput, nativeStateCharacterLimit)
   const [cursors, setCursors] = useState(['0'])
@@ -101,6 +106,14 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
   const beforeId = cursors[cursors.length - 1]
   const key = JSON.stringify([repositoryId, appId, status, beforeId, includeNative])
   const current = result?.key === key ? result : null
+
+  function verificationControl(source: 'preview' | 'history', target: CheckVerificationTarget) {
+    const identity = `${source}:${target.repositoryId}:${target.checkRunId}`
+    const panelId = `external-verification-${source}-${target.repositoryId}-${target.checkRunId}`
+    return <ExternalCheckVerification target={target} expanded={selectedVerification === identity} panelId={panelId}
+      onToggle={() => setSelectedVerification((previous) => previous === identity ? null : identity)}
+      ready={ready} refreshSignal={refreshSignal} connected={connected} />
+  }
 
   // The full-scope aggregate is independent of history pagination and native
   // status filtering. Keep its own request generation and retry lifecycle.
@@ -146,20 +159,23 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
     <section className="space-y-4">
       <p className="text-sm text-gray-400">
         Observed GitHub checks from any provider. Recognized native Actions checks are excluded by default on github.com; unclassified checks remain visible. These observations do not contribute to runner metrics.
-        Status reflects webhook evidence, not a verified live provider state.
+        Status reflects webhook evidence, not a verified live provider state. View an optional API snapshot for an individual nonterminal check; it never changes these observed counts.
       </p>
       <form className="flex flex-wrap items-end gap-3" onSubmit={(e) => {
         e.preventDefault()
         if (statusTooLong) return
         setStatus(statusInput.trim())
+        setSelectedVerification(null)
         setCursors(['0'])
       }}>
         <FilterSelect label="Repository" value={repositoryId} options={options.repositories} onChange={(value) => {
           setRepositoryId(value)
+          setSelectedVerification(null)
           setCursors(['0'])
         }} />
         <FilterSelect label="Provider" value={appId} options={options.providers} onChange={(value) => {
           setAppId(value)
+          setSelectedVerification(null)
           setCursors(['0'])
         }} />
         <label className="flex flex-col gap-1 text-xs text-gray-400">
@@ -170,11 +186,11 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
         {statusTooLong && <p role="alert" className="text-xs text-amber-400">Native status must contain at most {nativeStateCharacterLimit} characters.</p>}
         <label className="flex items-center gap-2 text-sm text-gray-400">
           <input type="checkbox" checked={includeNative} onChange={(e) => {
-            setIncludeNative(e.target.checked); setCursors(['0'])
+            setIncludeNative(e.target.checked); setSelectedVerification(null); setCursors(['0'])
           }} /> Include native Actions
         </label>
         <button type="button" className={buttonClass} onClick={() => {
-          setRepositoryId('0'); setAppId('0'); setStatus(''); setStatusInput(''); setIncludeNative(false); setCursors(['0'])
+          setRepositoryId('0'); setAppId('0'); setStatus(''); setStatusInput(''); setIncludeNative(false); setSelectedVerification(null); setCursors(['0'])
         }}>Clear filters</button>
       </form>
       <section aria-label="Check overview" className="space-y-2">
@@ -204,7 +220,7 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
         {currentSummary.data.active.length === 0 ? <p className="rounded-lg border border-gray-800 p-4 text-sm text-gray-400">No observed nonterminal checks.</p> :
           <div className="overflow-x-auto rounded-lg border border-gray-800">
             <table className="w-full text-left text-sm text-gray-200">
-              <thead className="bg-gray-900 text-xs text-gray-400"><tr>{['Check / Repository', 'Provider', 'Category', 'Native state', 'Started', 'Observation received'].map((label) => <th key={label} scope="col" className="px-3 py-3">{label}</th>)}</tr></thead>
+              <thead className="bg-gray-900 text-xs text-gray-400"><tr>{['Check / Repository', 'Provider', 'Category', 'Native state', 'Started', 'Observation received', 'API verification'].map((label) => <th key={label} scope="col" className="px-3 py-3">{label}</th>)}</tr></thead>
               <tbody>{currentSummary.data.active.map((check) => <tr key={check.repository_id + ':' + check.check_run_id} className="border-t border-gray-800">
                 <td className="px-3 py-3">{check.name}<div className="text-xs text-gray-500">{check.repository}</div></td>
                 <td className="px-3 py-3">{check.provider}</td>
@@ -212,6 +228,10 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
                 <td className="px-3 py-3">{check.native_status.replace(/_/g, ' ')}</td>
                 <td className="px-3 py-3 text-xs text-gray-400">{check.started_at ? new Date(check.started_at).toLocaleString() : 'Unknown'}</td>
                 <td className="px-3 py-3 text-xs text-gray-400">{new Date(check.observed_at).toLocaleString()}</td>
+                <td className="px-3 py-3">{verificationControl('preview', {
+                  repositoryId: check.repository_id, checkRunId: check.check_run_id, name: check.name, lastReceivedAt: check.last_received_at,
+                  observationId: check.observation_id, observationRevision: check.observation_revision,
+                })}</td>
               </tr>)}</tbody>
             </table>
           </div>}
@@ -234,20 +254,28 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
             <div className="overflow-x-auto rounded-lg border border-gray-800">
               <table className="w-full text-left text-sm text-gray-200">
                 <thead className="bg-gray-900 text-xs text-gray-400">
-                  <tr>{['Check / Repository', 'Provider', 'Observed state', 'Started', 'Completed', 'Last received'].map((label) => <th key={label} scope="col" className="px-3 py-3">{label}</th>)}</tr>
+                  <tr>{['Check / Repository', 'Provider', 'Observed state', 'Started', 'Completed', 'Last received', 'API verification'].map((label) => <th key={label} scope="col" className="px-3 py-3">{label}</th>)}</tr>
                 </thead>
-                <tbody>{current.data.checks.map((state) => <CheckRow key={state.first_observation_id} state={state} />)}</tbody>
+                <tbody>{current.data.checks.map((state) => {
+                  const { repository, check_run: check } = state.observation.event
+                  return <CheckRow key={state.first_observation_id} state={state} verification={check.status === 'completed'
+                    ? <span className="text-xs text-gray-400">Observed completion</span>
+                    : verificationControl('history', {
+                      repositoryId: repository.id, checkRunId: check.id, name: check.name, lastReceivedAt: state.last_received_at,
+                      observationId: state.observation.id, observationRevision: state.observation_revision, appId: check.app?.id, headSha: check.head_sha,
+                    })} />
+                })}</tbody>
               </table>
             </div>
           )}
         </>
       )}
       <div className="flex items-center justify-end gap-3 text-sm text-gray-400">
-        <button type="button" className={buttonClass} disabled={cursors.length === 1} onClick={() => setCursors((previous) => previous.slice(0, -1))}>Previous</button>
+        <button type="button" className={buttonClass} disabled={cursors.length === 1} onClick={() => { setSelectedVerification(null); setCursors((previous) => previous.slice(0, -1)) }}>Previous</button>
         <span>Page {cursors.length}</span>
         <button type="button" className={buttonClass} disabled={!current?.data?.next_before_id} onClick={() => {
           const next = current?.data?.next_before_id
-          if (next) setCursors((previous) => [...previous, String(next)])
+          if (next) { setSelectedVerification(null); setCursors((previous) => [...previous, String(next)]) }
         }}>Next</button>
       </div>
     </section>
