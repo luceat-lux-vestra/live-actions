@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - main
+      - deploy/combined-upstream-fixes
 
 jobs:
   linter:
@@ -31,9 +32,14 @@ jobs:
         run: |
           golangci-lint run ./... --timeout=5m
 
-      - name: Run gofmt
+      - name: Check gofmt
         run: |
-          gofmt -s -w .
+          set -eu
+          unformatted="$(gofmt -s -l .)"
+          if [ -n "$unformatted" ]; then
+            printf 'Files requiring gofmt -s:\n%s\n' "$unformatted" >&2
+            exit 1
+          fi
 
       - name: Run go vet
         run: |

@@ -41,8 +41,8 @@ func TestExternalReviewRulesReplaceBundledRules(t *testing.T) {
 		payload, err := json.Marshal(map[string]any{
 			"action": "created", "sender": user,
 			"repository": map[string]any{"id": 1, "full_name": "owner/repo"},
-			"issue": map[string]any{"number": 2, "pull_request": map[string]any{}},
-			"comment": map[string]any{"id": 3, "user": user, "body": tc.body, "created_at": "2026-12-12T00:00:00Z"},
+			"issue":      map[string]any{"number": 2, "pull_request": map[string]any{}},
+			"comment":    map[string]any{"id": 3, "user": user, "body": tc.body, "created_at": "2026-12-12T00:00:00Z"},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -85,9 +85,9 @@ func TestSubmittedBotReviewsUseRegistryOrActor(t *testing.T) {
 		user := map[string]string{"login": tc.actor, "type": "Bot"}
 		data, err := json.Marshal(map[string]any{
 			"action": "submitted", "sender": user,
-			"repository": map[string]any{"id": 1, "full_name": "owner/repo"},
+			"repository":   map[string]any{"id": 1, "full_name": "owner/repo"},
 			"pull_request": map[string]any{"number": 2},
-			"review": map[string]any{"id": 3, "user": user, "body": "", "submitted_at": "2026-12-12T00:00:00Z"},
+			"review":       map[string]any{"id": 3, "user": user, "body": "", "submitted_at": "2026-12-12T00:00:00Z"},
 		})
 		if err != nil {
 			t.Fatal(err)
