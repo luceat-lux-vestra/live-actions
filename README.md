@@ -176,8 +176,11 @@ broaden existing permissions without operator review.
 
 The same worker checks aged nonterminal, unambiguous external observations
 after the native run/job sweeps, sharing API origin validation and rate-limit
-backoff. Each external sweep dispatches at most ten HTTP round trips,
-including allowed same-origin redirects. A positive response must match the
+backoff. Each external sweep allows at most ten delegated HTTP transport
+dispatches, including allowed same-origin redirects. The budget counts calls
+to the underlying `http.RoundTripper`, not individual wire attempts: Go may
+transparently retry a refused HTTP/2 stream or a graceful connection shutdown
+within the original request timeout. A positive response must match the
 repository ID, check ID, app ID, commit SHA and canonical API link. A renamed
 or transferred repository is verified only when GitHub's response matches its
 stored stable ID; the check lookup then uses the validated current name.

@@ -41,8 +41,11 @@ func (r *RunReconciler) EnableExternalCheckVerification(store externalCheckRecon
 	return nil
 }
 
-// cappedExternalCheckTransport bounds RoundTrip dispatches, including those
-// caused by accepted same-origin redirects. It makes no retries itself.
+// cappedExternalCheckTransport bounds calls to the underlying RoundTripper,
+// including dispatches caused by accepted same-origin redirects. It makes no
+// retries itself. Transparent retries within the underlying transport (for
+// example HTTP/2 refused streams) are not separately counted; the HTTP client
+// request timeout still applies.
 type cappedExternalCheckTransport struct {
 	next      http.RoundTripper
 	remaining int
@@ -98,9 +101,9 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 	client := *r.client
 	transport := client.Transport
 	if transport == nil {
-		// A fresh connection avoids the default transport's automatic network
-		// retry of idempotent requests on reused, stale connections. No changes
-		// are made to the shared native client.
+		// Fresh connections avoid automatic retries on reused, stale HTTP/1
+		// connections; this does not disable transparent HTTP/2 retries.
+		// No changes are made to the shared native client.
 		if base, ok := http.DefaultTransport.(*http.Transport); ok {
 			isolated := base.Clone()
 			isolated.DisableKeepAlives = true
