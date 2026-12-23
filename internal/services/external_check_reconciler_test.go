@@ -54,6 +54,7 @@ func externalCheckCandidateFixtures(n int) []database.ExternalCheckVerificationC
 		state := externalCheckStateFixture()
 		state.FirstObservationID = int64(i * 3)
 		state.Observation.ID = int64(i*3 + 1)
+		state.ObservationRevision = int64(i*3 + 2)
 		state.Observation.Event.CheckRun.ID = int64(i + 40)
 		candidates = append(candidates, database.ExternalCheckVerificationCandidate{State: state, Revision: int64(i*3 + 2)})
 	}
@@ -143,6 +144,7 @@ func TestExternalCheckSweepSharesRateLimitAndCoolsOnlyFailedRevision(t *testing.
 					t.Fatal("permission failure incorrectly caused shared backoff")
 				}
 				store.candidates[0].Revision++
+				store.candidates[0].State.ObservationRevision++
 				r.sweepExternalChecks(context.Background())
 				if calls != 2 {
 					t.Fatal("new observation revision did not invalidate failed lookup cooldown")

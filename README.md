@@ -178,9 +178,14 @@ The same worker checks aged nonterminal, unambiguous external observations
 after the native run/job sweeps, sharing API origin validation and rate-limit
 backoff. Each external sweep dispatches at most ten HTTP round trips,
 including allowed same-origin redirects. A positive response must match the
-repository ID, check ID, app ID, commit SHA and canonical API link. Failed or
-inaccessible lookups do not invent a result; their unchanged observation
-revision cools down for one hour. Fresh verified snapshots are eligible for rechecking after
+repository ID, check ID, app ID, commit SHA and canonical API link. A renamed
+or transferred repository is verified only when GitHub's response matches its
+stored stable ID; the check lookup then uses the validated current name.
+Failed or inaccessible lookups do not invent a result. Non-rate-limited failures use a
+bounded (1,024 entries), process-local one-hour cooldown for the unchanged
+observation revision; restarting the service clears it. Diagnostic logs
+identify the lookup stage, safe reason and HTTP status without raw transport
+messages. Fresh verified snapshots are eligible for rechecking after
 the longer of the reconciliation interval and minimum age. An intervening
 webhook observation invalidates the prior verification, even at the same
 receipt millisecond.
@@ -189,10 +194,15 @@ Verified snapshots are retained in a separate SQLite table, expiring with
 their observed identity. The protected read-only API
 `GET /api/external-checks/:repository_id/:check_run_id/verification`
 returns the snapshot, its verification timestamp and the next recheck
-eligibility time, or null when disabled or unverified. It never makes a GitHub request on behalf of the caller. The dashboard offers a one-row API snapshot inspector in the nonterminal preview
+eligibility time, or null when disabled or unverified. It never makes a
+GitHub request on behalf of the caller. The dashboard offers a one-row API
+snapshot inspector in the nonterminal preview
 and observed check table. It retains the separate observed state, status and
-verification provenance, and labels recheck-due snapshots as stale. Webhook history, observed check counters, historical
-samples, native run/job metrics, commit statuses and review evidence are
+verification provenance, and labels recheck-due snapshots as stale. Both preview
+and history rows require exact representative observation ID, monotonic revision
+and final receipt-time provenance before displaying a matching API snapshot.
+Webhook history, observed check counters, historical samples, native run/job
+metrics, commit statuses and review evidence are
 unchanged. A verification timestamp is not a provider heartbeat.
 
 ## Review activity

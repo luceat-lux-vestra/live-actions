@@ -76,7 +76,8 @@ func (db *DBWrapper) ListExternalCheckVerificationCandidates(ctx context.Context
 	var candidates []ExternalCheckVerificationCandidate
 	for rows.Next() {
 		var candidate ExternalCheckVerificationCandidate
-		candidate.State, err = scanCheckState(rows, &candidate.Revision)
+		candidate.State, err = scanCheckState(rows)
+		candidate.Revision = candidate.State.ObservationRevision
 		if err != nil {
 			return nil, err
 		}
@@ -94,7 +95,7 @@ func (db *DBWrapper) StoreExternalCheckVerification(ctx context.Context, candida
 	}
 	state := candidate.State
 	event := state.Observation.Event
-	if candidate.Revision < state.Observation.ID || state.FirstObservationID <= 0 || state.Observation.ID <= 0 ||
+	if candidate.Revision != state.ObservationRevision || candidate.Revision < state.Observation.ID || state.FirstObservationID <= 0 || state.Observation.ID <= 0 ||
 		state.OrderingUncertain || event.CheckRun.Status == "completed" ||
 		!models.ValidExternalCheckVerificationStatus(event.CheckRun.Status) || event.Repository.ID <= 0 || event.CheckRun.ID <= 0 || event.CheckRun.App == nil || event.CheckRun.App.ID <= 0 ||
 		verification.RepositoryID != event.Repository.ID || verification.CheckRunID != event.CheckRun.ID ||

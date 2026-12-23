@@ -10,15 +10,18 @@ import (
 // ExternalActiveCheck is a bounded preview of a nonterminal observed identity.
 // Category is derived by the same query as the counters.
 type ExternalActiveCheck struct {
-	RepositoryID int64      `json:"repository_id"`
-	CheckRunID   int64      `json:"check_run_id"`
-	Repository   string     `json:"repository"`
-	Name         string     `json:"name"`
-	Provider     string     `json:"provider"`
-	NativeStatus string     `json:"native_status"`
-	Category     string     `json:"category"`
-	StartedAt    *time.Time `json:"started_at"`
-	ObservedAt   time.Time  `json:"observed_at"`
+	RepositoryID        int64      `json:"repository_id"`
+	CheckRunID          int64      `json:"check_run_id"`
+	Repository          string     `json:"repository"`
+	Name                string     `json:"name"`
+	Provider            string     `json:"provider"`
+	NativeStatus        string     `json:"native_status"`
+	Category            string     `json:"category"`
+	StartedAt           *time.Time `json:"started_at"`
+	ObservedAt          time.Time  `json:"observed_at"`
+	LastReceivedAt      time.Time  `json:"last_received_at"`
+	ObservationID       int64      `json:"observation_id"`
+	ObservationRevision int64      `json:"observation_revision"`
 }
 
 const externalActivePreviewLimit = 25
@@ -116,10 +119,16 @@ func (db *DBWrapper) queryExternalCheckSummary(ctx context.Context, repositoryID
 						THEN 'App #' || json_extract(snapshot, '$.check_run.app.id') END, 'Unidentified provider'),
 				'native_status', native_status, 'category', category,
 				'started_at', json_extract(snapshot, '$.check_run.started_at'),
-				'observed_at', strftime('%Y-%m-%dT%H:%M:%fZ', received_at_ms / 1000.0, 'unixepoch')
+				'observed_at', strftime('%Y-%m-%dT%H:%M:%fZ', received_at_ms / 1000.0, 'unixepoch'),
+				'observation_id', id,
+				'observation_revision', (SELECT MAX(other.id) FROM check_run_observations other
+					WHERE other.repository_id = active.repository_id AND other.check_run_id = active.check_run_id),
+				'last_received_at', strftime('%Y-%m-%dT%H:%M:%fZ',
+					(SELECT MAX(other.received_at_ms) FROM check_run_observations other
+						WHERE other.repository_id = active.repository_id AND other.check_run_id = active.check_run_id) / 1000.0, 'unixepoch')
 			)) FROM (SELECT * FROM classified WHERE category <> 'completed'
 				ORDER BY CASE category WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
-					received_at_ms DESC, repository_id, check_run_id LIMIT ?))
+					received_at_ms DESC, repository_id, check_run_id LIMIT ?) active)
 		FROM classified`, repositoryID, repositoryID, excludeNative, appID, appID,
 		cutoff.UnixMilli(), cutoff.UTC().Format(nativeTimeLayout), cutoff.UnixMilli(), externalActivePreviewLimit).Scan(
 		&summary.Running, &summary.Pending, &summary.Stale, &summary.Unknown, &summary.Completed, &activeJSON)

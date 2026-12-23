@@ -6,11 +6,14 @@ import "time"
 // It is not a live query of the provider. LastReceivedAt is a receipt time,
 // not a provider heartbeat; OrderingUncertain flags competing observations
 // whose lifecycle order cannot be established from native timestamps.
+// ObservationRevision is the maximum retained observation ID, independent
+// from the representative observation ID and receipt-time ordering.
 type CheckRunState struct {
-	FirstObservationID int64               `json:"first_observation_id"`
-	Observation        CheckRunObservation `json:"observation"`
-	LastReceivedAt     time.Time           `json:"last_received_at"`
-	OrderingUncertain  bool                `json:"ordering_uncertain"`
+	ObservationRevision int64               `json:"observation_revision"`
+	FirstObservationID  int64               `json:"first_observation_id"`
+	Observation         CheckRunObservation `json:"observation"`
+	LastReceivedAt      time.Time           `json:"last_received_at"`
+	OrderingUncertain   bool                `json:"ordering_uncertain"`
 }
 
 // CheckRunFilter filters representative observations by stable repository

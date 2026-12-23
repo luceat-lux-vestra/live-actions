@@ -9,7 +9,7 @@ vi.mock('../api/client', () => ({ getExternalCheckVerification }))
 
 const target: CheckVerificationTarget = {
   repositoryId: 12, checkRunId: 41, name: 'Quality Gate',
-  observedAt: '2026-12-11T12:01:00Z', observationId: 3, appId: 88,
+  lastReceivedAt: '2026-12-11T12:01:00Z', observationId: 3, observationRevision: 4, appId: 88,
   headSha: '0123456789012345678901234567890123456789',
 }
 
@@ -21,8 +21,8 @@ function response(stale = false, selected = target): ExternalCheckVerificationRe
     recheck_due_at: new Date(Date.parse(verifiedAt) + 3_600_000).toISOString(),
     verification: {
       repository_id: selected.repositoryId, check_run_id: selected.checkRunId, app_id: 88,
-      head_sha: target.headSha!, first_observation_id: 1, observation_id: 3, observation_revision: 4,
-      last_received_at: selected.observedAt, verified_at: verifiedAt, status: 'completed', conclusion: 'failure',
+      head_sha: target.headSha!, first_observation_id: 1, observation_id: selected.observationId, observation_revision: selected.observationRevision,
+      last_received_at: selected.lastReceivedAt, verified_at: verifiedAt, status: 'completed', conclusion: 'failure',
       started_at: null, completed_at: '2026-12-11T12:02:00Z',
     },
   }
@@ -90,6 +90,24 @@ describe('External check API snapshot inspector', () => {
     expect(screen.queryByText('Verified snapshot')).not.toBeInTheDocument()
   })
 
+  it('refuses newer receipt, representative ID, and same-millisecond source revision mismatches', async () => {
+    const original = response()
+    getExternalCheckVerification
+      .mockResolvedValueOnce({ ...original, verification: { ...original.verification!, observation_id: 4 } })
+      .mockResolvedValueOnce({ ...original, verification: { ...original.verification!, observation_revision: 5 } })
+      .mockResolvedValueOnce({ ...original, verification: { ...original.verification!, last_received_at: '2026-12-11T12:02:00Z' } })
+      .mockResolvedValueOnce(original)
+    render(<ExternalCheckVerification {...props} expanded />)
+    expect(await screen.findByText('No matching verification for the displayed observation.')).toBeInTheDocument()
+    for (let call = 2; call <= 3; call++) {
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh snapshot' }))
+      await waitFor(() => expect(getExternalCheckVerification).toHaveBeenCalledTimes(call))
+      expect(screen.queryByText('Verified snapshot')).not.toBeInTheDocument()
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh snapshot' }))
+    expect(await screen.findByText('Verified snapshot')).toBeInTheDocument()
+  })
+
   it('aborts an old row lookup and never publishes its late result', async () => {
     let resolve!: (result: ExternalCheckVerificationResponse) => void
     getExternalCheckVerification.mockReturnValueOnce(new Promise<ExternalCheckVerificationResponse>((res) => { resolve = res }))
@@ -101,6 +119,23 @@ describe('External check API snapshot inspector', () => {
     await waitFor(() => expect(getExternalCheckVerification).toHaveBeenCalledTimes(1))
     const oldSignal = getExternalCheckVerification.mock.calls[0][2] as AbortSignal
     rerender(<ExternalCheckVerification {...props} target={next} panelId="verification-42" expanded />)
+    expect(await screen.findByText('success')).toBeInTheDocument()
+    expect(oldSignal.aborted).toBe(true)
+    await act(async () => resolve(response()))
+    expect(screen.queryByText('failure')).not.toBeInTheDocument()
+  })
+
+  it('aborts the previous revision even when its row identity and receipt timestamp stay the same', async () => {
+    let resolve!: (result: ExternalCheckVerificationResponse) => void
+    getExternalCheckVerification.mockReturnValueOnce(new Promise<ExternalCheckVerificationResponse>((res) => { resolve = res }))
+    const next = { ...target, observationRevision: target.observationRevision + 1 }
+    const nextResponse = response(false, next)
+    nextResponse.verification!.conclusion = 'success'
+    getExternalCheckVerification.mockResolvedValueOnce(nextResponse)
+    const { rerender } = render(<ExternalCheckVerification {...props} expanded />)
+    await waitFor(() => expect(getExternalCheckVerification).toHaveBeenCalledTimes(1))
+    const oldSignal = getExternalCheckVerification.mock.calls[0][2] as AbortSignal
+    rerender(<ExternalCheckVerification {...props} target={next} expanded />)
     expect(await screen.findByText('success')).toBeInTheDocument()
     expect(oldSignal.aborted).toBe(true)
     await act(async () => resolve(response()))

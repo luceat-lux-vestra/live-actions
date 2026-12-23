@@ -15,10 +15,10 @@ vi.mock('./ExternalActivityChart', () => ({ ExternalActivityChart: () => null })
 vi.mock('../api/client', () => ({ getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary, getExternalCheckVerification }))
 
 const state: CheckRunState = {
-  first_observation_id: 1,
+  first_observation_id: 1, observation_revision: 3,
   last_received_at: '2026-12-11T12:01:00Z',
   ordering_uncertain: true,
-  observation: { event: {
+  observation: { id: 2, event: {
     repository: { id: 12, full_name: 'owner/repo' },
     check_run: {
       id: 41, name: 'Quality Gate', head_sha: '0123456789', status: 'completed',
@@ -124,7 +124,7 @@ describe('ExternalChecks', () => {
       running: 1, pending: 0, stale: 0, unknown: 0, completed: 100,
       active: [{ repository_id: 12, check_run_id: 91, repository: 'owner/repo', name: 'External CI build',
         provider: 'Custom App', native_status: 'in_progress', category: 'running',
-        started_at: '2026-12-11T12:00:00Z', observed_at: '2026-12-11T12:01:00Z' }],
+        started_at: '2026-12-11T12:00:00Z', observed_at: '2026-12-11T12:01:00Z', last_received_at: '2026-12-11T12:01:00Z', observation_id: 1, observation_revision: 2 }],
     })
     render(<ExternalChecks ready refreshSignal={0} connected />)
     expect(await screen.findByText('External CI build')).toBeInTheDocument()
@@ -135,17 +135,17 @@ describe('ExternalChecks', () => {
     const active = {
       repository_id: 12, check_run_id: 91, repository: 'owner/repo', name: 'Stale review',
       provider: 'Custom App', native_status: 'queued', category: 'stale',
-      started_at: null, observed_at: '2026-12-11T12:01:00Z',
+      started_at: null, observed_at: '2026-12-11T12:01:00Z', last_received_at: '2026-12-11T12:01:00Z', observation_id: 1, observation_revision: 2,
     }
     getExternalCheckSummary.mockResolvedValue({
       running: 0, pending: 0, stale: 2, unknown: 0, completed: 120,
-      active: [active, { ...active, check_run_id: 92, name: 'Other review' }],
+      active: [active, { ...active, check_run_id: 92, name: 'Other review', observation_id: 3, observation_revision: 4 }],
     })
     getExternalCheckVerification.mockImplementation((_repositoryId, checkRunId) => Promise.resolve({
       enabled: true, recheck_due_at: new Date(Date.now() + 3600_000).toISOString(),
       verification: {
-        repository_id: 12, check_run_id: checkRunId, app_id: 88, head_sha: "0123456789012345678901234567890123456789", observation_id: 1, observation_revision: 1,
-        last_received_at: active.observed_at, verified_at: new Date().toISOString(), status: 'completed',
+        repository_id: 12, check_run_id: checkRunId, app_id: 88, head_sha: "0123456789012345678901234567890123456789", observation_id: checkRunId === 91 ? 1 : 3, observation_revision: checkRunId === 91 ? 2 : 4,
+        last_received_at: active.last_received_at, verified_at: new Date().toISOString(), status: 'completed',
         conclusion: checkRunId === 91 ? 'failure' : 'success',
       },
     }))
@@ -166,6 +166,36 @@ describe('ExternalChecks', () => {
     expect(await within(screen.getByRole('region', { name: 'GitHub API snapshot for Other review' })).findByText('success')).toBeInTheDocument()
     expect(screen.queryByRole('region', { name: 'GitHub API snapshot for Stale review' })).not.toBeInTheDocument()
     expect(getExternalCheckVerification).toHaveBeenCalledTimes(2)
+  })
+
+  it('rejects an API snapshot for a later same-millisecond preview revision until the new row is displayed', async () => {
+    const active = {
+      repository_id: 12, check_run_id: 91, repository: 'owner/repo', name: 'Revision-sensitive review',
+      provider: 'Custom App', native_status: 'queued', category: 'stale',
+      started_at: null, observed_at: '2026-12-11T12:01:00Z', last_received_at: '2026-12-11T12:01:00Z',
+      observation_id: 11, observation_revision: 12,
+    }
+    const overview = { running: 0, pending: 0, stale: 1, unknown: 0, completed: 120 }
+    getExternalCheckSummary.mockResolvedValueOnce({ ...overview, active: [active] })
+      .mockResolvedValue({ ...overview, active: [{ ...active, observation_revision: 13 }] })
+    getExternalCheckVerification.mockResolvedValue({
+      enabled: true, recheck_due_at: new Date(Date.now() + 3600_000).toISOString(),
+      verification: {
+        repository_id: 12, check_run_id: 91, app_id: 88, head_sha: '0123456789012345678901234567890123456789',
+        observation_id: 11, observation_revision: 13, last_received_at: active.last_received_at,
+        verified_at: new Date().toISOString(), status: 'completed', conclusion: 'failure',
+      },
+    })
+    const { rerender } = render(<ExternalChecks ready refreshSignal={0} connected />)
+    expect(await screen.findByText(active.name)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect API snapshot for Revision-sensitive review' }))
+    expect(await screen.findByText('No matching verification for the displayed observation.')).toBeInTheDocument()
+    expect(screen.queryByText('failure')).not.toBeInTheDocument()
+    rerender(<ExternalChecks ready refreshSignal={1} connected />)
+    await waitFor(() => expect(within(screen.getByRole('region', { name: 'GitHub API snapshot for Revision-sensitive review' })).getByText('failure')).toBeInTheDocument())
+    const counts = screen.getByRole('region', { name: 'Check overview' })
+    expect(within(counts).getByText('120')).toBeInTheDocument()
+    expect(within(counts).getByText('1')).toBeInTheDocument()
   })
 
   it('distinguishes an unavailable overview from zero evidence and recovers on retry', async () => {

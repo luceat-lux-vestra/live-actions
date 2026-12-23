@@ -168,11 +168,12 @@ export interface CheckRunQuery {
 }
 
 export interface CheckRunState {
+  observation_revision: number
   first_observation_id: number
   last_received_at: string
   ordering_uncertain: boolean
   observation: {
-    id?: number
+    id: number
     event: {
       repository: { id: number; full_name: string }
       check_run: {
@@ -278,6 +279,9 @@ export interface ExternalActiveCheck {
   category: 'running' | 'pending' | 'stale' | 'unknown'
   started_at: string | null
   observed_at: string
+  last_received_at: string
+  observation_id: number
+  observation_revision: number
 }
 
 export interface ExternalCheckSummary {

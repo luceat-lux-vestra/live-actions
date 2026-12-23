@@ -8,8 +8,9 @@ export interface CheckVerificationTarget {
   repositoryId: number
   checkRunId: number
   name: string
-  observedAt: string
-  observationId?: number
+  lastReceivedAt: string
+  observationId: number
+  observationRevision: number
   appId?: number
   headSha?: string
 }
@@ -33,14 +34,14 @@ function timeLabel(value: string) {
 // The backend only returns snapshots tied to the retained source revision.
 // The visible row can itself have changed while its local read was pending.
 function matchesTarget(snapshot: ExternalCheckVerification, target: CheckVerificationTarget): boolean {
-  const observed = Date.parse(target.observedAt)
+  const observed = Date.parse(target.lastReceivedAt)
   const sourceReceipt = Date.parse(snapshot.last_received_at)
   return typeof snapshot.head_sha === 'string' && typeof snapshot.status === 'string' &&
     typeof snapshot.conclusion === 'string' && Number.isSafeInteger(snapshot.observation_revision) &&
     Number.isSafeInteger(snapshot.observation_id) && snapshot.observation_revision >= snapshot.observation_id &&
     snapshot.repository_id === target.repositoryId && snapshot.check_run_id === target.checkRunId &&
-    Number.isFinite(observed) && Number.isFinite(sourceReceipt) && sourceReceipt >= observed &&
-    (target.observationId === undefined || snapshot.observation_revision >= target.observationId) &&
+    Number.isFinite(observed) && Number.isFinite(sourceReceipt) && sourceReceipt === observed &&
+    snapshot.observation_id === target.observationId && snapshot.observation_revision === target.observationRevision &&
     (target.appId === undefined || snapshot.app_id === target.appId) &&
     (target.headSha === undefined || snapshot.head_sha.toLowerCase() === target.headSha.toLowerCase())
 }
@@ -103,13 +104,16 @@ export function ExternalCheckVerification({ target, expanded, onToggle, ...panel
 }) {
   // JavaScript cannot represent every SQLite int64 exactly. Do not issue
   // an identity lookup if the selected row cannot be addressed safely.
-  const valid = Number.isSafeInteger(target.repositoryId) && Number.isSafeInteger(target.checkRunId) && target.repositoryId > 0 && target.checkRunId > 0
+  const valid = Number.isSafeInteger(target.repositoryId) && Number.isSafeInteger(target.checkRunId) &&
+    Number.isSafeInteger(target.observationId) && Number.isSafeInteger(target.observationRevision) &&
+    target.repositoryId > 0 && target.checkRunId > 0 && target.observationId > 0 &&
+    target.observationRevision >= target.observationId && Number.isFinite(Date.parse(target.lastReceivedAt))
   return (
     <>
       <button type="button" className={buttonClass} aria-label={`Inspect API snapshot for ${target.name}`} aria-expanded={expanded} aria-controls={expanded ? panelProps.panelId : undefined}
         disabled={!valid} onClick={onToggle}>{expanded ? 'Hide snapshot' : 'View API snapshot'}</button>
       {expanded && valid && <VerificationPanel {...panelProps} target={target}
-        key={JSON.stringify([target.repositoryId, target.checkRunId, target.observedAt, target.observationId, target.appId, target.headSha])} />}
+        key={JSON.stringify([target.repositoryId, target.checkRunId, target.lastReceivedAt, target.observationId, target.observationRevision, target.appId, target.headSha])} />}
     </>
   )
 }

@@ -130,7 +130,16 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 			// Do not store fabricated states for missing/inaccessible/invalid
 			// API results. Cool down only this immutable observation revision.
 			e.rememberFailure(c.Revision, time.Now().Add(time.Hour))
-			logger.Logger.Warn("External check verification unavailable", zap.Int64("check_run_id", c.State.Observation.Event.CheckRun.ID))
+			kind, stage, status := externalCheckFailureKind(verifyErr)
+			fields := []zap.Field{
+				zap.Int64("repository_id", c.State.Observation.Event.Repository.ID),
+				zap.Int64("check_run_id", c.State.Observation.Event.CheckRun.ID),
+				zap.String("reason", kind), zap.String("stage", stage),
+			}
+			if status != 0 {
+				fields = append(fields, zap.Int("http_status", status))
+			}
+			logger.Logger.Warn("External check verification unavailable", fields...)
 		} else if _, err := e.store.StoreExternalCheckVerification(ctx, c, verified); err != nil {
 			logger.Logger.Warn("Failed to store separate external check verification", zap.Int64("check_run_id", verified.CheckRunID), zap.Error(err))
 		}

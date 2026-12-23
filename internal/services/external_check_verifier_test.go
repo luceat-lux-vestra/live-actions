@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -24,7 +25,7 @@ func externalCheckStateFixture() models.CheckRunState {
 	received := time.Date(2026, 1, 2, 1, 0, 0, 0, time.UTC)
 	started := received.Add(-time.Minute)
 	return models.CheckRunState{
-		FirstObservationID: 3, LastReceivedAt: received,
+		FirstObservationID: 3, ObservationRevision: 6, LastReceivedAt: received,
 		Observation: models.CheckRunObservation{ID: 5, ReceivedAt: received, Event: models.CheckRunEvent{
 			Action: "created", Repository: models.CheckRepository{ID: 9, FullName: "owner/repo"},
 			CheckRun: models.CheckRun{ID: 42, HeadSHA: externalCheckTestHead, Status: "in_progress", StartedAt: &started,
@@ -46,7 +47,7 @@ func TestExternalCheckVerificationIsSeparateEvidence(t *testing.T) {
 		{"confirmed completed", repo, completed, 200, 200, 2, "completed", false},
 		{"still active", repo, active, 200, 200, 2, "in_progress", false},
 		{"wrong repository", `{"id":10,"full_name":"owner/repo"}`, completed, 200, 200, 1, "", true},
-		{"renamed repository", `{"id":9,"full_name":"owner/new"}`, completed, 200, 200, 1, "", true},
+		{"invalid canonical repository", `{"id":9,"full_name":"../new"}`, completed, 200, 200, 1, "", true},
 		{"missing repository", "", completed, 200, 404, 1, "", true},
 		{"wrong repository link", repo, strings.Replace(completed, "/repos/owner/repo/", "/repos/other/repo/", 1), 200, 200, 2, "", true},
 		{"wrong API origin", repo, strings.Replace(completed, "https://api.github.com/", "https://provider.invalid/", 1), 200, 200, 2, "", true},
@@ -149,6 +150,64 @@ func TestExternalCheckVerificationRejectsIneligibleEvidenceBeforeLookup(t *testi
 		})
 		if _, err := r.verifyExternalCheck(context.Background(), database.ExternalCheckVerificationCandidate{State: state, Revision: 6}, r.client); err == nil {
 			t.Fatal("accepted ineligible observation")
+		}
+	}
+}
+
+// The observed path may redirect after a repository rename or transfer.
+// The response must retain its immutable repository ID, and the next
+// request and response link must use the validated canonical path.
+func TestExternalCheckVerificationFollowsCanonicalRepositoryIdentity(t *testing.T) {
+	state := externalCheckStateFixture()
+	r, err := NewRunReconciler(nil, "github.com", "mock-only-token", time.Minute, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.URL.Host != "api.github.com" || req.Method != http.MethodGet {
+			t.Fatalf("unexpected request %s %s", req.Method, req.URL.Host)
+		}
+		header := make(http.Header)
+		code := http.StatusOK
+		var body string
+		switch req.URL.Path {
+		case "/repos/owner/repo":
+			code = http.StatusMovedPermanently
+			header.Set("Location", "https://api.github.com/repos/new-owner/new-repo")
+		case "/repos/new-owner/new-repo":
+			body = `{"id":9,"full_name":"new-owner/new-repo"}`
+		case "/repos/new-owner/new-repo/check-runs/42":
+			body = `{"url":"https://api.github.com/repos/new-owner/new-repo/check-runs/42","id":42,"head_sha":"` + externalCheckTestHead + `","app":{"id":12},"status":"in_progress"}`
+		default:
+			t.Fatalf("unexpected path %s", req.URL.Path)
+		}
+		return &http.Response{StatusCode: code, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	verification, err := r.verifyExternalCheck(context.Background(), database.ExternalCheckVerificationCandidate{State: state, Revision: 6}, r.client)
+	if err != nil || calls != 3 || verification.RepositoryID != 9 || verification.CheckRunID != 42 {
+		t.Fatalf("canonical repository verification failed: calls=%d verification=%+v err=%v", calls, verification, err)
+	}
+	if state.Observation.Event.Repository.FullName != "owner/repo" {
+		t.Fatal("webhook repository snapshot mutated")
+	}
+}
+
+func TestExternalCheckVerificationSafeFailureDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		err         error
+		kind, stage string
+		status      int
+	}{
+		{&externalCheckFailure{kind: "lookup_failed", stage: "repository", cause: &reconciliationHTTPError{status: 403}}, "github_api_http_error", "repository", 403},
+		{&externalCheckFailure{kind: "lookup_failed", stage: "check", cause: &reconciliationHTTPError{status: 404}}, "github_api_http_error", "check", 404},
+		{&externalCheckFailure{kind: "lookup_failed", stage: "check", cause: errors.New("private transport details")}, "lookup_failed", "check", 0},
+		{&externalCheckFailure{kind: "check_identity_mismatch", stage: "check"}, "check_identity_mismatch", "check", 0},
+	} {
+		kind, stage, status := externalCheckFailureKind(tc.err)
+		if kind != tc.kind || stage != tc.stage || status != tc.status || strings.Contains(tc.err.Error(), "private transport") {
+			t.Fatalf("unsafe or incorrect diagnostic fields: %s %s %d", kind, stage, status)
 		}
 	}
 }

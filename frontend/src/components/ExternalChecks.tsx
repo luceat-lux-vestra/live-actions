@@ -229,7 +229,8 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
                 <td className="px-3 py-3 text-xs text-gray-400">{check.started_at ? new Date(check.started_at).toLocaleString() : 'Unknown'}</td>
                 <td className="px-3 py-3 text-xs text-gray-400">{new Date(check.observed_at).toLocaleString()}</td>
                 <td className="px-3 py-3">{verificationControl('preview', {
-                  repositoryId: check.repository_id, checkRunId: check.check_run_id, name: check.name, observedAt: check.observed_at,
+                  repositoryId: check.repository_id, checkRunId: check.check_run_id, name: check.name, lastReceivedAt: check.last_received_at,
+                  observationId: check.observation_id, observationRevision: check.observation_revision,
                 })}</td>
               </tr>)}</tbody>
             </table>
@@ -260,8 +261,8 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
                   return <CheckRow key={state.first_observation_id} state={state} verification={check.status === 'completed'
                     ? <span className="text-xs text-gray-400">Observed completion</span>
                     : verificationControl('history', {
-                      repositoryId: repository.id, checkRunId: check.id, name: check.name, observedAt: state.last_received_at,
-                      observationId: state.observation.id, appId: check.app?.id, headSha: check.head_sha,
+                      repositoryId: repository.id, checkRunId: check.id, name: check.name, lastReceivedAt: state.last_received_at,
+                      observationId: state.observation.id, observationRevision: state.observation_revision, appId: check.app?.id, headSha: check.head_sha,
                     })} />
                 })}</tbody>
               </table>
