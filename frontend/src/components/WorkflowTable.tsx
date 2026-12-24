@@ -1,4 +1,4 @@
-import { useState, useCallback, useReducer, useRef } from 'react'
+import { useState, useCallback, useReducer, useRef, useEffect } from 'react'
 import { ChevronDown, ChevronRight, ExternalLink, Loader2 } from 'lucide-react'
 import { StatusBadge } from './StatusBadge'
 import type { WorkflowRun, WorkflowJob, WorkflowRunsResponse } from '../api/types'
@@ -212,6 +212,7 @@ type TableState = {
   failed: boolean
   expanded: ReadonlySet<number>
   focused: boolean
+  pointerHeld: boolean
 }
 
 type TableAction =
@@ -220,9 +221,10 @@ type TableAction =
   | { type: 'navigate'; offset: number }
   | { type: 'toggle'; id: number; focused: boolean }
   | { type: 'focus'; focused: boolean }
+  | { type: 'pointer'; held: boolean; focused: boolean }
 
 const initialTable: TableState = {
-  page: 1, runs: null, pending: null, failed: false, expanded: new Set<number>(), focused: false,
+  page: 1, runs: null, pending: null, failed: false, expanded: new Set<number>(), focused: false, pointerHeld: false,
 }
 
 function navigate(state: TableState, page: number): TableState {
@@ -230,7 +232,7 @@ function navigate(state: TableState, page: number): TableState {
 }
 
 function inspecting(state: TableState): boolean {
-  return state.expanded.size > 0 || state.focused
+  return state.expanded.size > 0 || state.focused || state.pointerHeld
 }
 
 function applyLatest(state: TableState, response: WorkflowRunsResponse): TableState {
@@ -283,6 +285,8 @@ function tableReducer(state: TableState, action: TableAction): TableState {
     }
     case 'focus':
       return action.focused === state.focused ? state : releaseInspection({ ...state, focused: action.focused })
+    case 'pointer':
+      return releaseInspection({ ...state, pointerHeld: action.held, focused: action.focused })
   }
 }
 
@@ -295,10 +299,111 @@ export function WorkflowTable(props: WorkflowTableProps) {
   return <WorkflowTableScope key={JSON.stringify([props.repo, props.status])} {...props} />
 }
 
+type InspectionGesture = {
+  pointerId: number | null // null for a mouse-only event sequence
+  awaitingClick: boolean
+  timer?: ReturnType<typeof setTimeout>
+}
+
+// Leave time for the click that normally follows an up event, including a
+// synthesized touch click. A missing click or lost gesture cannot hold rows
+// permanently.
+const POINTER_CLICK_GRACE_MS = 500
+const POINTER_WATCHDOG_MS = 30_000
+
 function WorkflowTableScope({ ready, refreshSignal, repo, status, connected = false }: WorkflowTableProps) {
   const tbodyRef = useRef<HTMLTableSectionElement>(null)
   const [state, dispatch] = useReducer(tableReducer, initialTable)
   const { page, pagination, runs, failed, pending, expanded } = state
+  const gestureRef = useRef<InspectionGesture | null>(null)
+
+  const releasePointer = useCallback(() => {
+    const gesture = gestureRef.current
+    if (!gesture) return
+    clearTimeout(gesture.timer)
+    gestureRef.current = null
+    dispatch({ type: 'pointer', held: false, focused: tbodyRef.current?.contains(document.activeElement) ?? false })
+  }, [])
+
+  const schedulePointerRelease = useCallback((delay: number) => {
+    const gesture = gestureRef.current
+    if (!gesture) return
+    clearTimeout(gesture.timer)
+    gesture.timer = setTimeout(() => {
+      if (gestureRef.current === gesture) releasePointer()
+    }, delay)
+  }, [releasePointer])
+
+  const beginPointer = (pointerId: number | null) => {
+    const previous = gestureRef.current
+    // Modern browsers follow pointer-down with a compatibility mouse-down.
+    // Do not turn that one gesture into two separate holds.
+    if (pointerId === null && previous && previous.pointerId !== null) return
+    clearTimeout(previous?.timer)
+    gestureRef.current = { pointerId, awaitingClick: false }
+    dispatch({ type: 'pointer', held: true, focused: tbodyRef.current?.contains(document.activeElement) ?? false })
+    schedulePointerRelease(POINTER_WATCHDOG_MS)
+  }
+
+  useEffect(() => {
+    const inside = (target: EventTarget | null) => target instanceof Node && !!tbodyRef.current?.contains(target)
+    const finish = (target: EventTarget | null) => {
+      const gesture = gestureRef.current
+      if (!gesture) return
+      if (!inside(target)) {
+        releasePointer()
+      } else {
+        gesture.awaitingClick = true
+        schedulePointerRelease(POINTER_CLICK_GRACE_MS)
+      }
+    }
+    const pointerUp = (event: PointerEvent) => {
+      if (gestureRef.current?.pointerId === event.pointerId) finish(event.target)
+    }
+    const mouseUp = (event: MouseEvent) => {
+      if (gestureRef.current?.pointerId === null && event.button === 0) finish(event.target)
+    }
+    const pointerCancel = (event: PointerEvent) => {
+      if (gestureRef.current?.pointerId === event.pointerId) releasePointer()
+    }
+    const lostCapture = (event: PointerEvent) => {
+      const gesture = gestureRef.current
+      // Normal implicit capture release follows pointer-up; don't release
+      // the hold before the click has been delivered in that case.
+      if (gesture?.pointerId === event.pointerId && !gesture.awaitingClick) releasePointer()
+    }
+    const click = () => {
+      // Capture sees clicks even when a nested link stops propagation. Release
+      // after the DOM click dispatch, so row onClick can toggle expansion first.
+      if (gestureRef.current?.awaitingClick) schedulePointerRelease(0)
+    }
+    const outsideDown = (event: Event) => {
+      if (!inside(event.target)) releasePointer()
+    }
+    const hidden = () => { if (document.hidden) releasePointer() }
+    document.addEventListener('pointerup', pointerUp, true)
+    document.addEventListener('mouseup', mouseUp, true)
+    document.addEventListener('pointercancel', pointerCancel, true)
+    document.addEventListener('lostpointercapture', lostCapture, true)
+    document.addEventListener('click', click, true)
+    document.addEventListener('pointerdown', outsideDown, true)
+    document.addEventListener('mousedown', outsideDown, true)
+    document.addEventListener('visibilitychange', hidden)
+    window.addEventListener('blur', releasePointer)
+    return () => {
+      document.removeEventListener('pointerup', pointerUp, true)
+      document.removeEventListener('mouseup', mouseUp, true)
+      document.removeEventListener('pointercancel', pointerCancel, true)
+      document.removeEventListener('lostpointercapture', lostCapture, true)
+      document.removeEventListener('click', click, true)
+      document.removeEventListener('pointerdown', outsideDown, true)
+      document.removeEventListener('mousedown', outsideDown, true)
+      document.removeEventListener('visibilitychange', hidden)
+      window.removeEventListener('blur', releasePointer)
+      clearTimeout(gestureRef.current?.timer)
+      gestureRef.current = null
+    }
+  }, [releasePointer, schedulePointerRelease])
 
   const load = useCallback(async (signal: AbortSignal) => {
     try {
@@ -381,6 +486,12 @@ function WorkflowTableScope({ ready, refreshSignal, repo, status, connected = fa
           </thead>
           <tbody
             ref={tbodyRef}
+            onPointerDownCapture={event => {
+              if (event.isPrimary && event.button === 0) beginPointer(event.pointerId)
+            }}
+            onMouseDownCapture={event => {
+              if (event.button === 0) beginPointer(null)
+            }}
             onFocus={() => dispatch({ type: 'focus', focused: true })}
             onBlur={(event) => {
               if (!event.currentTarget.contains(event.relatedTarget)) dispatch({ type: 'focus', focused: false })

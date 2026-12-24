@@ -349,4 +349,106 @@ describe('native workflow background refresh', () => {
     expect(screen.getByRole('link', { name: '#2' })).toBeInTheDocument()
   })
 
+
+  it('retains a displaced focused row through pointer-down, native blur, and its expansion click', async () => {
+    vi.useFakeTimers()
+    getWorkflowRuns.mockResolvedValueOnce(response([run], 1))
+      .mockResolvedValue(response([{ ...run, id: 2 }], 1))
+    getWorkflowJobs.mockResolvedValue({ workflow_jobs: [job] })
+    const { rerender } = render(<WorkflowTable ready refreshSignal={0} repo="" status="" />)
+    await act(async () => {})
+    const link = screen.getByRole('link', { name: '#1' })
+    const row = link.closest('tr')!
+    const chevron = within(row).getAllByRole('cell')[0]
+    act(() => link.focus())
+    rerender(<WorkflowTable ready refreshSignal={1} repo="" status="" />)
+    await act(async () => {})
+    expect(screen.queryByRole('link', { name: '#2' })).not.toBeInTheDocument()
+
+    // JSDOM does not perform the browser's mouse-down default focus step.
+    // Reproduce the native event ordering explicitly, including real blur.
+    fireEvent.pointerDown(chevron, { pointerId: 7, isPrimary: true, button: 0, pointerType: 'mouse' })
+    fireEvent.mouseDown(chevron, { button: 0 })
+    act(() => link.blur())
+    expect(document.activeElement).not.toBe(link)
+    expect(row.isConnected).toBe(true)
+    fireEvent.pointerUp(chevron, { pointerId: 7, isPrimary: true, button: 0, pointerType: 'mouse' })
+    fireEvent.mouseUp(chevron, { button: 0 })
+    expect(row.isConnected).toBe(true)
+    fireEvent.click(chevron)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+    expect(screen.getByText('Unit tests')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: '#1' }).closest('tr')).toBe(row)
+    fireEvent.click(row)
+    expect(screen.getByRole('link', { name: '#2' })).toBeInTheDocument()
+  })
+
+  it.each(['cancel', 'outside', 'no click', 'pointer no click', 'lost capture', 'lost gesture'] as const)('releases an abandoned inspection gesture: %s', async (ending) => {
+    vi.useFakeTimers()
+    getWorkflowRuns.mockResolvedValueOnce(response([run], 1))
+      .mockResolvedValue(response([{ ...run, id: 2 }], 1))
+    const view = (refreshSignal: number) => <>
+      <button>Outside</button>
+      <WorkflowTable ready refreshSignal={refreshSignal} repo="" status="" />
+    </>
+    const { rerender } = render(view(0))
+    await act(async () => {})
+    const link = screen.getByRole('link', { name: '#1' })
+    const row = link.closest('tr')!
+    const chevron = within(row).getAllByRole('cell')[0]
+    act(() => link.focus())
+    rerender(view(1))
+    await act(async () => {})
+    if (ending === 'no click') {
+      // Exercise a mouse-only environment too.
+      fireEvent.mouseDown(chevron, { button: 0 })
+    } else {
+      fireEvent.pointerDown(chevron, { pointerId: 7, isPrimary: true, button: 0, pointerType: 'mouse' })
+    }
+    act(() => link.blur())
+    expect(row.isConnected).toBe(true)
+    if (ending === 'cancel') {
+      fireEvent.pointerCancel(chevron, { pointerId: 7, isPrimary: true, pointerType: 'mouse' })
+    } else if (ending === 'outside') {
+      fireEvent.pointerUp(screen.getByRole('button', { name: 'Outside' }), { pointerId: 7, isPrimary: true, button: 0, pointerType: 'mouse' })
+    } else if (ending === 'no click') {
+      fireEvent.mouseUp(chevron, { button: 0 })
+    } else if (ending === 'pointer no click') {
+      fireEvent.pointerUp(chevron, { pointerId: 7, isPrimary: true, button: 0, pointerType: 'mouse' })
+    } else if (ending === 'lost capture') {
+      fireEvent(chevron, new PointerEvent('lostpointercapture', { bubbles: true, pointerId: 7, isPrimary: true, pointerType: 'mouse' }))
+    }
+    await act(async () => { await vi.advanceTimersByTimeAsync(ending === 'lost gesture' ? 30_001 : 1_000) })
+    expect(screen.getByRole('link', { name: '#2' })).toBeInTheDocument()
+    expect(row.isConnected).toBe(false)
+    if (ending !== 'lost gesture') expect(getWorkflowRuns).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not release a pointer gesture when another refresh arrives between blur and click', async () => {
+    vi.useFakeTimers()
+    getWorkflowRuns.mockResolvedValueOnce(response([run], 1))
+      .mockResolvedValueOnce(response([{ ...run, id: 2 }], 1))
+      .mockResolvedValueOnce(response([{ ...run, id: 3 }], 1))
+    getWorkflowJobs.mockResolvedValue({ workflow_jobs: [job] })
+    const { rerender } = render(<WorkflowTable ready refreshSignal={0} repo="" status="" />)
+    await act(async () => {})
+    const link = screen.getByRole('link', { name: '#1' })
+    const row = link.closest('tr')!
+    act(() => link.focus())
+    rerender(<WorkflowTable ready refreshSignal={1} repo="" status="" />)
+    await act(async () => {})
+    fireEvent.mouseDown(row, { button: 0 })
+    act(() => link.blur())
+    rerender(<WorkflowTable ready refreshSignal={2} repo="" status="" />)
+    await act(async () => {})
+    expect(row.isConnected).toBe(true)
+    fireEvent.mouseUp(row, { button: 0 })
+    fireEvent.click(row)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+    expect(screen.getByText('Unit tests')).toBeInTheDocument()
+    fireEvent.click(row)
+    expect(screen.getByRole('link', { name: '#3' })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: '#2' })).not.toBeInTheDocument()
+  })
+
 })
