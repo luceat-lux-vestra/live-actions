@@ -105,12 +105,12 @@ func (db *DBWrapper) MutateWorkflowJob(ctx context.Context, workflowJob models.W
 		// Accept only a confirmed completion with valid timing, not a late
 		// queued/running event. Preserve identity and unrelated metadata.
 		if existing == models.JobStatusStale && workflowJob.Status == models.JobStatusCompleted {
-			var startedRaw string
-			if err := tx.QueryRowContext(ctx, "SELECT COALESCE(started_at, '') FROM workflow_jobs WHERE id = ?", workflowJob.ID).Scan(&startedRaw); err != nil {
+			var createdRaw, startedRaw string
+			if err := tx.QueryRowContext(ctx, "SELECT created_at, COALESCE(started_at, '') FROM workflow_jobs WHERE id = ?", workflowJob.ID).Scan(&createdRaw, &startedRaw); err != nil {
 				_ = tx.Rollback()
 				return JobMutationResult{}, err
 			}
-			if !validJobCompletion(workflowJob, parseTime(startedRaw)) {
+			if !validJobCompletion(workflowJob, parseTime(createdRaw), parseTime(startedRaw)) {
 				_ = tx.Rollback()
 				return JobMutationResult{}, nil
 			}

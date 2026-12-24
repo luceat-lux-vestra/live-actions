@@ -262,3 +262,67 @@ func TestJobReconciliationMissingLinkParentSnapshotGuard(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, changed)
 }
+
+func TestJobRepairPreservesCreationTimeline(t *testing.T) {
+	created := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	for _, method := range []string{"API", "delayed event"} {
+		t.Run(method, func(t *testing.T) {
+			for _, tc := range []struct {
+				name   string
+				start  time.Time
+				finish time.Time
+				accept bool
+			}{
+				{name: "finish before creation", finish: created.Add(-time.Minute)},
+				{name: "start before creation", start: created.Add(-time.Minute), finish: created.Add(time.Minute)},
+				{name: "valid omitted start", finish: created, accept: true},
+				{name: "valid supplied start", start: created, finish: created.Add(time.Minute), accept: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					db := newTestDB(t)
+					ctx := context.Background()
+					job := newJob(1, models.JobStatusStale)
+					job.CreatedAt = created
+					changed, err := db.AddOrUpdateJob(ctx, job, created)
+					require.NoError(t, err)
+					require.True(t, changed)
+
+					done := job
+					done.Status, done.Conclusion = models.JobStatusCompleted, "success"
+					done.StartedAt, done.CompletedAt = tc.start, tc.finish
+					repair := func(done models.WorkflowJob) (bool, error) {
+						if method == "delayed event" {
+							result, err := db.MutateWorkflowJob(ctx, done, created)
+							return result.Changed, err
+						}
+						candidates, err := db.ListJobReconciliationCandidates(ctx, created, 0, 1, 1)
+						require.NoError(t, err)
+						require.Len(t, candidates, 1)
+						return db.CompleteReconciledJob(ctx, candidates[0], done)
+					}
+					changed, err = repair(done)
+					require.NoError(t, err)
+					require.Equal(t, tc.accept, changed)
+					got, err := db.GetWorkflowJobByID(ctx, job.ID)
+					require.NoError(t, err)
+					if !tc.accept {
+						require.Equal(t, models.JobStatusStale, got.Status)
+						require.True(t, got.StartedAt.IsZero())
+						require.True(t, got.CompletedAt.IsZero())
+						done.StartedAt = time.Time{}
+						done.CompletedAt = created.Add(time.Minute)
+						changed, err = repair(done)
+						require.NoError(t, err)
+						require.True(t, changed)
+						got, err = db.GetWorkflowJobByID(ctx, job.ID)
+						require.NoError(t, err)
+					}
+					require.Equal(t, models.JobStatusCompleted, got.Status)
+					require.True(t, got.CreatedAt.Equal(created))
+					require.True(t, got.StartedAt.Equal(done.StartedAt))
+					require.True(t, got.CompletedAt.Equal(done.CompletedAt))
+				})
+			}
+		})
+	}
+}

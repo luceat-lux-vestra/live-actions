@@ -26,6 +26,9 @@ func (db *DBWrapper) ExternalCheckVerificationUpperID(ctx context.Context) (int6
 // ListExternalCheckVerificationCandidates scans retained check identities in
 // ascending first-observation order. Backoff/reverification age are independent
 // of receipt time; a new observation revision makes an old verification unusable.
+// Exclude intrinsically contradictory nonterminal evidence before the page
+// limit, using the same uncertainty expression as the observation read APIs.
+// Full snapshot decoding and verifier-side eligibility still guard every lookup.
 func (db *DBWrapper) ListExternalCheckVerificationCandidates(ctx context.Context, cutoff, reverifyBefore time.Time, afterID, throughID int64, limit int, excludeNative bool) ([]ExternalCheckVerificationCandidate, error) {
 	if afterID < 0 || throughID < afterID || limit < 1 || limit > 100 {
 		return nil, fmt.Errorf("invalid verification candidate bounds")
@@ -49,6 +52,8 @@ func (db *DBWrapper) ListExternalCheckVerificationCandidates(ctx context.Context
 					WHERE earlier.repository_id = first.repository_id AND earlier.check_run_id = first.check_run_id AND earlier.id < first.id
 				)
 				AND chosen.native_status IN ('queued', 'waiting', 'requested', 'pending', 'in_progress')
+				AND chosen.conclusion = ''
+				AND json_extract(chosen.snapshot, '$.check_run.completed_at') IS NULL
 				AND COALESCE(json_extract(chosen.snapshot, '$.check_run.app.id'), 0) > 0
 				AND (NOT ? OR NOT (
 					COALESCE(json_extract(chosen.snapshot, '$.check_run.app.slug'), '') = 'github-actions'
@@ -62,12 +67,13 @@ func (db *DBWrapper) ListExternalCheckVerificationCandidates(ctx context.Context
 							WHERE other.repository_id = first.repository_id AND other.check_run_id = first.check_run_id)
 						AND verified.verified_at_ms >= ?
 				)
+				AND (`+checkUncertaintyQuery+`) = 0
 			ORDER BY first.id LIMIT ?
 		)
 		SELECT chosen.id, chosen.delivery_id, chosen.received_at_ms, chosen.snapshot,
 			(SELECT MAX(received_at_ms) FROM evidence other
 				WHERE other.repository_id = chosen.repository_id AND other.check_run_id = chosen.check_run_id),
-			(`+checkUncertaintyQuery+`), chosen.first_id, chosen.revision
+			0, chosen.first_id, chosen.revision
 		FROM page chosen ORDER BY chosen.first_id`, afterID, throughID, excludeNative, cutoff.UnixMilli(), reverifyBefore.UnixMilli(), limit)
 	if err != nil {
 		return nil, err

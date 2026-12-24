@@ -58,13 +58,15 @@ func (db *DBWrapper) ListJobReconciliationCandidates(ctx context.Context, cutoff
 	return candidates, rows.Err()
 }
 
-func validJobCompletion(job models.WorkflowJob, storedStart time.Time) bool {
+func validJobCompletion(job models.WorkflowJob, storedCreated, storedStart time.Time) bool {
 	start := job.StartedAt
 	if start.IsZero() {
 		start = storedStart
 	}
 	return job.Status == models.JobStatusCompleted && strings.TrimSpace(job.Conclusion) != "" &&
-		!job.CompletedAt.IsZero() && (start.IsZero() || !job.CompletedAt.Before(start))
+		!job.CompletedAt.IsZero() && (start.IsZero() || !job.CompletedAt.Before(start)) &&
+		(storedCreated.IsZero() || (!job.CompletedAt.Before(storedCreated) &&
+			(start.IsZero() || !start.Before(storedCreated))))
 }
 
 // The local update time is not a GitHub event timestamp. In particular, a
@@ -76,7 +78,7 @@ const completeJobSQL = `UPDATE workflow_jobs
 func (db *DBWrapper) CompleteReconciledJob(ctx context.Context, candidate JobReconciliationCandidate, job models.WorkflowJob) (bool, error) {
 	if job.ID != candidate.ID || job.RunID != candidate.RunID || job.RunAttempt < 0 ||
 		(candidate.RunAttempt > 0 && job.RunAttempt > 0 && job.RunAttempt != candidate.RunAttempt) ||
-		!validJobCompletion(job, parseTime(candidate.StartedRaw)) {
+		!validJobCompletion(job, parseTime(candidate.CreatedRaw), parseTime(candidate.StartedRaw)) {
 		return false, nil
 	}
 	// The exact job ID identifies one attempt. An omitted attempt is not

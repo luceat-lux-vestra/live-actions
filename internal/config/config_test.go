@@ -244,8 +244,23 @@ func TestExternalCheckReconciliationExplicitOptIn(t *testing.T) {
 	if _, err := NewConfig(); err == nil {
 		t.Fatal("enabled external reconciliation missing read-only token")
 	}
+	t.Setenv("RUN_RECONCILIATION_TOKEN", "mock-only-token")
 	t.Setenv("EXTERNAL_CHECK_RECONCILIATION_ENABLED", "invalid")
 	if _, err := NewConfig(); err == nil {
 		t.Fatal("malformed feature flag accepted")
+	}
+	t.Setenv("EXTERNAL_CHECK_RECONCILIATION_ENABLED", "true")
+	for _, tc := range []struct{ key, value string }{
+		{"RUN_RECONCILIATION_INTERVAL_MINUTES", "-1"},
+		{"RUN_RECONCILIATION_INTERVAL_MINUTES", "0"},
+		{"RUN_RECONCILIATION_MIN_AGE_MINUTES", "-1"},
+		{"RUN_RECONCILIATION_MIN_AGE_MINUTES", "0"},
+	} {
+		t.Run(tc.key+"="+tc.value, func(t *testing.T) {
+			t.Setenv(tc.key, tc.value)
+			if _, err := NewConfig(); err == nil {
+				t.Fatal("enabled reconciliation accepted invalid duration")
+			}
+		})
 	}
 }

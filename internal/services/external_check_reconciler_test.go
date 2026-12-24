@@ -170,6 +170,14 @@ func TestExternalCheckSweepPersistsSeparateEvidenceThroughActualScheduler(t *tes
 	event.CheckRun.Name = "external check"
 	oldStart := time.Now().UTC().Add(-3 * time.Hour)
 	event.CheckRun.StartedAt = &oldStart
+	// Retain contradictory fixture evidence for the dashboard, but do not
+	// use it as an API candidate or repeatedly cool down its revision.
+	contradictory := event
+	contradictory.CheckRun.ID = 41
+	contradictory.CheckRun.Conclusion = "neutral"
+	if inserted, err := db.StoreCheckRunObservation(ctx, contradictory, "mock-contradictory", oldStart); err != nil || !inserted {
+		t.Fatalf("seed contradictory observation: %v", err)
+	}
 	if inserted, err := db.StoreCheckRunObservation(ctx, event, "mock-delivery", oldStart); err != nil || !inserted {
 		t.Fatalf("seed observation: %v", err)
 	}
@@ -204,6 +212,13 @@ func TestExternalCheckSweepPersistsSeparateEvidenceThroughActualScheduler(t *tes
 	verified, err := db.GetExternalCheckVerification(ctx, 9, 42)
 	if err != nil || verified.Status != "completed" || verified.Conclusion != "failure" || calls != 2 {
 		t.Fatalf("separate verification failed: %+v, calls=%d, err=%v", verified, calls, err)
+	}
+	if len(r.external.failedUntil) != 0 {
+		t.Fatal("intrinsically contradictory observation reached the verification retry cache")
+	}
+	prior, err := db.GetCheckRunState(ctx, 9, 41)
+	if err != nil || prior.Observation.Event.CheckRun.Conclusion != "neutral" {
+		t.Fatalf("contradictory observation was altered: %+v, err=%v", prior, err)
 	}
 	observed, err := db.GetCheckRunState(ctx, 9, 42)
 	if err != nil || observed.Observation.Event.CheckRun.Status != "in_progress" {

@@ -3,7 +3,6 @@ package database
 import (
 	"context"
 	"database/sql"
-	"os"
 	"testing"
 	"time"
 
@@ -170,27 +169,120 @@ func TestExternalCheckVerificationCandidateFiltersAndFiniteBound(t *testing.T) {
 }
 
 func TestExternalCheckVerificationMigrationIsAdditive(t *testing.T) {
-	db := newTestDB(t).(*DBWrapper)
+	db := newTestDBAtVersion(t, 15)
 	ctx := context.Background()
 	now := time.Now().UTC()
 	_, err := db.StoreCheckRunObservation(ctx, verificationFixture(41), "retained", now)
 	require.NoError(t, err)
-	// The exact v16 down migration reconstructs the prior v15 schema:
-	// it removes only its newly-created separate table, then normal startup
-	// brings that exact retained data back through v16.
-	down, err := os.ReadFile("migrations/000016_external_check_verifications.down.sql")
-	require.NoError(t, err)
-	_, err = db.writeDB.Exec(string(down))
-	require.NoError(t, err)
-	_, err = db.writeDB.Exec("DELETE FROM schema_migrations WHERE version = 16")
-	require.NoError(t, err)
+	// Upgrade a genuine v15 database: never delete a marker while later
+	// migrations remain applied, because MAX(version) would skip the upgrade.
 	require.NoError(t, RunMigrations(db.writeDB))
 	var version int
 	require.NoError(t, db.readDB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version))
-	require.Equal(t, 16, version)
+	require.Equal(t, 17, version)
 	observations, err := db.ListCheckRunObservations(ctx, 12, 41, 0, 10)
 	require.NoError(t, err)
 	require.Len(t, observations, 1)
 	_, err = db.GetExternalCheckVerification(ctx, 12, 41)
 	require.ErrorIs(t, err, sql.ErrNoRows)
+}
+
+func TestExternalCheckVerificationExclusivePageBounds(t *testing.T) {
+	db := newTestDB(t).(*DBWrapper)
+	ctx := context.Background()
+	now := time.Date(2026, time.December, 22, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-2 * time.Hour)
+	for _, id := range []int64{41, 42, 43} {
+		_, err := db.StoreCheckRunObservation(ctx, verificationFixture(id), "fixture", old)
+		require.NoError(t, err)
+	}
+	upper, err := db.ExternalCheckVerificationUpperID(ctx)
+	require.NoError(t, err)
+	first, err := db.ListExternalCheckVerificationCandidates(ctx, now.Add(-time.Hour), now, 0, upper, 1, true)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	require.EqualValues(t, 41, first[0].State.Observation.Event.CheckRun.ID)
+	cursor := first[0].State.FirstObservationID
+	require.Positive(t, cursor)
+	next, err := db.ListExternalCheckVerificationCandidates(ctx, now.Add(-time.Hour), now, cursor, upper, 2, true)
+	require.NoError(t, err)
+	require.Len(t, next, 2)
+	require.EqualValues(t, 42, next[0].State.Observation.Event.CheckRun.ID)
+	require.EqualValues(t, 43, next[1].State.Observation.Event.CheckRun.ID)
+	require.Greater(t, next[0].State.FirstObservationID, cursor)
+	tail, err := db.ListExternalCheckVerificationCandidates(ctx, now.Add(-time.Hour), now, upper, upper, 2, true)
+	require.NoError(t, err)
+	require.Empty(t, tail)
+	for _, bounds := range []struct {
+		after, through int64
+		limit          int
+	}{
+		{after: -1, through: upper, limit: 10},
+		{after: cursor, through: cursor - 1, limit: 10},
+		{after: cursor, through: upper, limit: 0},
+		{after: cursor, through: upper, limit: 101},
+	} {
+		_, err := db.ListExternalCheckVerificationCandidates(ctx, now.Add(-time.Hour), now, bounds.after, bounds.through, bounds.limit, true)
+		require.Error(t, err)
+	}
+}
+
+func TestExternalCheckVerificationPageSkipsIntrinsicIneligibleEvidence(t *testing.T) {
+	db := newTestDB(t).(*DBWrapper)
+	ctx := context.Background()
+	now := time.Date(2026, time.December, 22, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-2 * time.Hour)
+	for _, id := range []int64{41, 42, 43, 44, 45} {
+		event := verificationFixture(id)
+		event.CheckRun.StartedAt = &old
+		switch id {
+		case 42:
+			event.CheckRun.Conclusion = "neutral"
+		case 43:
+			event.CheckRun.CompletedAt = &old
+		}
+		_, err := db.StoreCheckRunObservation(ctx, event, "fixture", old)
+		require.NoError(t, err)
+	}
+	// An identity with contradictory observations at the same native
+	// timestamp remains uncertain, even if its representative is nonterminal.
+	conflict := verificationFixture(41)
+	conflict.CheckRun.Status = "queued"
+	conflict.CheckRun.StartedAt = &old
+	_, err := db.StoreCheckRunObservation(ctx, conflict, "alternate", old)
+	require.NoError(t, err)
+	uncertain, err := db.GetCheckRunState(ctx, 12, 41)
+	require.NoError(t, err)
+	require.True(t, uncertain.OrderingUncertain)
+	upper, err := db.ExternalCheckVerificationUpperID(ctx)
+	require.NoError(t, err)
+	_, err = db.StoreCheckRunObservation(ctx, verificationFixture(46), "beyond-bound", old)
+	require.NoError(t, err)
+	summary, err := db.SummarizeExternalChecks(ctx, 12, 88, true, now.Add(-time.Hour))
+	require.NoError(t, err)
+	first, err := db.ListExternalCheckVerificationCandidates(ctx, now.Add(-time.Hour), now, 0, upper, 1, true)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	require.EqualValues(t, 44, first[0].State.Observation.Event.CheckRun.ID)
+	exact, err := db.GetCheckRunState(ctx, 12, 44)
+	require.NoError(t, err)
+	require.Equal(t, exact, first[0].State)
+	next, err := db.ListExternalCheckVerificationCandidates(ctx, now.Add(-time.Hour), now, first[0].State.FirstObservationID, upper, 1, true)
+	require.NoError(t, err)
+	require.Len(t, next, 1)
+	require.EqualValues(t, 45, next[0].State.Observation.Event.CheckRun.ID)
+	tail, err := db.ListExternalCheckVerificationCandidates(ctx, now.Add(-time.Hour), now, next[0].State.FirstObservationID, upper, 1, true)
+	require.NoError(t, err)
+	require.Empty(t, tail, "the captured scan bound excludes later identities")
+	// Selection only changes verifier eligibility. Contradictory webhook
+	// evidence and its dashboard interpretation remain available unchanged.
+	current, err := db.GetCheckRunState(ctx, 12, 41)
+	require.NoError(t, err)
+	require.Equal(t, uncertain, current)
+	retained, err := db.ListCheckRunObservations(ctx, 12, 41, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, retained, 2)
+	after, err := db.SummarizeExternalChecks(ctx, 12, 88, true, now.Add(-time.Hour))
+	require.NoError(t, err)
+	require.Equal(t, summary, after)
 }

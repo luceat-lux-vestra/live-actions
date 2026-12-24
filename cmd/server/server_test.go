@@ -7,6 +7,7 @@ import (
 
 	"github.com/gateixeira/live-actions/internal/config"
 	"github.com/gateixeira/live-actions/internal/services/ghws"
+	"github.com/gateixeira/live-actions/models"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 )
@@ -100,4 +101,23 @@ func TestWebSocketSubscriberConfigsPreservesSingleRepositoryAndOrganization(t *t
 		Enterprise: "my-enterprise",
 		Events:     []string{"workflow_run"},
 	}}, websocketSubscriberConfigs(enterpriseVars))
+}
+
+func TestReconciliationNotifierRefreshesCommittedCountsAndPreservesEvent(t *testing.T) {
+	for _, eventType := range []string{"run", "job"} {
+		t.Run(eventType, func(t *testing.T) {
+			events := []models.WorkflowUpdateEvent{}
+			refreshes := 0
+			notify := reconciliationNotifier(func() {
+				refreshes++
+				assert.Empty(t, events, "count refresh should be requested before list notification")
+			}, func(update models.WorkflowUpdateEvent) {
+				events = append(events, update)
+			})
+			update := models.WorkflowUpdateEvent{Type: eventType, Action: "completed", Status: "completed", ID: 42}
+			notify(update)
+			assert.Equal(t, 1, refreshes)
+			assert.Equal(t, []models.WorkflowUpdateEvent{update}, events)
+		})
+	}
 }

@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useReducer, useRef } from 'react'
 import { ChevronDown, ChevronRight, ExternalLink, Loader2 } from 'lucide-react'
 import { StatusBadge } from './StatusBadge'
 import type { WorkflowRun, WorkflowJob, WorkflowRunsResponse } from '../api/types'
@@ -101,8 +101,10 @@ function JobRow({ job, currentAttempt }: { job: WorkflowJob; currentAttempt?: nu
   )
 }
 
-function RunRow({ run, refresh, connected }: { run: WorkflowRun; refresh: number; connected: boolean }) {
-  const [expanded, setExpanded] = useState(false)
+function RunRow({ run, refresh, connected, expanded, onToggle }: {
+  run: WorkflowRun; refresh: number; connected: boolean; expanded: boolean; onToggle: (removesFocus: boolean) => void
+}) {
+  const detailsRef = useRef<HTMLTableRowElement>(null)
   const [jobs, setJobs] = useState<WorkflowJob[] | null>(null)
   const [failed, setFailed] = useState(false)
 
@@ -124,7 +126,7 @@ function RunRow({ run, refresh, connected }: { run: WorkflowRun; refresh: number
     <>
       <tr
         className="cursor-pointer border-t border-gray-800 transition-colors hover:bg-gray-800/50"
-        onClick={() => setExpanded((e) => !e)}
+        onClick={() => onToggle(expanded && (detailsRef.current?.contains(document.activeElement) ?? false))}
       >
         <td className="w-8 py-3 pl-4 pr-1 text-gray-500">
           {expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
@@ -162,7 +164,7 @@ function RunRow({ run, refresh, connected }: { run: WorkflowRun; refresh: number
         </td>
       </tr>
       {expanded && (
-        <tr>
+        <tr ref={detailsRef}>
           <td colSpan={8} className="p-0">
             {failed && (
               <div role="status" className="px-10 py-2 text-xs text-amber-400">
@@ -202,48 +204,119 @@ function RunRow({ run, refresh, connected }: { run: WorkflowRun; refresh: number
   )
 }
 
-export function WorkflowTable({ ready, refreshSignal, repo, status, connected = false }: {
+type TableState = {
+  page: number
+  pagination?: WorkflowRunsResponse['pagination']
+  runs: WorkflowRun[] | null
+  pending: WorkflowRunsResponse | null
+  failed: boolean
+  expanded: ReadonlySet<number>
+  focused: boolean
+}
+
+type TableAction =
+  | { type: 'success'; page: number; response: WorkflowRunsResponse; focused: boolean }
+  | { type: 'failure'; page: number }
+  | { type: 'navigate'; offset: number }
+  | { type: 'toggle'; id: number; focused: boolean }
+  | { type: 'focus'; focused: boolean }
+
+const initialTable: TableState = {
+  page: 1, runs: null, pending: null, failed: false, expanded: new Set<number>(), focused: false,
+}
+
+function navigate(state: TableState, page: number): TableState {
+  return { ...initialTable, page, pagination: state.pagination }
+}
+
+function inspecting(state: TableState): boolean {
+  return state.expanded.size > 0 || state.focused
+}
+
+function applyLatest(state: TableState, response: WorkflowRunsResponse): TableState {
+  const lastPage = Math.max(1, response.pagination.total_pages)
+  if (state.page > lastPage) {
+    return navigate({ ...state, pagination: response.pagination }, lastPage)
+  }
+  return {
+    ...state, pagination: response.pagination, runs: response.workflow_runs ?? [], pending: null,
+  }
+}
+
+function releaseInspection(state: TableState): TableState {
+  return inspecting(state) || !state.pending ? state : applyLatest(state, state.pending)
+}
+
+function tableReducer(state: TableState, action: TableAction): TableState {
+  switch (action.type) {
+    case 'success': {
+      if (state.page !== action.page) return state
+      const { response } = action
+      const current = { ...state, pagination: response.pagination, failed: false, focused: action.focused }
+      if (!inspecting(current) || !state.runs) return applyLatest(current, response)
+      const nextRuns = response.workflow_runs ?? []
+      const membershipChanged = state.runs.length !== nextRuns.length ||
+        state.runs.some((run, index) => run.id !== nextRuns[index].id)
+      if (!membershipChanged && state.page <= Math.max(1, response.pagination.total_pages)) {
+        return applyLatest(current, response)
+      }
+      // Hold only the displayed membership/order while inspecting. Rows still
+      // present receive new data; missing rows retain their last observation.
+      // Keep ingesting refreshes, replacing the single pending results page.
+      const latestByID = new Map(nextRuns.map(run => [run.id, run]))
+      return { ...current, runs: state.runs.map(run => latestByID.get(run.id) ?? run), pending: response }
+    }
+    case 'failure':
+      return state.page === action.page ? { ...state, failed: true } : state
+    case 'navigate': {
+      // User-initiated navigation is never blocked by inspection.
+      const page = state.page + action.offset
+      const lastPage = Math.max(1, state.pagination?.total_pages ?? 1)
+      if (page < 1 || (action.offset > 0 && page > lastPage)) return state
+      return navigate(state, page)
+    }
+    case 'toggle': {
+      const expanded = new Set(state.expanded)
+      if (expanded.has(action.id)) expanded.delete(action.id)
+      else expanded.add(action.id)
+      return releaseInspection({ ...state, expanded, focused: action.focused })
+    }
+    case 'focus':
+      return action.focused === state.focused ? state : releaseInspection({ ...state, focused: action.focused })
+  }
+}
+
+type WorkflowTableProps = {
   ready: boolean; refreshSignal: number; repo: string; status: string; connected?: boolean
-}) {
-  const [page, setPage] = useState(1)
-  const scopeKey = JSON.stringify([repo, status])
-  const queryKey = JSON.stringify([page, repo, status])
-  const [snapshot, setSnapshot] = useState<{
-    key: string; data: WorkflowRunsResponse
-  } | null>(null)
-  const [pageInfo, setPageInfo] = useState<{
-    scope: string; pagination: WorkflowRunsResponse['pagination']
-  } | null>(null)
-  const [failedKey, setFailedKey] = useState<string | null>(null)
+}
+
+export function WorkflowTable(props: WorkflowTableProps) {
+  // An intentional filter change ends inspection and starts at page one.
+  return <WorkflowTableScope key={JSON.stringify([props.repo, props.status])} {...props} />
+}
+
+function WorkflowTableScope({ ready, refreshSignal, repo, status, connected = false }: WorkflowTableProps) {
+  const tbodyRef = useRef<HTMLTableSectionElement>(null)
+  const [state, dispatch] = useReducer(tableReducer, initialTable)
+  const { page, pagination, runs, failed, pending, expanded } = state
 
   const load = useCallback(async (signal: AbortSignal) => {
     try {
       const response = await getWorkflowRuns(page, 15, repo, status, signal)
       if (signal.aborted) return
-      // Even an out-of-range successful response has authoritative
-      // navigation metadata for this filter scope.
-      setPageInfo({ scope: scopeKey, pagination: response.pagination })
-      setFailedKey(null)
-      const lastPage = Math.max(1, response.pagination.total_pages)
-      if (page > lastPage) {
-        setPage(lastPage)
-        return
-      }
-      setSnapshot({ key: queryKey, data: response })
+      // Focus removal (e.g. by a nested jobs refresh) may not emit a
+      // blur event. Observe the actual DOM before deciding to retain rows.
+      dispatch({ type: 'success', page, response, focused: tbodyRef.current?.contains(document.activeElement) ?? false })
     } catch (err) {
       if (signal.aborted) return
       console.error('Failed to load workflow runs', err)
-      setFailedKey(queryKey)
+      dispatch({ type: 'failure', page })
     }
-  }, [page, repo, status, queryKey, scopeKey])
+  }, [page, repo, status])
 
   useQueuedRefresh(ready, load, refreshSignal, connected, 0, { refreshOnDisconnect: false })
 
-  const current = snapshot?.key === queryKey ? snapshot : null
-  const runs = current?.data?.workflow_runs ?? []
-  const pagination = pageInfo?.scope === scopeKey ? pageInfo.pagination : undefined
-  const failed = failedKey === queryKey
-  const loading = !current?.data && !failed
+  const loading = runs === null && !failed
   const totalPages = pagination?.total_pages ?? 1
 
   return (
@@ -261,7 +334,7 @@ export function WorkflowTable({ ready, refreshSignal, repo, status, connected = 
           <div className="flex items-center gap-1">
             <button
               disabled={page <= 1}
-              onClick={() => setPage((p) => p - 1)}
+              onClick={() => dispatch({ type: 'navigate', offset: -1 })}
               className="rounded-md px-3 py-2 text-xs text-gray-400 hover:bg-gray-800 disabled:opacity-30 disabled:cursor-not-allowed"
             >
               Previous
@@ -271,7 +344,7 @@ export function WorkflowTable({ ready, refreshSignal, repo, status, connected = 
             </span>
             <button
               disabled={page >= totalPages}
-              onClick={() => setPage((p) => p + 1)}
+              onClick={() => dispatch({ type: 'navigate', offset: 1 })}
               className="rounded-md px-3 py-2 text-xs text-gray-400 hover:bg-gray-800 disabled:opacity-30 disabled:cursor-not-allowed"
             >
               Next
@@ -280,6 +353,12 @@ export function WorkflowTable({ ready, refreshSignal, repo, status, connected = 
         )}
       </div>
 
+      {pending && (
+        <p role="status" className="mb-2 text-xs text-gray-400">
+          Keeping inspected workflow rows in place. Some rows may be from the previous results.
+          Collapse open runs and move focus outside the table to show the latest results.
+        </p>
+      )}
       {failed && (
         <p role="status" className="mb-2 text-xs text-amber-400">
           Could not refresh workflow runs. Retrying automatically.
@@ -300,21 +379,31 @@ export function WorkflowTable({ ready, refreshSignal, repo, status, connected = 
               <th className="py-3 px-3">Created</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody
+            ref={tbodyRef}
+            onFocus={() => dispatch({ type: 'focus', focused: true })}
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget)) dispatch({ type: 'focus', focused: false })
+            }}
+          >
             {loading ? (
               <tr>
                 <td colSpan={8} className="py-12 text-center">
                   <Loader2 className="mx-auto h-6 w-6 animate-spin text-gray-500" />
                 </td>
               </tr>
-            ) : !current?.data ? null : runs.length === 0 ? (
+            ) : runs === null ? null : runs.length === 0 ? (
               <tr>
                 <td colSpan={8} className="py-12 text-center text-sm text-gray-600">
                   No workflow runs found
                 </td>
               </tr>
             ) : (
-              runs.map((run) => <RunRow key={run.id} run={run} refresh={refreshSignal} connected={connected} />)
+              runs.map(run => <RunRow key={run.id} run={run} refresh={refreshSignal} connected={connected}
+                expanded={expanded.has(run.id)} onToggle={removesFocus => dispatch({
+                  type: 'toggle', id: run.id,
+                  focused: !removesFocus && (tbodyRef.current?.contains(document.activeElement) ?? false),
+                })} />)
             )}
           </tbody>
         </table>

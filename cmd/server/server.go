@@ -35,6 +35,16 @@ func (a ingestAdapter) Ingest(ctx context.Context, eventType, deliveryID string,
 	return ghws.IngestResult{Status: r.Status, Message: r.Message, QueueFull: r.QueueFull}
 }
 
+// reconciliationNotifier is invoked only after a repaired run/job has committed.
+// It signals the same coalesced current-count refresh used by webhook writes;
+// it does not sample or append history itself.
+func reconciliationNotifier(refreshCounts func(), notify func(models.WorkflowUpdateEvent)) func(models.WorkflowUpdateEvent) {
+	return func(update models.WorkflowUpdateEvent) {
+		refreshCounts()
+		notify(update)
+	}
+}
+
 // SetupAndRun configures the router and starts the server
 func SetupAndRun(staticFS embed.FS) {
 	cfg, err := config.NewConfig()
@@ -88,12 +98,13 @@ func SetupAndRun(staticFS embed.FS) {
 
 	handlers.InitSSEHandler()
 	sseHandler := handlers.GetSSEHandler()
-	webhookHandler := handlers.NewWebhookHandlerWithCountRefresh(cfg, db, classifier, func() {
+	requestCountRefresh := func() {
 		// Without a connected viewer the periodic sample is sufficient.
 		if sseHandler.SubscriberCount() > 0 {
 			metricsService.RequestCountRefresh()
 		}
-	})
+	}
+	webhookHandler := handlers.NewWebhookHandlerWithCountRefresh(cfg, db, classifier, requestCountRefresh)
 	apiHandler := handlers.NewAPIHandler(cfg, db)
 	metricsHandler := handlers.NewMetricsHandler()
 
@@ -105,7 +116,7 @@ func SetupAndRun(staticFS embed.FS) {
 			db, cfg.Vars.GitHubHost, cfg.Vars.RunReconciliationToken,
 			time.Duration(cfg.Vars.RunReconciliationIntervalMinutes)*time.Minute,
 			time.Duration(cfg.Vars.RunReconciliationMinAgeMinutes)*time.Minute,
-			handlers.SendWorkflowUpdate,
+			reconciliationNotifier(requestCountRefresh, handlers.SendWorkflowUpdate),
 		)
 		if err != nil {
 			logger.Logger.Fatal("Invalid workflow run reconciliation configuration", zap.Error(err))

@@ -3,6 +3,7 @@ package handlers
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -62,4 +63,32 @@ func TestExternalCheckVerificationAPIRouteUsesExistingProtection(t *testing.T) {
 	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/external-checks/12/41/verification", nil))
 	require.Equal(t, http.StatusForbidden, w.Code)
 	db.AssertNotCalled(t, "GetExternalCheckVerification", mock.Anything, mock.Anything, mock.Anything)
+}
+
+func TestExternalCheckVerificationAPIReportsValidationAndStorageErrors(t *testing.T) {
+	router, db, cfg := setupAPITest()
+	cfg.Vars.ExternalCheckReconciliationEnabled = true
+	router.GET("/api/external-checks/:repository_id/:check_run_id/verification", NewAPIHandler(cfg, db).GetExternalCheckVerification())
+	for _, identity := range []string{"0/41", "invalid/41", "-1/41", "12/0", "12/invalid", "12/-1"} {
+		t.Run(identity, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/external-checks/"+identity+"/verification", nil))
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			var response map[string]any
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+			require.Equal(t, "Invalid check identity", response["error"])
+			require.NotContains(t, response, "verification")
+		})
+	}
+	db.AssertNotCalled(t, "GetExternalCheckVerification", mock.Anything, mock.Anything, mock.Anything)
+	db.On("GetExternalCheckVerification", mock.Anything, int64(12), int64(41)).
+		Return(models.ExternalCheckVerification{}, errors.New("fixture storage failure")).Once()
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/external-checks/12/41/verification", nil))
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	var response map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	require.Equal(t, "Failed to retrieve external verification", response["error"])
+	require.NotContains(t, response, "verification")
+	db.AssertExpectations(t)
 }
