@@ -27,17 +27,16 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Frontend lint
-        run: cd frontend && npm ci && npm run lint
+      - name: Validate and build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run lint
+          npm test
+          npm run build
 
-      - name: Frontend test
-        run: cd frontend && npm test
-
-      - name: Install dependencies
-        run: make deps
-
-      - name: Build
-        run: make build
+      - name: Build backend
+        run: make build-backend
 
       - name: Test
         run: make test
