@@ -9,7 +9,8 @@ import (
 	"github.com/gateixeira/live-actions/models"
 )
 
-// StoreWebhookEvent stores a webhook event in the database
+// StoreWebhookEvent is the legacy spill helper. It cannot overwrite a
+// delivery protected by an immutable admission receipt.
 func (db *DBWrapper) StoreWebhookEvent(ctx context.Context, event *models.OrderedEvent) error {
 	var err error
 	maxRetries := 3
@@ -30,10 +31,12 @@ func (db *DBWrapper) StoreWebhookEvent(ctx context.Context, event *models.Ordere
 	}
 
 	for range maxRetries {
-		_, err = db.writeDB.ExecContext(ctx,
+		var result sql.Result
+		result, err = db.writeDB.ExecContext(ctx,
 			`INSERT INTO webhook_events (delivery_id, event_type, sequence_id, 
             github_timestamp, received_at, processed_at, raw_payload, status, ordering_key, status_priority) 
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE NOT EXISTS (SELECT 1 FROM webhook_admission_receipts WHERE delivery_id = ?)
             ON CONFLICT (delivery_id) DO UPDATE SET
                 event_type = excluded.event_type,
                 sequence_id = excluded.sequence_id,
@@ -43,7 +46,8 @@ func (db *DBWrapper) StoreWebhookEvent(ctx context.Context, event *models.Ordere
                 raw_payload = excluded.raw_payload,
                 status = excluded.status,
                 ordering_key = excluded.ordering_key,
-                status_priority = excluded.status_priority`,
+                status_priority = excluded.status_priority,
+                failure_reason = NULL`,
 			event.Sequence.DeliveryID,
 			event.EventType,
 			event.Sequence.SequenceID,
@@ -54,8 +58,16 @@ func (db *DBWrapper) StoreWebhookEvent(ctx context.Context, event *models.Ordere
 			status,
 			event.OrderingKey,
 			event.StatusPriority,
+			event.Sequence.DeliveryID,
 		)
 		if err == nil {
+			n, affectedErr := result.RowsAffected()
+			if affectedErr != nil {
+				return affectedErr
+			}
+			if n != 1 {
+				return ErrAdmissionState
+			}
 			break
 		}
 		time.Sleep(time.Millisecond * 100)
@@ -68,7 +80,8 @@ func (db *DBWrapper) StoreWebhookEvent(ctx context.Context, event *models.Ordere
 // transaction. This is significantly faster than calling StoreWebhookEvent
 // per-event because SQLite's per-commit fsync cost is amortized across the
 // whole batch. Conflicts on delivery_id are resolved by overwriting the
-// existing row, matching StoreWebhookEvent's UPSERT semantics.
+// existing legacy row, matching StoreWebhookEvent's UPSERT semantics.
+// Admitted deliveries are immutable and reject this API.
 //
 // Returns nil for an empty input.
 func (db *DBWrapper) StoreWebhookEvents(ctx context.Context, events []*models.OrderedEvent) error {
@@ -84,7 +97,8 @@ func (db *DBWrapper) StoreWebhookEvents(ctx context.Context, events []*models.Or
 
 	stmt, err := tx.PrepareContext(ctx, `INSERT INTO webhook_events (delivery_id, event_type, sequence_id,
             github_timestamp, received_at, processed_at, raw_payload, status, ordering_key, status_priority)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE NOT EXISTS (SELECT 1 FROM webhook_admission_receipts WHERE delivery_id = ?)
             ON CONFLICT (delivery_id) DO UPDATE SET
                 event_type = excluded.event_type,
                 sequence_id = excluded.sequence_id,
@@ -94,7 +108,8 @@ func (db *DBWrapper) StoreWebhookEvents(ctx context.Context, events []*models.Or
                 raw_payload = excluded.raw_payload,
                 status = excluded.status,
                 ordering_key = excluded.ordering_key,
-                status_priority = excluded.status_priority`)
+                status_priority = excluded.status_priority,
+                failure_reason = NULL`)
 	if err != nil {
 		return fmt.Errorf("failed to prepare batch insert: %w", err)
 	}
@@ -120,7 +135,7 @@ func (db *DBWrapper) StoreWebhookEvents(ctx context.Context, events []*models.Or
 			processedAt = event.ProcessedAt.Format(time.RFC3339)
 		}
 
-		if _, err := stmt.ExecContext(ctx,
+		result, err := stmt.ExecContext(ctx,
 			event.Sequence.DeliveryID,
 			event.EventType,
 			event.Sequence.SequenceID,
@@ -131,8 +146,17 @@ func (db *DBWrapper) StoreWebhookEvents(ctx context.Context, events []*models.Or
 			status,
 			event.OrderingKey,
 			event.StatusPriority,
-		); err != nil {
+			event.Sequence.DeliveryID,
+		)
+		if err != nil {
 			return fmt.Errorf("failed to exec batch insert (delivery_id=%s): %w", event.Sequence.DeliveryID, err)
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return ErrAdmissionState
 		}
 	}
 
@@ -182,7 +206,7 @@ func (db *DBWrapper) GetPendingEventsGrouped(ctx context.Context, limit int) ([]
 	var events []*models.OrderedEvent
 	for rows.Next() {
 		var event models.OrderedEvent
-		var rawPayload string
+		var rawPayload sql.NullString
 		var timestampStr, receivedAtStr string
 		var processedAt sql.NullString
 
@@ -208,7 +232,9 @@ func (db *DBWrapper) GetPendingEventsGrouped(ctx context.Context, limit int) ([]
 			t := parseTime(processedAt.String)
 			event.ProcessedAt = &t
 		}
-		event.RawPayload = []byte(rawPayload)
+		if rawPayload.Valid {
+			event.RawPayload = []byte(rawPayload.String)
+		}
 		event.Persisted = true
 
 		events = append(events, &event)
@@ -245,7 +271,7 @@ func (db *DBWrapper) GetPendingEventsByAge(ctx context.Context, maxAge time.Dura
 	var events []*models.OrderedEvent
 	for rows.Next() {
 		var event models.OrderedEvent
-		var rawPayload string
+		var rawPayload sql.NullString
 		var processedAt sql.NullString
 		var timestampStr, receivedAtStr string
 
@@ -271,7 +297,9 @@ func (db *DBWrapper) GetPendingEventsByAge(ctx context.Context, maxAge time.Dura
 			t := parseTime(processedAt.String)
 			event.ProcessedAt = &t
 		}
-		event.RawPayload = []byte(rawPayload)
+		if rawPayload.Valid {
+			event.RawPayload = []byte(rawPayload.String)
+		}
 		event.Persisted = true
 
 		events = append(events, &event)
@@ -285,24 +313,11 @@ func (db *DBWrapper) GetPendingEventsByAge(ctx context.Context, maxAge time.Dura
 }
 
 func (db *DBWrapper) MarkEventProcessed(ctx context.Context, deliveryID string) error {
-	now := time.Now().Format(time.RFC3339)
-	_, err := db.writeDB.ExecContext(ctx,
-		"UPDATE webhook_events SET status = 'processed', processed_at = ?, raw_payload = NULL WHERE delivery_id = ?",
-		now, deliveryID)
-	if err != nil {
-		return fmt.Errorf("failed to mark event as processed: %w", err)
-	}
-	return nil
+	return db.finishWebhookEvent(ctx, deliveryID, AdmissionProcessed, "")
 }
 
-func (db *DBWrapper) MarkEventFailed(ctx context.Context, deliveryID string) error {
-	_, err := db.writeDB.ExecContext(ctx,
-		"UPDATE webhook_events SET status = 'failed' WHERE delivery_id = ?",
-		deliveryID)
-	if err != nil {
-		return fmt.Errorf("failed to mark event as failed: %w", err)
-	}
-	return nil
+func (db *DBWrapper) MarkEventFailed(ctx context.Context, deliveryID string, reason WebhookFailureReason) error {
+	return db.finishWebhookEvent(ctx, deliveryID, AdmissionFailed, reason)
 }
 
 // DeferEventRetry keeps the original delivery and native timestamps intact.

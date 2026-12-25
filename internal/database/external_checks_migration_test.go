@@ -54,7 +54,7 @@ func TestExternalChecksUpgradeExistingDatabase(t *testing.T) {
 
 	var versions int
 	require.NoError(t, r.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&versions))
-	require.Equal(t, 17, versions)
+	require.Equal(t, 18, versions)
 	for _, name := range []string{"idx_webhook_events_status_received_jd", "idx_webhook_events_status_retry_after", "idx_webhook_events_pending_key_retry", "idx_workflow_runs_status"} {
 		var count int
 		require.NoError(t, r.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?", name).Scan(&count))

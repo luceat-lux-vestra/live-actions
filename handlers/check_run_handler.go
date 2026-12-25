@@ -89,6 +89,10 @@ func (h *CheckRunHandler) GetStatusPriority(data []byte) (int, error) {
 // HandleEvent saves the typed observation with the original receipt time and
 // invalidates the view only after a successful, nonduplicate insert.
 func (h *CheckRunHandler) HandleEvent(data []byte, sequence *models.EventSequence) error {
+	return h.HandleEventContext(context.Background(), data, sequence)
+}
+
+func (h *CheckRunHandler) HandleEventContext(ctx context.Context, data []byte, sequence *models.EventSequence) error {
 	event, err := decodeCheckObservation(data)
 	if errors.Is(err, errIgnoredCheckAction) {
 		return nil
@@ -99,7 +103,7 @@ func (h *CheckRunHandler) HandleEvent(data []byte, sequence *models.EventSequenc
 	if sequence == nil || strings.TrimSpace(sequence.DeliveryID) == "" || sequence.ReceivedAt.IsZero() {
 		return fmt.Errorf("missing check_run delivery metadata: %w", services.ErrPermanent)
 	}
-	inserted, err := h.db.StoreCheckRunObservation(context.Background(), event, sequence.DeliveryID, sequence.ReceivedAt)
+	inserted, err := h.db.StoreCheckRunObservation(ctx, event, sequence.DeliveryID, sequence.ReceivedAt)
 	if err != nil {
 		return fmt.Errorf("store check_run observation: %w", err)
 	}

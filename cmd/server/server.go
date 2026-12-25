@@ -210,11 +210,11 @@ func SetupAndRun(staticFS embed.FS) {
 	}
 
 	// Setup graceful shutdown
-	gracefulShutdown := NewGracefulShutdown(srv, 30*time.Second)
+	gracefulShutdown := NewGracefulShutdown(srv, 30*time.Second, webhookHandler.CloseAdmission)
 
 	go cleanupService.Start()
 	go metricsService.Start()
-	go gracefulShutdown.Start()
+	gracefulShutdown.Start()
 
 	// Optional: open a WebSocket relay subscription so deliveries can flow
 	// without a publicly reachable HTTP endpoint.

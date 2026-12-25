@@ -27,6 +27,10 @@ func (h *WorkflowRunHandler) GetEventType() string {
 }
 
 func (h *WorkflowRunHandler) HandleEvent(eventData []byte, sequence *models.EventSequence) error {
+	return h.HandleEventContext(context.Background(), eventData, sequence)
+}
+
+func (h *WorkflowRunHandler) HandleEventContext(ctx context.Context, eventData []byte, sequence *models.EventSequence) error {
 	var event models.WorkflowRunEvent
 	if err := json.Unmarshal(eventData, &event); err != nil {
 		logger.Logger.Error("Failed to parse workflow_run JSON payload",
@@ -61,7 +65,7 @@ func (h *WorkflowRunHandler) HandleEvent(eventData []byte, sequence *models.Even
 		zap.Time("received_at", sequence.ReceivedAt))
 
 	// Store run data in database with atomicity checks
-	updated, err := h.db.AddOrUpdateRun(context.TODO(), event.WorkflowRun, sequence.Timestamp)
+	updated, err := h.db.AddOrUpdateRunForDelivery(ctx, event.WorkflowRun, sequence.Timestamp, sequence.DeliveryID)
 	if err != nil {
 		logger.Logger.Error("Error saving run to database",
 			zap.Error(err),

@@ -65,6 +65,12 @@ func (db *DBWrapper) AddOrUpdateJob(ctx context.Context, workflowJob models.Work
 // MutateWorkflowJob returns the state observed by the write transaction,
 // distinguishing attempt-only enrichment from lifecycle writes.
 func (db *DBWrapper) MutateWorkflowJob(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time) (JobMutationResult, error) {
+	return db.MutateWorkflowJobForDelivery(ctx, workflowJob, eventTimestamp, "")
+}
+
+// MutateWorkflowJobForDelivery prevents repeating the exact native effect of
+// an admitted GUID when a process stopped before terminal receipt completion.
+func (db *DBWrapper) MutateWorkflowJobForDelivery(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time, deliveryID string) (JobMutationResult, error) {
 	incomingPrio, ok := models.JobStatusPriority(workflowJob.Status)
 	if !ok || workflowJob.RunAttempt < 0 {
 		// Defence in depth: handlers reject unknown statuses up-front, but
@@ -74,8 +80,16 @@ func (db *DBWrapper) MutateWorkflowJob(ctx context.Context, workflowJob models.W
 
 	tx, err := db.writeDB.BeginTx(ctx, nil)
 	if err != nil {
-		time.Sleep(time.Millisecond * 100)
 		return JobMutationResult{}, fmt.Errorf("failed to start transaction: %w", err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+	tracked, committed, err := nativeMutationReceipt(ctx, tx, deliveryID, "workflow_job", fmt.Sprintf("job_%d", workflowJob.ID))
+	if err != nil {
+		return JobMutationResult{}, err
+	}
+	if committed {
+		return JobMutationResult{}, nil
 	}
 
 	var existingStatus, existingConclusion string
@@ -120,7 +134,7 @@ func (db *DBWrapper) MutateWorkflowJob(ctx context.Context, workflowJob models.W
 				_ = tx.Rollback()
 				return JobMutationResult{}, err
 			}
-			if err := tx.Commit(); err != nil {
+			if err := commitNativeMutation(ctx, tx, deliveryID, tracked); err != nil {
 				return JobMutationResult{}, err
 			}
 			return JobMutationResult{Changed: true, LifecycleWrite: true, PreviousStatus: existing}, nil
@@ -137,7 +151,7 @@ func (db *DBWrapper) MutateWorkflowJob(ctx context.Context, workflowJob models.W
 				_ = tx.Rollback()
 				return JobMutationResult{}, err
 			}
-			if err := tx.Commit(); err != nil {
+			if err := commitNativeMutation(ctx, tx, deliveryID, tracked); err != nil {
 				return JobMutationResult{}, err
 			}
 			return JobMutationResult{Changed: true, PreviousStatus: existing}, nil
@@ -159,7 +173,7 @@ func (db *DBWrapper) MutateWorkflowJob(ctx context.Context, workflowJob models.W
 		}
 	}
 
-	_, err = tx.Exec(
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO workflow_jobs (id, name, status, labels, html_url, conclusion, created_at, started_at, completed_at, updated_at, run_id, run_attempt)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?)
 		ON CONFLICT (id) DO UPDATE SET
@@ -183,7 +197,7 @@ func (db *DBWrapper) MutateWorkflowJob(ctx context.Context, workflowJob models.W
 		return JobMutationResult{}, fmt.Errorf("failed to execute upsert: %w", err)
 	}
 
-	if err = tx.Commit(); err != nil {
+	if err = commitNativeMutation(ctx, tx, deliveryID, tracked); err != nil {
 		return JobMutationResult{}, fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
@@ -194,6 +208,10 @@ func (db *DBWrapper) MutateWorkflowJob(ctx context.Context, workflowJob models.W
 // lifecycle rules within one attempt. A higher known attempt supersedes an
 // earlier attempt; missing attempt metadata must not overwrite a known attempt.
 func (db *DBWrapper) AddOrUpdateRun(ctx context.Context, workflowRun models.WorkflowRun, eventTimestamp time.Time) (bool, error) {
+	return db.AddOrUpdateRunForDelivery(ctx, workflowRun, eventTimestamp, "")
+}
+
+func (db *DBWrapper) AddOrUpdateRunForDelivery(ctx context.Context, workflowRun models.WorkflowRun, eventTimestamp time.Time, deliveryID string) (bool, error) {
 	incomingPrio, ok := models.RunStatusPriority(workflowRun.Status)
 	if !ok || workflowRun.RunAttempt < 0 {
 		return false, nil
@@ -202,6 +220,15 @@ func (db *DBWrapper) AddOrUpdateRun(ctx context.Context, workflowRun models.Work
 	tx, err := db.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return false, fmt.Errorf("failed to start transaction: %w", err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+	tracked, committed, err := nativeMutationReceipt(ctx, tx, deliveryID, "workflow_run", fmt.Sprintf("run_%d", workflowRun.ID))
+	if err != nil {
+		return false, err
+	}
+	if committed {
+		return false, nil
 	}
 
 	var existingStatus, existingConclusion string
@@ -233,7 +260,7 @@ func (db *DBWrapper) AddOrUpdateRun(ctx context.Context, workflowRun models.Work
 				_ = tx.Rollback()
 				return false, err
 			}
-			return true, tx.Commit()
+			return true, commitNativeMutation(ctx, tx, deliveryID, tracked)
 		}
 		newAttempt := existingAttempt > 0 && workflowRun.RunAttempt > existingAttempt
 		if existingAttempt == 0 && workflowRun.RunAttempt > 0 {
@@ -256,7 +283,7 @@ func (db *DBWrapper) AddOrUpdateRun(ctx context.Context, workflowRun models.Work
 		}
 	}
 
-	_, err = tx.Exec(
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO workflow_runs (id, name, status, repository,
 		html_url, display_title, conclusion, created_at, run_started_at, updated_at, run_attempt)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -281,7 +308,7 @@ func (db *DBWrapper) AddOrUpdateRun(ctx context.Context, workflowRun models.Work
 		return false, fmt.Errorf("failed to execute upsert: %w", err)
 	}
 
-	if err = tx.Commit(); err != nil {
+	if err = commitNativeMutation(ctx, tx, deliveryID, tracked); err != nil {
 		return false, fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
@@ -500,7 +527,7 @@ func (db *DBWrapper) CleanupOldData(ctx context.Context, retentionPeriod time.Du
 		return 0, 0, 0, fmt.Errorf("failed to get affected runs count: %w", err)
 	}
 
-	eventResult, err := tx.Exec("DELETE FROM webhook_events WHERE processed_at < ?", cutoffTime)
+	eventResult, err := tx.ExecContext(ctx, "DELETE FROM webhook_events WHERE status='processed' AND julianday(processed_at) < julianday(?)", cutoffTime)
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("failed to delete old webhook events: %w", err)
 	}
@@ -508,6 +535,14 @@ func (db *DBWrapper) CleanupOldData(ctx context.Context, retentionPeriod time.Du
 	deletedEvents, err := eventResult.RowsAffected()
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("failed to get affected events count: %w", err)
+	}
+
+	// Keep compact successful receipts for at least seven days, independently
+	// of ordinary domain retention. Never age out pending/failed receipts.
+	receiptCutoff := time.Now().UTC().Add(-max(retentionPeriod, 7*24*time.Hour))
+	if _, err := tx.ExecContext(ctx, `DELETE FROM webhook_admission_receipts
+        WHERE outcome='processed' AND julianday(terminal_at) < julianday(?)`, receiptCutoff.Format(time.RFC3339Nano)); err != nil {
+		return 0, 0, 0, fmt.Errorf("failed to expire successful webhook receipts: %w", err)
 	}
 
 	// Expire whole check identities, never just their earlier evidence.

@@ -72,7 +72,7 @@ func NewRegistry() *Registry {
 
 		IngestQueueCapacity: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "live_actions_ingest_queue_capacity",
-			Help: "Maximum number of events the in-memory ingest queue can buffer",
+			Help: "Maximum concurrent webhook admission reservations",
 		}),
 
 		FlushBatchDurationSeconds: prometheus.NewHistogram(prometheus.HistogramOpts{
@@ -83,7 +83,7 @@ func NewRegistry() *Registry {
 
 		FlushBatchEvents: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "live_actions_flush_batch_events",
-			Help:    "Number of events processed in a single flushReadyEvents tick",
+			Help:    "Number of eligible events attempted during a single flushReadyEvents tick",
 			Buckets: prometheus.ExponentialBuckets(1, 2, 14), // 1 .. ~8k
 		}),
 
@@ -144,7 +144,7 @@ func (r *Registry) ResetJobsByLabel() {
 func (r *Registry) RegisterIngestQueueDepth(depth func() float64) {
 	g := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "live_actions_ingest_queue_depth",
-		Help: "Current number of events buffered in the in-memory ingest queue",
+		Help: "Current in-flight webhook admission reservations",
 	}, depth)
 	_ = prometheus.Register(g)
 }

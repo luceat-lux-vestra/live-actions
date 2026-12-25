@@ -30,7 +30,8 @@ func TestSignedReviewActivityDelivery(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = r.Close(); _ = w.Close() })
 	db := database.NewDBWrapper(w, r)
-	h := &WebhookHandler{db: db}
+	h := NewWebhookHandler(cfg, db)
+	defer h.Shutdown()
 	router.POST("/webhook", ValidateGitHubWebhook(cfg), h.Handle())
 
 	for _, tc := range []struct {

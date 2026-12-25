@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gateixeira/live-actions/internal/config"
+	"github.com/gateixeira/live-actions/internal/database"
 	"github.com/gateixeira/live-actions/internal/services"
 	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
@@ -118,21 +119,23 @@ func ValidateGitHubWebhook(config *config.Config) gin.HandlerFunc {
 // independent of the transport (HTTP POST or WebSocket relay frame).
 // `Status` mirrors the HTTP status code semantics so a transport can map
 // it directly into its own response (HTTP status code, WS ack frame, etc.).
-//   - 202: accepted (queued or synchronously persisted)
-//   - 200: ignored (no handler registered for this event type)
+//   - 202: durably persisted pending work or synchronous metadata
+//   - 200: ignored event
+//   - 200: already processed delivery with matching fingerprint
 //   - 400: payload rejected (bad JSON, missing fields, unknown status)
 //   - 503: ingest unavailable (queue saturation or persistence failure); redelivery required
 //   - 500: internal failure not classified above
 type IngestResult struct {
-	Status    int
-	Message   string
-	Persisted bool // The accepted delivery was persisted synchronously.
-	QueueFull bool // The delivery was rejected because the ingest queue is saturated.
+	Status           int
+	Message          string
+	Persisted        bool // The accepted delivery was persisted synchronously.
+	AlreadyProcessed bool // Matching terminal duplicate, not an ignored event.
+	QueueFull        bool // Admission capacity exceeded.
 }
 
 // Ingest performs the transport-agnostic part of accepting a webhook
 // delivery: payload decoding, validation, extraction of ordering metadata
-// and enqueue onto the ordering service. Signature verification is the
+// and durable admission to the ordering service. Signature verification is the
 // caller's responsibility (HTTP middleware verifies HMAC; the WebSocket
 // relay is authenticated by token at connection time and does not need
 // per-frame verification).
@@ -140,9 +143,20 @@ func (h *WebhookHandler) Ingest(ctx context.Context, eventType, deliveryID strin
 	if eventType == "" {
 		return IngestResult{Status: http.StatusBadRequest, Message: "Missing event type"}
 	}
-	if deliveryID == "" {
-		return IngestResult{Status: http.StatusBadRequest, Message: "Missing delivery ID"}
+	if deliveryID == "" || len(deliveryID) > 200 {
+		return IngestResult{Status: http.StatusBadRequest, Message: "Invalid delivery ID"}
 	}
+	if len(body) > 10*1024*1024 {
+		return IngestResult{Status: http.StatusRequestEntityTooLarge, Message: "Request body too large"}
+	}
+
+	finish, err := h.orderingService.BeginAdmission()
+	if err != nil {
+		queueFull := errors.Is(err, services.ErrIngestQueueFull)
+		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "rejected_admission").Inc()
+		return IngestResult{Status: http.StatusServiceUnavailable, Message: "Webhook admission unavailable; redelivery required", QueueFull: queueFull}
+	}
+	defer finish()
 
 	// GitHub may send either application/json or application/x-www-form-urlencoded;
 	// only the form variant needs payload= unwrapping.
@@ -156,8 +170,7 @@ func (h *WebhookHandler) Ingest(ctx context.Context, eventType, deliveryID strin
 		const prefix = "payload="
 		if !strings.HasPrefix(decodedBody, prefix) {
 			logger.Logger.Error("URL-encoded payload does not start with expected prefix",
-				zap.String("expected_prefix", prefix),
-				zap.String("payload_start", decodedBody[:min(len(decodedBody), 50)]))
+				zap.String("expected_prefix", prefix))
 			return IngestResult{Status: http.StatusBadRequest, Message: "Invalid URL-encoded payload format"}
 		}
 		jsonData = []byte(decodedBody[len(prefix):])
@@ -172,8 +185,7 @@ func (h *WebhookHandler) Ingest(ctx context.Context, eventType, deliveryID strin
 	var payload map[string]interface{}
 	if err := json.Unmarshal(jsonData, &payload); err != nil {
 		logger.Logger.Error("Failed to parse JSON payload",
-			zap.Error(err),
-			zap.String("payload_start", string(jsonData[:min(len(jsonData), 100)])))
+			zap.Error(err))
 		return IngestResult{Status: http.StatusBadRequest, Message: "Invalid JSON payload"}
 	}
 
@@ -231,29 +243,31 @@ func (h *WebhookHandler) Ingest(ctx context.Context, eventType, deliveryID strin
 		StatusPriority: statusPriority,
 	}
 
-	if err := h.orderingService.AddEvent(orderedEvent); err != nil {
-		if errors.Is(err, services.ErrIngestQueueFull) {
-			logger.Logger.Error("Webhook ingest queue full; rejecting delivery",
-				zap.String("delivery_id", deliveryID),
-				zap.String("event_type", eventType))
-			metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "rejected_queue_full").Inc()
-			return IngestResult{Status: http.StatusServiceUnavailable, Message: "Server overloaded; manual redelivery required", QueueFull: true}
-		}
-		logger.Logger.Error("Failed to add event to ordering service", zap.Error(err))
-		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "rejected_invalid").Inc()
-		return IngestResult{Status: http.StatusInternalServerError, Message: "Failed to process event"}
+	admissionCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	outcome, err := h.orderingService.AdmitEvent(admissionCtx, orderedEvent, sha256.Sum256(body))
+	if err != nil {
+		// Do not log database errors or payload bodies at admission.
+		logger.Logger.Error("Webhook admission failed", zap.String("event_type", eventType), zap.String("delivery_id", deliveryID))
+		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "rejected_persistence").Inc()
+		return IngestResult{Status: http.StatusServiceUnavailable, Message: "Webhook admission failed; redelivery required", QueueFull: errors.Is(err, database.ErrAdmissionCapacity)}
 	}
-
-	metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "accepted").Inc()
-
-	logger.Logger.Debug("Event queued for ordered processing",
-		zap.String("event_type", orderedEvent.EventType),
-		zap.String("delivery_id", orderedEvent.Sequence.DeliveryID),
-		zap.String("ordering_key", orderedEvent.OrderingKey),
-		zap.Int("status_priority", orderedEvent.StatusPriority),
-	)
-
-	return IngestResult{Status: http.StatusAccepted, Message: "Event queued for processing"}
+	switch outcome {
+	case database.AdmissionNew, database.AdmissionPending:
+		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "accepted").Inc()
+		return IngestResult{Status: http.StatusAccepted, Message: "Event persisted for processing", Persisted: true}
+	case database.AdmissionProcessed:
+		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "duplicate_processed").Inc()
+		return IngestResult{Status: http.StatusOK, Message: "Event already processed", AlreadyProcessed: true}
+	case database.AdmissionConflict:
+		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "rejected_conflict").Inc()
+		return IngestResult{Status: http.StatusConflict, Message: "Delivery identity conflict"}
+	case database.AdmissionFailed:
+		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "duplicate_failed").Inc()
+		return IngestResult{Status: http.StatusUnprocessableEntity, Message: "Delivery previously failed; operator review required"}
+	default:
+		return IngestResult{Status: http.StatusServiceUnavailable, Message: "Webhook admission unavailable; redelivery required"}
+	}
 }
 
 // Handle processes incoming webhook events
@@ -285,8 +299,8 @@ func (h *WebhookHandler) Handle() gin.HandlerFunc {
 		switch {
 		case result.Status == http.StatusAccepted && result.Persisted:
 			c.JSON(result.Status, gin.H{"status": "persisted", "message": result.Message})
-		case result.Status == http.StatusAccepted:
-			c.JSON(result.Status, gin.H{"status": "queued", "message": result.Message})
+		case result.Status == http.StatusOK && result.AlreadyProcessed:
+			c.JSON(result.Status, gin.H{"status": "processed", "message": result.Message})
 		case result.Status == http.StatusOK:
 			c.JSON(result.Status, gin.H{"status": "ignored", "message": result.Message})
 		default:
@@ -298,10 +312,24 @@ func (h *WebhookHandler) Handle() gin.HandlerFunc {
 // A failed cold-path delivery must yield to other pending deliveries.
 const persistedEventRetryDelay = 30 * time.Second
 
+var errMissingReplayPayload = fmt.Errorf("persisted webhook payload missing: %w", services.ErrPermanent)
+
 func (h *WebhookHandler) processOrderedEvent(event *models.OrderedEvent) error {
-	// On the happy path the event arrives straight from the in-memory ingest
-	// channel and was never written to webhook_events; only spilled events
-	// (event.Persisted == true) need MarkEventProcessed/MarkEventFailed.
+	return h.processOrderedEventContext(context.Background(), event)
+}
+
+func (h *WebhookHandler) processOrderedEventContext(ctx context.Context, event *models.OrderedEvent) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// All admitted deliveries replay from SQLite. The legacy Persisted
+	// distinction is retained for focused processing tests and old spills.
+	if event.Persisted && len(event.RawPayload) == 0 {
+		logger.Logger.Warn("Persisted delivery has no replay payload", zap.String("delivery_id", event.Sequence.DeliveryID))
+		h.recordReplayFailure(ctx, event, errMissingReplayPayload)
+		return errMissingReplayPayload
+	}
 
 	handler, exists := h.handlers[event.EventType]
 
@@ -309,31 +337,40 @@ func (h *WebhookHandler) processOrderedEvent(event *models.OrderedEvent) error {
 		logger.Logger.Warn("No handler registered for event type", zap.String("event_type", event.EventType))
 		err := fmt.Errorf("event type %s: %w", event.EventType, services.ErrPermanent)
 		if event.Persisted {
-			h.recordReplayFailure(event, err)
+			h.recordReplayFailure(ctx, event, err)
 		}
 		return err
 	}
 
 	jsonData := event.RawPayload
 
-	err := handler.HandleEvent(jsonData, &event.Sequence)
+	err := handler.HandleEventContext(ctx, jsonData, &event.Sequence)
 	if err != nil {
 		logger.Logger.Error("Failed to handle event", zap.Error(err),
 			zap.String("event_type", event.EventType),
 			zap.String("delivery_id", event.Sequence.DeliveryID))
 		if event.Persisted {
-			h.recordReplayFailure(event, err)
+			h.recordReplayFailure(ctx, event, err)
 		}
 		return fmt.Errorf("failed to handle event: %w", err)
 	}
 
 	if event.Persisted {
-		if err := h.db.MarkEventProcessed(context.TODO(), event.Sequence.DeliveryID); err != nil {
-			h.recordReplayFailure(event, err)
+		receiptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := h.db.MarkEventProcessed(receiptCtx, event.Sequence.DeliveryID); err != nil {
+			h.recordReplayFailure(ctx, event, err)
 			return err
 		}
 	}
 	return nil
+}
+
+// CloseAdmission refuses new HTTP and relay ingestion before HTTP shutdown.
+func (h *WebhookHandler) CloseAdmission() {
+	if h.orderingService != nil {
+		h.orderingService.CloseAdmission()
+	}
 }
 
 func (h *WebhookHandler) Shutdown() {
@@ -343,12 +380,21 @@ func (h *WebhookHandler) Shutdown() {
 	}
 }
 
-func (h *WebhookHandler) recordReplayFailure(event *models.OrderedEvent, cause error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func (h *WebhookHandler) recordReplayFailure(parent context.Context, event *models.OrderedEvent, cause error) {
+	if parent.Err() != nil {
+		// A shutting-down or expired worker leaves durable pending evidence
+		// for normal restart, without a fresh unbounded retry-state write.
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	var err error
 	if services.IsPermanent(cause) {
-		err = h.db.MarkEventFailed(ctx, event.Sequence.DeliveryID)
+		reason := database.WebhookFailurePermanent
+		if errors.Is(cause, errMissingReplayPayload) {
+			reason = database.WebhookFailureMissingPayload
+		}
+		err = h.db.MarkEventFailed(ctx, event.Sequence.DeliveryID, reason)
 	} else {
 		err = h.db.DeferEventRetry(ctx, event.Sequence.DeliveryID, time.Now().Add(persistedEventRetryDelay))
 	}

@@ -51,6 +51,10 @@ func (h *CommitStatusHandler) GetStatusPriority(data []byte) (int, error) {
 
 // HandleEvent persists a publication and invalidates the view after insertion.
 func (h *CommitStatusHandler) HandleEvent(data []byte, sequence *models.EventSequence) error {
+	return h.HandleEventContext(context.Background(), data, sequence)
+}
+
+func (h *CommitStatusHandler) HandleEventContext(ctx context.Context, data []byte, sequence *models.EventSequence) error {
 	event, err := models.DecodeCommitStatusEvent(data)
 	if err != nil {
 		return fmt.Errorf("invalid status observation: %v: %w", err, services.ErrPermanent)
@@ -58,7 +62,7 @@ func (h *CommitStatusHandler) HandleEvent(data []byte, sequence *models.EventSeq
 	if sequence == nil || strings.TrimSpace(sequence.DeliveryID) == "" || sequence.ReceivedAt.IsZero() {
 		return fmt.Errorf("missing status delivery metadata: %w", services.ErrPermanent)
 	}
-	inserted, err := h.db.StoreCommitStatusObservation(context.Background(), event, sequence.DeliveryID, sequence.ReceivedAt)
+	inserted, err := h.db.StoreCommitStatusObservation(ctx, event, sequence.DeliveryID, sequence.ReceivedAt)
 	if err != nil {
 		return fmt.Errorf("store status observation: %w", err)
 	}

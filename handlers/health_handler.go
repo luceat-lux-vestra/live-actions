@@ -25,7 +25,7 @@ type queueStatProvider interface {
 
 // ReadyzHandler returns a gin handler that reports readiness to serve traffic.
 // It pings both DB pools (with a short timeout) and refuses traffic if the
-// in-memory ingest queue is essentially full. /healthz remains a simple
+// admission reservations are essentially full or admission is closed. /healthz remains a simple
 // process-liveness probe; /readyz is the right thing for load balancers.
 func ReadyzHandler(writeDB, readDB *sql.DB, queue queueStatProvider) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -57,7 +57,11 @@ func ReadyzHandler(writeDB, readDB *sql.DB, queue queueStatProvider) gin.Handler
 			capacity := queue.IngestQueueCap()
 			checks["ingest_queue_depth"] = depth
 			checks["ingest_queue_capacity"] = capacity
-			if capacity > 0 && float64(depth)/float64(capacity) >= readyzQueueFullThreshold {
+			closed, hasClosed := queue.(interface{ AdmissionClosed() bool })
+			if hasClosed && closed.AdmissionClosed() {
+				ready = false
+				checks["ingest_queue"] = "closed"
+			} else if capacity > 0 && float64(depth)/float64(capacity) >= readyzQueueFullThreshold {
 				ready = false
 				checks["ingest_queue"] = "saturated"
 			} else {

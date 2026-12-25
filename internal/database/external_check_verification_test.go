@@ -179,7 +179,7 @@ func TestExternalCheckVerificationMigrationIsAdditive(t *testing.T) {
 	require.NoError(t, RunMigrations(db.writeDB))
 	var version int
 	require.NoError(t, db.readDB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version))
-	require.Equal(t, 17, version)
+	require.Equal(t, 18, version)
 	observations, err := db.ListCheckRunObservations(ctx, 12, 41, 0, 10)
 	require.NoError(t, err)
 	require.Len(t, observations, 1)
