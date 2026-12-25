@@ -357,6 +357,17 @@ make run
 - Deliveries arriving over WebSocket are not visible in GitHub's "Recent
   Deliveries" UI as redeliverable, since the hook stays inactive between
   reconnects.
+- Durability applies only to deliveries successfully admitted locally
+  (HTTP/relay 202 persisted), not every source event. During shutdown the
+  shared admission gate closes before HTTP drain; otherwise admissible
+  relay frames dispatched locally after closure return 503 and are **not**
+  accepted (the subscriber sends that ACK if its connection remains writable).
+  The relay's
+  redelivery contract for that response is undocumented and unverified;
+  do not assume these frames will return. Closing or deleting the
+  temporary hook earlier does not establish source-event continuity.
+  Qualify any required shutdown/reconnect recovery separately: see
+  [durable admission limits](docs/durable-webhook-admission.md).
 
 ## API Endpoints
 

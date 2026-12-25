@@ -29,6 +29,21 @@ admission gate, waits for HTTP shutdown (or closes active sockets on timeout),
 then waits for in-flight admission reservations before stopping the worker.
 The final replay passes a five-second context through domain writes and receipt writes; interrupted work stays pending to resume after restart.
 
+This guarantee begins at a committed local admission. It does not establish
+lossless source delivery across an ingress interruption. In optional WebSocket
+relay mode, the shared gate closes at HTTP shutdown start, while the relay
+connection may remain open during the HTTP drain. An otherwise admissible
+frame dispatched locally after closure returns a non-success 503 (the
+subscriber sends the ACK if its connection remains writable) and creates
+no accepted receipt. The
+temporary hook/relay protocol is undocumented; neither automatic redelivery
+after 503 nor preservation of unreceived frames at hook removal/reconnect is
+established here. Treat that interval as an intake/coverage gap requiring
+separate transport-specific recovery qualification. Do not infer lossless
+relay shutdown or provider replay from durable local 202s or from the
+synthetic relay test. The test proves actual local ACK status and receipt
+presence/absence only; it makes no live provider guarantee.
+
 The original signed-body SHA-256 fingerprint, delivery ID, event type, ordering
 key, first receipt time and terminal result are retained in the compact
 receipt. The fingerprint establishes request/redelivery identity; this is not
