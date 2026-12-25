@@ -102,6 +102,7 @@ The UI updates in real time via Server-Sent Events — no manual refresh needed.
 |----------|---------|-------------|
 | `WEBHOOK_SECRET` | *(required)* | Secret for GitHub webhook validation |
 | `PORT` | `8080` | Server port |
+| `BIND_ADDRESS` | *(unset; wildcard)* | Explicit loopback or global-unicast IPv4/IPv6 literal (including private IPv4 and unique-local IPv6), e.g. `127.0.0.1` for a same-host reverse proxy. Hostnames, wildcard/unspecified, link-local, multicast, IPv4 broadcast, zoned or IPv4-mapped addresses and address:port forms are not accepted. Explicit binding requires a decimal `PORT` (1–65535 in production). Invalid or unavailable explicit endpoints fail startup before database migration, without fallback. |
 | `DATABASE_PATH` | `./data/live-actions.db` | SQLite database file path |
 | `LOG_LEVEL` | `info` | Log level (debug, info, warn, error) |
 | `ENVIRONMENT` | `development` | Environment (`development` or `production`) |
@@ -116,6 +117,11 @@ The UI updates in real time via Server-Sent Events — no manual refresh needed.
 | `GITHUB_ENTERPRISE` | | Enterprise slug to subscribe to. Mutually exclusive with `GITHUB_REPO`, `GITHUB_REPOS`, and `GITHUB_ORG`. See enterprise caveat below. |
 | `GITHUB_EVENTS` | `workflow_run,workflow_job` | Comma-separated event types for the WebSocket subscription (use `*` for all). |
 | `GITHUB_HOST` | `github.com` | GitHub host. Use your `<customer>.ghe.com` subdomain for Enterprise Cloud with data residency, or your GHES hostname for GitHub Enterprise Server. |
+
+Binding to a non-loopback address can expose the backend directly to reachable
+peers; it is not an authentication or network-isolation control. For a
+same-host trusted reverse proxy use loopback, and otherwise independently
+prevent direct access as required by [SECURITY.md](SECURITY.md).
 
 ### Optional workflow run and job reconciliation
 

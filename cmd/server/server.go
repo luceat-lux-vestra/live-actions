@@ -5,6 +5,7 @@ import (
 	"embed"
 	"errors"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -63,6 +64,19 @@ func SetupAndRun(staticFS embed.FS) {
 	classifier, err := models.LoadReviewClassifier(cfg.Vars.ReviewActivityRulesFile)
 	if err != nil {
 		logger.Logger.Fatal("Invalid review activity rules", zap.Error(err))
+	}
+
+	// Reserve an explicitly configured listener before opening/migrating the
+	// database. A bind failure must not migrate data, retry on another address,
+	// or fall back to the historical wildcard. Reuse the same socket to avoid
+	// a check-then-bind race. Unset BIND_ADDRESS keeps the previous lifecycle.
+	var listener net.Listener
+	if cfg.Vars.BindAddress != "" {
+		listener, err = net.Listen("tcp", cfg.GetListenAddress())
+		if err != nil {
+			logger.Logger.Fatal("Failed to bind explicit listen address", zap.Error(err))
+		}
+		defer func() { _ = listener.Close() }()
 	}
 
 	// Ensure data directory exists for SQLite
@@ -189,7 +203,7 @@ func SetupAndRun(staticFS embed.FS) {
 
 	// Create HTTP server
 	srv := &http.Server{
-		Addr:         ":" + cfg.Vars.Port,
+		Addr:         cfg.GetListenAddress(),
 		Handler:      r,
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 30 * time.Second,
@@ -279,8 +293,13 @@ func SetupAndRun(staticFS embed.FS) {
 		close(wsDone)
 	}
 
+	listenAddress := srv.Addr
+	if listener != nil {
+		listenAddress = listener.Addr().String()
+	}
 	logger.Logger.Info("Starting server",
 		zap.String("port", cfg.Vars.Port),
+		zap.String("listen_address", listenAddress),
 		zap.String("environment", cfg.Vars.Environment),
 		zap.Bool("tls_enabled", cfg.Vars.TLSEnabled),
 		zap.Int("data_retention_days", cfg.Vars.DataRetentionDays),
@@ -289,7 +308,12 @@ func SetupAndRun(staticFS embed.FS) {
 	)
 
 	// Start server
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if listener != nil {
+		err = srv.Serve(listener)
+	} else {
+		err = srv.ListenAndServe()
+	}
+	if err != nil && err != http.ErrServerClosed {
 		logger.Logger.Error("Failed to start server", zap.Error(err))
 		os.Exit(1)
 	}
