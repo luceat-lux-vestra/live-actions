@@ -73,9 +73,14 @@ func ReadyzHandler(writeDB, readDB *sql.DB, queue queueStatProvider) gin.Handler
 		if durable, ok := queue.(interface {
 			WebhookAdmissionUsage(context.Context) (database.WebhookAdmissionUsage, error)
 		}); ok {
+			// Share the same two-second probe budget with the pool pings.
 			usage, err := durable.WebhookAdmissionUsage(ctx)
 			if err != nil {
 				checks["durable_admission"] = "unavailable"
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					err = ctxErr
+				}
+				checks["durable_admission_error"] = database.AdmissionFailureCategory(err)
 				ready = false
 			} else {
 				checks["durable_pending_rows"] = usage.PendingRows

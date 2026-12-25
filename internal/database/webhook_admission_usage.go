@@ -129,6 +129,10 @@ func AdmissionFailureCategory(err error) string {
 		switch sqliteErr.Code() & 0xff {
 		case sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED:
 			return "contention"
+		case sqlite3.SQLITE_ERROR, sqlite3.SQLITE_SCHEMA:
+			// A missing table/column can be SQLITE_ERROR rather than SQLITE_SCHEMA.
+			// Do not claim version drift from the code alone.
+			return "schema_or_query_error"
 		case sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB:
 			return "storage"
 		}

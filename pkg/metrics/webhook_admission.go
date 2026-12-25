@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -67,6 +68,15 @@ func (c *admissionUsageCollector) Collect(ch chan<- prometheus.Metric) {
 }
 
 // RegisterWebhookAdmissionUsage obtains one consistent read per scrape.
-func (r *Registry) RegisterWebhookAdmissionUsage(read func(context.Context) (WebhookAdmissionSample, error)) {
-	_ = prometheus.Register(newAdmissionUsageCollector(read))
+// A duplicate collector may still point at the previous database; return the
+// registration error rather than silently serving stale or missing metrics.
+func (r *Registry) RegisterWebhookAdmissionUsage(read func(context.Context) (WebhookAdmissionSample, error)) error {
+	return registerWebhookAdmissionUsage(prometheus.DefaultRegisterer, read)
+}
+
+func registerWebhookAdmissionUsage(registerer prometheus.Registerer, read func(context.Context) (WebhookAdmissionSample, error)) error {
+	if err := registerer.Register(newAdmissionUsageCollector(read)); err != nil {
+		return fmt.Errorf("register durable webhook admission metrics: %w", err)
+	}
+	return nil
 }

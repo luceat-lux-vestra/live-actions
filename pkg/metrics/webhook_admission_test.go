@@ -3,6 +3,7 @@ package metrics
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -56,4 +57,39 @@ func TestAdmissionCollectorOneSnapshotPerScrape(t *testing.T) {
 	require.Len(t, families, 1)
 	require.Equal(t, "live_actions_webhook_admission_usage_available", families[0].GetName())
 	require.Zero(t, families[0].GetMetric()[0].GetGauge().GetValue())
+}
+
+func TestRegisterWebhookAdmissionUsageReportsDuplicates(t *testing.T) {
+	r := prometheus.NewRegistry()
+	original := func(context.Context) (WebhookAdmissionSample, error) {
+		return WebhookAdmissionSample{PendingRows: 1}, nil
+	}
+	var replacementCalls atomic.Int32
+	replacement := func(context.Context) (WebhookAdmissionSample, error) {
+		replacementCalls.Add(1)
+		return WebhookAdmissionSample{PendingRows: 99}, nil
+	}
+	require.NoError(t, registerWebhookAdmissionUsage(r, original))
+	var duplicate prometheus.AlreadyRegisteredError
+	err := registerWebhookAdmissionUsage(r, replacement)
+	require.ErrorAs(t, err, &duplicate)
+	require.Contains(t, err.Error(), "register durable webhook admission metrics")
+	families, err := r.Gather()
+	require.NoError(t, err)
+	require.NotEmpty(t, families)
+	require.Zero(t, replacementCalls.Load())
+}
+
+func TestRegisterWebhookAdmissionUsageReportsDescriptorConflicts(t *testing.T) {
+	r := prometheus.NewRegistry()
+	r.MustRegister(prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "live_actions_webhook_admission_usage_available", Help: "conflicting help",
+	}))
+	err := registerWebhookAdmissionUsage(r, func(context.Context) (WebhookAdmissionSample, error) {
+		return WebhookAdmissionSample{}, nil
+	})
+	require.Error(t, err)
+	var duplicate prometheus.AlreadyRegisteredError
+	require.False(t, errors.As(err, &duplicate), "descriptor conflict is distinguishable from exact duplicate")
+	require.Contains(t, err.Error(), "register durable webhook admission metrics")
 }

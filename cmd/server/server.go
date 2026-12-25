@@ -143,7 +143,7 @@ func SetupAndRun(staticFS embed.FS) {
 			return float64(os.IngestQueueLen())
 		})
 	}
-	pmReg.RegisterWebhookAdmissionUsage(func(ctx context.Context) (pkgmetrics.WebhookAdmissionSample, error) {
+	if err := pmReg.RegisterWebhookAdmissionUsage(func(ctx context.Context) (pkgmetrics.WebhookAdmissionSample, error) {
 		diagnostic, err := db.WebhookAdmissionDiagnostics(ctx)
 		if err != nil {
 			return pkgmetrics.WebhookAdmissionSample{}, err
@@ -160,7 +160,9 @@ func SetupAndRun(staticFS embed.FS) {
 			sample.Failures = append(sample.Failures, pkgmetrics.WebhookFailureSample{Reason: f.Reason, Disposition: f.Disposition, Rows: f.Rows})
 		}
 		return sample, nil
-	})
+	}); err != nil {
+		logger.Logger.Fatal("Failed to register durable webhook admission metrics", zap.Error(err))
+	}
 	pmReg.RegisterSSESubscribers(func() float64 {
 		return float64(sseHandler.SubscriberCount())
 	})

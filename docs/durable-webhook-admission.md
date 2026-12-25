@@ -104,6 +104,14 @@ they do not report the durable backlog. /readyz additionally reports durable
 pending rows/bytes and limits, failed rows and total failed raw bytes,
 managed failed raw bytes and budget, and legacy failed raw bytes. It reports
 not ready when a pending limit has been reached or usage cannot be read.
+Both pool pings and the durable usage read share a two-second request-derived
+probe deadline. On a usage error, `durable_admission=unavailable` remains the
+readiness result, and `durable_admission_error` gives a bounded diagnostic
+category. `inconsistent_state` indicates absent or invalid accounting;
+`schema_or_query_error` includes a missing table/column but does not by itself
+prove a migration-version mismatch. `deadline`, `canceled`, `contention`,
+`storage` and other `database_error` values identify different investigation
+paths without returning raw usage-query errors.
 Larger requests may be refused before the absolute byte cap when remaining
 headroom is insufficient. Failed raw budget pressure is independent of intake
 readiness: new terminal failures that cannot retain raw receive explicit
@@ -119,9 +127,11 @@ legacy evidence without a prior reason is legacy_unknown and without a
 managed disposition is legacy_untouched). The availability gauge reports
 missing usage as unavailable, not zero. Admission failure reasons are separately
 counted (capacity, reservation, closure, contention, canceled/deadline,
-storage, inconsistent state or other database error); raw database errors
+storage, inconsistent state, schema/query error or other database error); raw database errors
 and signed-body text are not emitted at admission. The flush count measures
-attempts, not verified effects.
+attempts, not verified effects. The server fails startup if the dynamic
+admission collector cannot be registered, rather than serving stale or missing
+admission observability (including a duplicate collector with an old DB).
 
 ### Operator workflow (local authorisation only)
 
