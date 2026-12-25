@@ -73,6 +73,11 @@ func (gs *GracefulShutdown) shutdown() {
 // Wait blocks until HTTP shutdown has completed, not merely begun.
 func (gs *GracefulShutdown) Wait() { <-gs.done }
 
+// ShutdownStarted closes after admission is closed, before HTTP drain begins.
+// Long-lived dashboard streams can use it to exit without canceling ordinary
+// requests that still need to finish.
+func (gs *GracefulShutdown) ShutdownStarted() <-chan struct{} { return gs.started }
+
 func (gs *GracefulShutdown) IsShuttingDown() bool {
 	select {
 	case <-gs.started:

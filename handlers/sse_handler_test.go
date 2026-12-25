@@ -629,3 +629,69 @@ func TestSSEHandler_HandleSSE_JSONMarshalError(t *testing.T) {
 	assert.Contains(t, body, "connected", "Handler should still send initial connection event")
 	assert.NotContains(t, body, "bad_event", "Bad event should not appear in output")
 }
+
+// Close the lifecycle signal during initial header setup, after the handler
+// has registered the subscriber but before it tries to send the first frame.
+// This provides a deterministic interleaving without production test hooks.
+type drainingInitialHeaderWriter struct {
+	gin.ResponseWriter
+	onHeader func()
+}
+
+func (w *drainingInitialHeaderWriter) Header() http.Header {
+	header := w.ResponseWriter.Header()
+	if w.onHeader != nil {
+		callback := w.onHeader
+		w.onHeader = nil
+		callback()
+	}
+	return header
+}
+
+func TestSSEHandler_HandleSSEUntilInitialFrameDrainRace(t *testing.T) {
+	setupSSETest()
+	h := &SSEHandler{}
+	shutdownStarted := make(chan struct{})
+	router := gin.New()
+	var boundaryReached, refreshed bool
+	router.Use(func(c *gin.Context) {
+		c.Writer = &drainingInitialHeaderWriter{
+			ResponseWriter: c.Writer,
+			onHeader: func() {
+				require.Equal(t, 1, h.SubscriberCount(), "subscription is already registered")
+				boundaryReached = true
+				close(shutdownStarted)
+			},
+		}
+		c.Next()
+	})
+	router.GET("/events", h.HandleSSEUntil(shutdownStarted, func() { refreshed = true }))
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/events", nil))
+	require.True(t, boundaryReached)
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	require.Empty(t, recorder.Body.String())
+	require.NotEqual(t, "text/event-stream", recorder.Header().Get("Content-Type"))
+	require.NotEqual(t, "keep-alive", recorder.Header().Get("Connection"))
+	require.False(t, refreshed)
+	require.Zero(t, h.SubscriberCount())
+}
+
+func TestSSEHandler_HandleSSEUntilKeepsEstablishedResponse(t *testing.T) {
+	setupSSETest()
+	h := &SSEHandler{}
+	shutdownStarted := make(chan struct{})
+	router := gin.New()
+	router.GET("/events", h.HandleSSEUntil(shutdownStarted, func() {
+		// The initial frame has completed; a later drain ends the stream
+		// normally and must not rewrite its already-committed response.
+		close(shutdownStarted)
+	}))
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/events", nil))
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Equal(t, "text/event-stream", recorder.Header().Get("Content-Type"))
+	require.Contains(t, recorder.Body.String(), "SSE connection established")
+	require.Zero(t, h.SubscriberCount())
+}
