@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -15,6 +17,7 @@ type Vars struct {
 	ExternalCheckStaleHours int
 	WebhookSecret           string
 	Port                    string
+	BindAddress             string // empty means legacy wildcard listening; explicit values are validated IP literals
 	DatabasePath            string
 	LogLevel                string
 	TLSEnabled              bool
@@ -53,6 +56,10 @@ type Config struct {
 
 // NewConfig creates and initializes a new application config.
 func NewConfig() (*Config, error) {
+	bindAddress, port, err := getBindConfiguration()
+	if err != nil {
+		return nil, err
+	}
 	dataRetentionDays, err := getPositiveDurationEnvOrDefault("DATA_RETENTION_DAYS", 30, 24*time.Hour)
 	if err != nil {
 		return nil, err
@@ -98,7 +105,8 @@ func NewConfig() (*Config, error) {
 		ReviewActivityRulesFile: os.Getenv("REVIEW_ACTIVITY_RULES_FILE"),
 		ExternalCheckStaleHours: externalCheckStaleHours,
 		WebhookSecret:           os.Getenv("WEBHOOK_SECRET"),
-		Port:                    getEnvOrDefault("PORT", "8080"),
+		Port:                    port,
+		BindAddress:             bindAddress,
 		DatabasePath:            getEnvOrDefault("DATABASE_PATH", "./data/live-actions.db"),
 		LogLevel:                getEnvOrDefault("LOG_LEVEL", "info"),
 		TLSEnabled:              getEnvOrDefault("TLS_ENABLED", "false") == "true",
@@ -176,6 +184,34 @@ func NewConfig() (*Config, error) {
 	}
 
 	return config, nil
+}
+
+// getBindConfiguration preserves the historical unset behavior. An explicit
+// value never falls back to wildcard listening when it is invalid or empty.
+func getBindConfiguration() (string, string, error) {
+	port := getEnvOrDefault("PORT", "8080")
+	raw, explicit := os.LookupEnv("BIND_ADDRESS")
+	if !explicit {
+		return "", port, nil
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil || addr.Zone() != "" || addr.Is4In6() || (!addr.IsLoopback() && !addr.IsGlobalUnicast()) {
+		return "", "", fmt.Errorf("BIND_ADDRESS must be a concrete unzoned IPv4 or IPv6 unicast address, not a hostname, wildcard, or endpoint")
+	}
+	if rawPort, set := os.LookupEnv("PORT"); set && rawPort == "" {
+		return "", "", fmt.Errorf("PORT must not be empty when BIND_ADDRESS is set")
+	}
+	p, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || (p == 0 && os.Getenv("ENVIRONMENT") == "production") {
+		return "", "", fmt.Errorf("PORT must be a decimal TCP port (1-65535 in production) when BIND_ADDRESS is set")
+	}
+	return addr.String(), port, nil
+}
+
+// GetListenAddress builds an unambiguous HTTP listener endpoint for IPv4,
+// IPv6 and the backwards-compatible wildcard default.
+func (c *Config) GetListenAddress() string {
+	return net.JoinHostPort(c.Vars.BindAddress, c.Vars.Port)
 }
 
 func getEnvOrDefault(key, defaultValue string) string {
