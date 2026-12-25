@@ -31,7 +31,9 @@ then waits for in-flight admission reservations before stopping the worker.
 The stream signal does not cancel ordinary requests or interrupt a frame
 write in progress; the existing frame write deadline and HTTP shutdown
 timeout still bound the fallback. A dashboard request dispatched after that
-signal receives 503 rather than a new stream.
+signal receives 503 rather than a new stream. If shutdown skips the initial
+frame before any response is committed, the request receives 503 rather
+than an empty 200.
 The final replay passes a five-second context through domain writes and receipt writes; interrupted work stays pending to resume after restart.
 
 This guarantee begins at a committed local admission. It does not establish

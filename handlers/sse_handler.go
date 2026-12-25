@@ -316,6 +316,15 @@ func (h *SSEHandler) handleSSEUntil(shutdownStarted <-chan struct{}, heartbeatIn
 				"timestamp": time.Now().Format(time.RFC3339),
 			},
 		}) {
+			// Shutdown may start after the subscription checks but before
+			// the first frame. If nothing was committed, reject rather than
+			// completing an empty successful SSE response. Never relabel a
+			// response whose initial frame has already begun to write.
+			if draining() && !c.Writer.Written() {
+				c.Header("Content-Type", "")
+				c.Header("Connection", "")
+				c.Status(http.StatusServiceUnavailable)
+			}
 			return
 		}
 		// A new stream needs a fresh count even when no workflow changes.
