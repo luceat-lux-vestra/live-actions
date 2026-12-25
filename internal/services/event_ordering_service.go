@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"sync"
 	"time"
@@ -13,11 +14,9 @@ import (
 	"go.uber.org/zap"
 )
 
-// ErrIngestQueueFull is returned by AddEvent when the in-memory ingest queue
-// remains full for longer than enqueueTimeout. The HTTP handler should treat
-// this as a 5xx so operators can investigate; GitHub does not auto-retry
-// webhook deliveries, so the affected event will need manual redelivery.
-var ErrIngestQueueFull = errors.New("event ingest queue full")
+// ErrIngestQueueFull indicates bounded in-flight admission saturation.
+var ErrIngestQueueFull = errors.New("webhook admission capacity reached")
+var ErrAdmissionClosed = errors.New("webhook admission closed")
 
 // ErrPermanent wraps errors that are known to be unrecoverable: bad payload,
 // schema mismatch, unknown event type. Events that fail with this sentinel
@@ -25,9 +24,9 @@ var ErrIngestQueueFull = errors.New("event ingest queue full")
 //
 // ErrTransient wraps errors that are expected to succeed on retry: SQLite
 // busy/locked, transient I/O. Events that fail with this sentinel are
-// spilled to webhook_events so the cold-path flush worker retries them.
+// kept in webhook_events so the replay worker retries them.
 //
-// Any error that is neither classified is treated as transient (spill +
+// Any error that is neither classified is treated as transient (defer +
 // retry) — that's the safe default; an event silently dropped is much worse
 // than one extra cold-path retry.
 var (
@@ -40,34 +39,25 @@ func IsPermanent(err error) bool {
 	return errors.Is(err, ErrPermanent)
 }
 
-// Default sizing for the async ingest pipeline. These values trade a small
-// shutdown-loss window for a large throughput improvement: events accepted
-// from GitHub live in memory until the next batch flush.
-const (
-	defaultIngestChannelSize = 10000
-	defaultIngestBatchSize   = 200
-	defaultIngestBatchWait   = 50 * time.Millisecond
-	// 8s leaves headroom under GitHub's ~10s webhook delivery timeout, so the
-	// HTTP request is still answered if the ingest pipeline becomes saturated.
-	defaultEnqueueTimeout = 8 * time.Second
-)
+// The in-memory queue no longer owns admitted work. These reservations
+// bound concurrent admission transactions (including review metadata).
+// Pending events are held only in SQLite until a successful replay.
+const defaultAdmissionCapacity = 64
 
 type EventOrderingService struct {
 	db          database.DatabaseInterface
-	processFunc func(*models.OrderedEvent) error
+	processFunc func(context.Context, *models.OrderedEvent) error
 
-	// flush worker (replays persisted events through processFunc)
 	flushInterval time.Duration
 	maxAge        time.Duration
 	batchSize     int
+	wake          chan struct{}
 
-	// ingest worker (buffers AddEvent calls and batch-INSERTs them)
-	ingestCh        chan *models.OrderedEvent
-	ingestBatchSize int
-	ingestBatchWait time.Duration
-	enqueueTimeout  time.Duration
-	ingestDrainWait time.Duration
-	ingestDoneCh    chan struct{}
+	admissionMu       sync.Mutex
+	admissionClosed   bool
+	admissionActive   int
+	admissionCapacity int
+	admissions        sync.WaitGroup
 
 	mutex  sync.Mutex
 	wg     sync.WaitGroup
@@ -75,187 +65,96 @@ type EventOrderingService struct {
 	cancel context.CancelFunc
 }
 
-func NewEventOrderingService(db database.DatabaseInterface, processFunc func(*models.OrderedEvent) error) *EventOrderingService {
+func NewEventOrderingService(db database.DatabaseInterface, processFunc func(context.Context, *models.OrderedEvent) error) *EventOrderingService {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &EventOrderingService{
-		db:              db,
-		processFunc:     processFunc,
-		flushInterval:   5 * time.Second,
-		maxAge:          10 * time.Second,
-		batchSize:       500,
-		ingestCh:        make(chan *models.OrderedEvent, defaultIngestChannelSize),
-		ingestBatchSize: defaultIngestBatchSize,
-		ingestBatchWait: defaultIngestBatchWait,
-		enqueueTimeout:  defaultEnqueueTimeout,
-		ingestDrainWait: 5 * time.Second,
-		ingestDoneCh:    make(chan struct{}),
-		ctx:             ctx,
-		cancel:          cancel,
+		db: db, processFunc: processFunc,
+		// Immediate admission wakeups preserve low latency; the ticker
+		// catches pending rows after restart and expired retry eligibility.
+		flushInterval: time.Second, maxAge: 0, batchSize: 500,
+		wake: make(chan struct{}, 1), admissionCapacity: defaultAdmissionCapacity,
+		ctx: ctx, cancel: cancel,
 	}
 }
 
 func (s *EventOrderingService) Start() {
-	s.wg.Add(2)
-	go s.ingestWorker()
+	s.wg.Add(1)
 	go s.flushWorker()
 }
 
-// IngestQueueLen returns the current number of events buffered in the
-// in-memory ingest channel. Intended for observability/health endpoints.
+// BeginAdmission reserves admission under the same lock used to close it.
+// All accepted ingress must own a reservation through committing or failing.
+func (s *EventOrderingService) BeginAdmission() (func(), error) {
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
+	if s.admissionClosed || s.ctx.Err() != nil {
+		return nil, ErrAdmissionClosed
+	}
+	if s.admissionActive >= s.admissionCapacity {
+		return nil, ErrIngestQueueFull
+	}
+	s.admissionActive++
+	s.admissions.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.admissionMu.Lock()
+			s.admissionActive--
+			s.admissionMu.Unlock()
+			s.admissions.Done()
+		})
+	}, nil
+}
+
+func (s *EventOrderingService) CloseAdmission() {
+	s.admissionMu.Lock()
+	s.admissionClosed = true
+	s.admissionMu.Unlock()
+}
+
+// AdmissionClosed can be inspected independently of queue depth.
+func (s *EventOrderingService) AdmissionClosed() bool {
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
+	return s.admissionClosed
+}
+
+// IngestQueueLen and IngestQueueCap retain the monitoring API names. They
+// now describe in-flight admission reservations, not buffered event payloads.
 func (s *EventOrderingService) IngestQueueLen() int {
-	return len(s.ingestCh)
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
+	return s.admissionActive
+}
+func (s *EventOrderingService) IngestQueueCap() int { return s.admissionCapacity }
+
+// WebhookAdmissionUsage reads the durable backlog independently of in-flight
+// reservations. The database maintains a single-row transactional projection.
+func (s *EventOrderingService) WebhookAdmissionUsage(ctx context.Context) (database.WebhookAdmissionUsage, error) {
+	return s.db.WebhookAdmissionUsage(ctx)
 }
 
-// IngestQueueCap returns the configured capacity of the in-memory ingest
-// channel. Intended for observability/health endpoints.
-func (s *EventOrderingService) IngestQueueCap() int {
-	return cap(s.ingestCh)
-}
-
-// Stop signals both workers to drain and exit, then blocks until they do.
-// Order is enforced inside the goroutines: the flush worker waits for the
-// ingest worker to finish persisting any in-memory events before running its
-// final flushAll, so events queued at shutdown are not lost between layers.
+// Stop closes admission and waits for every reservation before stopping
+// processing. Accepted payloads remain durable even if the worker cannot
+// finish all replay work during the bounded shutdown flush.
 func (s *EventOrderingService) Stop() {
+	s.CloseAdmission()
+	s.admissions.Wait()
 	s.cancel()
 	s.wg.Wait()
 }
 
-// AddEvent enqueues an event for asynchronous batched persistence. It blocks
-// for up to enqueueTimeout if the in-memory channel is full, applying
-// back-pressure on GitHub's HTTP client during bursts. Returns
-// ErrIngestQueueFull on timeout (or context.Canceled if the service is
-// shutting down) so the HTTP handler can return 5xx.
-func (s *EventOrderingService) AddEvent(event *models.OrderedEvent) error {
-	// Fast path: non-blocking send.
-	select {
-	case s.ingestCh <- event:
-		return nil
-	default:
-	}
-
-	if s.enqueueTimeout <= 0 {
-		// Block indefinitely (only safe if the caller has its own deadline).
+// AdmitEvent is called only while the caller owns the admission reservation.
+// The wake channel contains no payload; dropping a wake signal is harmless.
+func (s *EventOrderingService) AdmitEvent(ctx context.Context, event *models.OrderedEvent, fingerprint [sha256.Size]byte) (database.AdmissionOutcome, error) {
+	outcome, err := s.db.AdmitWebhookEvent(ctx, event, fingerprint)
+	if err == nil && (outcome == database.AdmissionNew || outcome == database.AdmissionPending) {
 		select {
-		case s.ingestCh <- event:
-			return nil
-		case <-s.ctx.Done():
-			return s.ctx.Err()
+		case s.wake <- struct{}{}:
+		default:
 		}
 	}
-
-	timer := time.NewTimer(s.enqueueTimeout)
-	defer timer.Stop()
-	select {
-	case s.ingestCh <- event:
-		return nil
-	case <-timer.C:
-		logger.Logger.Warn("Webhook ingest channel full; manual redelivery may be needed",
-			zap.String("delivery_id", event.Sequence.DeliveryID),
-			zap.String("event_type", event.EventType),
-			zap.Duration("waited", s.enqueueTimeout),
-			zap.Int("channel_capacity", cap(s.ingestCh)),
-		)
-		return ErrIngestQueueFull
-	case <-s.ctx.Done():
-		return s.ctx.Err()
-	}
-}
-
-// ingestWorker drains ingestCh and processes each event in arrival order on
-// the happy path: processFunc is called directly and the event never touches
-// webhook_events. Only events whose processing fails with a non-permanent
-// error are spilled to webhook_events for the cold-path flush worker to
-// retry — and those spills are batched.
-//
-// On context cancellation the worker drains any remaining buffered events
-// before signalling ingestDoneCh so the flush worker can run its final
-// flushAll against an up-to-date webhook_events table.
-func (s *EventOrderingService) ingestWorker() {
-	defer s.wg.Done()
-	defer close(s.ingestDoneCh)
-
-	spill := make([]*models.OrderedEvent, 0, s.ingestBatchSize)
-	ticker := time.NewTicker(s.ingestBatchWait)
-	defer ticker.Stop()
-
-	flushSpill := func(ctx context.Context) {
-		if len(spill) == 0 {
-			return
-		}
-		if err := s.db.StoreWebhookEvents(ctx, spill); err != nil {
-			// We failed to spill — there is no further safety net, so log
-			// loudly. The events are lost (in-memory only) unless GitHub
-			// resends them via manual redelivery.
-			logger.Logger.Error("Failed to spill webhook events for retry; events dropped",
-				zap.Int("batch_size", len(spill)),
-				zap.Error(err),
-			)
-			for _, ev := range spill {
-				metrics.GetRegistry().WebhookEventsTotal.
-					WithLabelValues(ev.EventType, "spill_failed").Inc()
-			}
-		} else {
-			logger.Logger.Debug("Spilled events for cold-path retry", zap.Int("batch_size", len(spill)))
-			for _, ev := range spill {
-				metrics.GetRegistry().WebhookEventsTotal.
-					WithLabelValues(ev.EventType, "spilled").Inc()
-			}
-		}
-		spill = spill[:0]
-	}
-
-	process := func(ev *models.OrderedEvent) {
-		err := s.processFunc(ev)
-		if err == nil {
-			return
-		}
-		if IsPermanent(err) {
-			logger.Logger.Warn("Permanent processing failure; event dropped",
-				zap.String("event_type", ev.EventType),
-				zap.String("delivery_id", ev.Sequence.DeliveryID),
-				zap.String("ordering_key", ev.OrderingKey),
-				zap.Error(err))
-			metrics.GetRegistry().WebhookEventsTotal.
-				WithLabelValues(ev.EventType, "permanent_failure").Inc()
-			return
-		}
-		// Transient (or unclassified): spill so the flush worker retries.
-		logger.Logger.Warn("Transient processing failure; spilling to webhook_events",
-			zap.String("event_type", ev.EventType),
-			zap.String("delivery_id", ev.Sequence.DeliveryID),
-			zap.Error(err))
-		spill = append(spill, ev)
-	}
-
-	for {
-		select {
-		case <-s.ctx.Done():
-			// Drain remaining events using a fresh context so writes can complete
-			// even though the service context is cancelled.
-			drainCtx, cancel := context.WithTimeout(context.Background(), s.ingestDrainWait)
-			defer cancel()
-			for {
-				select {
-				case ev := <-s.ingestCh:
-					process(ev)
-					if len(spill) >= s.ingestBatchSize {
-						flushSpill(drainCtx)
-					}
-				default:
-					flushSpill(drainCtx)
-					return
-				}
-			}
-		case ev := <-s.ingestCh:
-			process(ev)
-			if len(spill) >= s.ingestBatchSize {
-				flushSpill(s.ctx)
-			}
-		case <-ticker.C:
-			flushSpill(s.ctx)
-		}
-	}
+	return outcome, err
 }
 
 func (s *EventOrderingService) flushWorker() {
@@ -266,13 +165,13 @@ func (s *EventOrderingService) flushWorker() {
 	for {
 		select {
 		case <-s.ctx.Done():
-			// Wait for the ingest worker to finish persisting in-memory events
-			// before attempting the final flush, otherwise pending rows from
-			// the last burst would be missed.
-			<-s.ingestDoneCh
+			// Stop first drains reservations. A final bounded replay is
+			// optional; remaining pending rows are safe for restart.
 			s.flushAll()
 			return
 		case <-ticker.C:
+			s.flushReadyEvents()
+		case <-s.wake:
 			s.flushReadyEvents()
 		}
 	}
@@ -318,8 +217,7 @@ func (s *EventOrderingService) flushReadyEvents() {
 		logger.Logger.Debug("Processing batch of pending events",
 			zap.Int("count", len(events)),
 			zap.Int("iteration", i))
-		s.processEvents(events)
-		processed += len(events)
+		processed += s.processEventsWithContext(s.ctx, events)
 
 		// Stop early when the backlog is drained or our time slice is up.
 		if len(events) < s.batchSize || time.Now().After(deadline) {
@@ -333,7 +231,7 @@ func (s *EventOrderingService) flushAll() {
 	defer s.mutex.Unlock()
 
 	// Use a fresh context: s.ctx is already cancelled at this point.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	for {
@@ -351,22 +249,28 @@ func (s *EventOrderingService) flushAll() {
 		}
 		logger.Logger.Debug("Processing all pending events",
 			zap.Int("count", len(events)))
-		s.processEvents(events)
+		s.processEventsWithContext(ctx, events)
 		if len(events) < 1000 {
 			return
 		}
 	}
 }
 
-func (s *EventOrderingService) processEvents(events []*models.OrderedEvent) {
+func (s *EventOrderingService) processEventsWithContext(ctx context.Context, events []*models.OrderedEvent) int {
+	attempted := 0
+
 	blocked := make(map[string]bool)
 	for _, event := range events {
+		if ctx.Err() != nil {
+			return attempted
+		}
 		orderedWorkflow := event.Persisted && (event.EventType == "workflow_job" || event.EventType == "workflow_run")
 		key := event.EventType + ":" + event.OrderingKey
 		if orderedWorkflow && blocked[key] {
 			continue
 		}
-		if err := s.processFunc(event); err != nil {
+		attempted++
+		if err := s.processFunc(ctx, event); err != nil {
 			if orderedWorkflow && !IsPermanent(err) {
 				blocked[key] = true
 			}
@@ -385,4 +289,5 @@ func (s *EventOrderingService) processEvents(events []*models.OrderedEvent) {
 			zap.String("ordering_key", event.OrderingKey),
 			zap.Int("status_priority", event.StatusPriority))
 	}
+	return attempted
 }

@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ type DatabaseInterface interface {
 	// Workflow Jobs
 	AddOrUpdateJob(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time) (bool, error)
 	MutateWorkflowJob(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time) (JobMutationResult, error)
+	MutateWorkflowJobForDelivery(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time, deliveryID string) (JobMutationResult, error)
 	GetWorkflowJobByID(ctx context.Context, jobID int64) (models.WorkflowJob, error)
 	GetWorkflowJobsByRunID(ctx context.Context, runID int64) ([]models.WorkflowJob, error)
 	GetCurrentJobCounts(ctx context.Context) (int, int, error)
@@ -32,6 +34,7 @@ type DatabaseInterface interface {
 
 	// Workflow Runs
 	AddOrUpdateRun(ctx context.Context, workflowRun models.WorkflowRun, eventTimestamp time.Time) (bool, error)
+	AddOrUpdateRunForDelivery(ctx context.Context, workflowRun models.WorkflowRun, eventTimestamp time.Time, deliveryID string) (bool, error)
 	GetWorkflowRunsPaginated(ctx context.Context, page int, limit int, repo string, status string) ([]models.WorkflowRun, int, error)
 
 	// Optional workflow run reconciliation
@@ -91,12 +94,16 @@ type DatabaseInterface interface {
 	GetMetricsSummary(ctx context.Context, since time.Duration) (map[string]float64, models.MetricsUpdateEvent, error)
 
 	// Webhook Events
+	WebhookAdmissionUsage(ctx context.Context) (WebhookAdmissionUsage, error)
+	WebhookAdmissionDiagnostics(ctx context.Context) (WebhookAdmissionDiagnostics, error)
+	ExpireManagedFailedPayloads(ctx context.Context, now time.Time, limit int) (int, error)
+	AdmitWebhookEvent(ctx context.Context, event *models.OrderedEvent, fingerprint [sha256.Size]byte) (AdmissionOutcome, error)
 	StoreWebhookEvent(ctx context.Context, event *models.OrderedEvent) error
 	StoreWebhookEvents(ctx context.Context, events []*models.OrderedEvent) error
 	GetPendingEventsGrouped(ctx context.Context, limit int) ([]*models.OrderedEvent, error)
 	GetPendingEventsByAge(ctx context.Context, maxAge time.Duration, limit int) ([]*models.OrderedEvent, error)
 	MarkEventProcessed(ctx context.Context, deliveryID string) error
-	MarkEventFailed(ctx context.Context, deliveryID string) error
+	MarkEventFailed(ctx context.Context, deliveryID string, reason WebhookFailureReason) error
 	DeferEventRetry(ctx context.Context, deliveryID string, retryAt time.Time) error
 
 	// Cleanup

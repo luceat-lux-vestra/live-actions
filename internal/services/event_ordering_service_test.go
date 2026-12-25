@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"sync"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/gateixeira/live-actions/pkg/logger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 // setupTestLoggerForEventOrdering initializes the logger for testing
@@ -41,7 +43,7 @@ func TestNewEventOrderingService(t *testing.T) {
 	defer logger.SyncLogger()
 
 	mockDB := new(database.MockDatabase)
-	processFunc := func(event *models.OrderedEvent) error {
+	processFunc := func(_ context.Context, event *models.OrderedEvent) error {
 		return nil
 	}
 
@@ -50,164 +52,63 @@ func TestNewEventOrderingService(t *testing.T) {
 	assert.NotNil(t, service)
 	assert.Equal(t, mockDB, service.db)
 	assert.NotNil(t, service.processFunc)
-	assert.Equal(t, 5*time.Second, service.flushInterval)
-	assert.Equal(t, 10*time.Second, service.maxAge)
+	assert.Equal(t, time.Second, service.flushInterval)
+	assert.Equal(t, time.Duration(0), service.maxAge)
 	assert.Equal(t, 500, service.batchSize)
 	assert.NotNil(t, service.ctx)
 	assert.NotNil(t, service.cancel)
 }
 
-func TestEventOrderingService_AddEvent(t *testing.T) {
+func TestEventOrderingServiceAdmissionSignalsOnlyCommittedWork(t *testing.T) {
 	setupTestLoggerForEventOrdering()
-	defer logger.SyncLogger()
-
-	t.Run("enqueues event onto ingest channel without DB write", func(t *testing.T) {
-		mockDB := new(database.MockDatabase)
-		// AddEvent is now a channel send; it must NOT touch the DB synchronously.
-		// We deliberately do not wire StoreWebhookEvents here so that any
-		// synchronous DB call would fail the test.
-
-		service := NewEventOrderingService(mockDB, func(event *models.OrderedEvent) error {
-			return nil
-		})
-
-		err := service.AddEvent(createTestEvent("delivery-1", "workflow_job", "job-123", 1))
-		assert.NoError(t, err)
-
-		// Event should be sitting in the channel waiting for the ingest worker.
-		assert.Equal(t, 1, len(service.ingestCh))
-		mockDB.AssertNotCalled(t, "StoreWebhookEvent", mock.Anything, mock.Anything)
-		mockDB.AssertNotCalled(t, "StoreWebhookEvents", mock.Anything, mock.Anything)
-	})
-
-	t.Run("returns ErrIngestQueueFull when channel saturated", func(t *testing.T) {
-		mockDB := new(database.MockDatabase)
-		service := NewEventOrderingService(mockDB, func(event *models.OrderedEvent) error {
-			return nil
-		})
-		// Shrink channel + timeout to make the saturation path observable in tests.
-		service.ingestCh = make(chan *models.OrderedEvent, 1)
-		service.enqueueTimeout = 20 * time.Millisecond
-
-		// Fill the channel.
-		assert.NoError(t, service.AddEvent(createTestEvent("d-1", "workflow_job", "k", 1)))
-
-		// Next AddEvent must time out and surface ErrIngestQueueFull.
-		err := service.AddEvent(createTestEvent("d-2", "workflow_job", "k", 1))
-		assert.ErrorIs(t, err, ErrIngestQueueFull)
-	})
-
-	t.Run("returns context error when service stopped", func(t *testing.T) {
-		mockDB := new(database.MockDatabase)
-		service := NewEventOrderingService(mockDB, func(event *models.OrderedEvent) error {
-			return nil
-		})
-		service.ingestCh = make(chan *models.OrderedEvent, 1)
-		service.enqueueTimeout = time.Second
-
-		// Fill, then cancel the service so the second send observes ctx.Done().
-		assert.NoError(t, service.AddEvent(createTestEvent("d-1", "workflow_job", "k", 1)))
-		service.cancel()
-
-		err := service.AddEvent(createTestEvent("d-2", "workflow_job", "k", 1))
-		assert.ErrorIs(t, err, context.Canceled)
-	})
+	db := new(database.MockDatabase)
+	s := NewEventOrderingService(db, func(context.Context, *models.OrderedEvent) error { return nil })
+	finish, err := s.BeginAdmission()
+	require.NoError(t, err)
+	defer finish()
+	ev := createTestEvent("fixture", "workflow_job", "job-1", 1)
+	fingerprint := sha256.Sum256(ev.RawPayload)
+	db.On("AdmitWebhookEvent", mock.Anything, ev, fingerprint).Return(database.AdmissionOutcome(""), context.DeadlineExceeded).Once()
+	_, err = s.AdmitEvent(context.Background(), ev, fingerprint)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Empty(t, s.wake)
+	db.On("AdmitWebhookEvent", mock.Anything, ev, fingerprint).Return(database.AdmissionNew, nil).Once()
+	outcome, err := s.AdmitEvent(context.Background(), ev, fingerprint)
+	require.NoError(t, err)
+	require.Equal(t, database.AdmissionNew, outcome)
+	require.Len(t, s.wake, 1)
+	db.AssertExpectations(t)
 }
 
-// TestEventOrderingService_IngestWorker_HappyPathSkipsSpill asserts that on
-// the happy path (processFunc returns nil) the ingest worker does NOT write
-// to webhook_events at all — events are processed directly off the
-// in-memory channel.
-func TestEventOrderingService_IngestWorker_HappyPathSkipsSpill(t *testing.T) {
+func TestEventOrderingServiceAdmissionCloseAndDrain(t *testing.T) {
 	setupTestLoggerForEventOrdering()
-	defer logger.SyncLogger()
-
-	mockDB := new(database.MockDatabase)
-	mockDB.On("GetPendingEventsByAge", mock.Anything, mock.Anything, mock.Anything).Return([]*models.OrderedEvent{}, nil).Maybe()
-	mockDB.On("GetPendingEventsGrouped", mock.Anything, 1000).Return([]*models.OrderedEvent{}, nil).Maybe()
-
-	var processed int32
-	var processedMu sync.Mutex
-	service := NewEventOrderingService(mockDB, func(*models.OrderedEvent) error {
-		processedMu.Lock()
-		processed++
-		processedMu.Unlock()
-		return nil
-	})
-	service.ingestBatchWait = 10 * time.Millisecond
-	service.flushInterval = time.Hour
-	service.Start()
-
-	for i := 0; i < 5; i++ {
-		assert.NoError(t, service.AddEvent(createTestEvent(
-			"d-"+string(rune('0'+i)), "workflow_job", "k", 1)))
+	s := NewEventOrderingService(new(database.MockDatabase), func(context.Context, *models.OrderedEvent) error { return nil })
+	s.admissionCapacity = 1
+	finish, err := s.BeginAdmission()
+	require.NoError(t, err)
+	require.Equal(t, 1, s.IngestQueueLen())
+	_, err = s.BeginAdmission()
+	require.ErrorIs(t, err, ErrIngestQueueFull)
+	s.CloseAdmission()
+	_, err = s.BeginAdmission()
+	require.ErrorIs(t, err, ErrAdmissionClosed)
+	done := make(chan struct{})
+	go func() { s.Stop(); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("Stop completed before admitted handler drained")
+	case <-time.After(20 * time.Millisecond):
 	}
-
-	time.Sleep(80 * time.Millisecond)
-	service.Stop()
-
-	processedMu.Lock()
-	assert.Equal(t, int32(5), processed, "all events should reach processFunc")
-	processedMu.Unlock()
-	mockDB.AssertNotCalled(t, "StoreWebhookEvents", mock.Anything, mock.Anything)
-	mockDB.AssertNotCalled(t, "StoreWebhookEvent", mock.Anything, mock.Anything)
-}
-
-// TestEventOrderingService_IngestWorker_TransientFailureSpills asserts that
-// when processFunc returns a non-permanent error the event is spilled to
-// webhook_events so the cold-path flush worker can retry it.
-func TestEventOrderingService_IngestWorker_TransientFailureSpills(t *testing.T) {
-	setupTestLoggerForEventOrdering()
-	defer logger.SyncLogger()
-
-	mockDB := new(database.MockDatabase)
-	mockDB.On("StoreWebhookEvents", mock.Anything, mock.MatchedBy(func(events []*models.OrderedEvent) bool {
-		return len(events) >= 1
-	})).Return(nil).Maybe()
-	mockDB.On("GetPendingEventsByAge", mock.Anything, mock.Anything, mock.Anything).Return([]*models.OrderedEvent{}, nil).Maybe()
-	mockDB.On("GetPendingEventsGrouped", mock.Anything, 1000).Return([]*models.OrderedEvent{}, nil).Maybe()
-
-	service := NewEventOrderingService(mockDB, func(*models.OrderedEvent) error {
-		return errors.New("simulated transient db failure")
-	})
-	service.ingestBatchWait = 10 * time.Millisecond
-	service.flushInterval = time.Hour
-	service.Start()
-
-	for i := 0; i < 3; i++ {
-		assert.NoError(t, service.AddEvent(createTestEvent(
-			"d-"+string(rune('0'+i)), "workflow_job", "k", 1)))
+	require.NoError(t, s.ctx.Err())
+	finish()
+	finish() // idempotent release
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not complete")
 	}
-
-	time.Sleep(80 * time.Millisecond)
-	service.Stop()
-
-	mockDB.AssertCalled(t, "StoreWebhookEvents", mock.Anything, mock.Anything)
-}
-
-// TestEventOrderingService_IngestWorker_PermanentFailureDropped asserts that
-// permanent failures are NOT spilled (retrying them would just fail again).
-func TestEventOrderingService_IngestWorker_PermanentFailureDropped(t *testing.T) {
-	setupTestLoggerForEventOrdering()
-	defer logger.SyncLogger()
-
-	mockDB := new(database.MockDatabase)
-	mockDB.On("GetPendingEventsByAge", mock.Anything, mock.Anything, mock.Anything).Return([]*models.OrderedEvent{}, nil).Maybe()
-	mockDB.On("GetPendingEventsGrouped", mock.Anything, 1000).Return([]*models.OrderedEvent{}, nil).Maybe()
-
-	service := NewEventOrderingService(mockDB, func(*models.OrderedEvent) error {
-		return ErrPermanent
-	})
-	service.ingestBatchWait = 10 * time.Millisecond
-	service.flushInterval = time.Hour
-	service.Start()
-
-	assert.NoError(t, service.AddEvent(createTestEvent("d-1", "workflow_job", "k", 1)))
-
-	time.Sleep(80 * time.Millisecond)
-	service.Stop()
-
-	mockDB.AssertNotCalled(t, "StoreWebhookEvents", mock.Anything, mock.Anything)
+	require.ErrorIs(t, s.ctx.Err(), context.Canceled)
+	require.Zero(t, s.IngestQueueLen())
 }
 
 func TestEventOrderingService_StartStop(t *testing.T) {
@@ -215,7 +116,7 @@ func TestEventOrderingService_StartStop(t *testing.T) {
 	defer logger.SyncLogger()
 
 	mockDB := new(database.MockDatabase)
-	processFunc := func(event *models.OrderedEvent) error {
+	processFunc := func(_ context.Context, event *models.OrderedEvent) error {
 		return nil
 	}
 
@@ -265,7 +166,7 @@ func TestEventOrderingService_flushReadyEvents(t *testing.T) {
 		{
 			name: "no pending events",
 			mockSetup: func(m *database.MockDatabase) {
-				m.On("GetPendingEventsByAge", mock.Anything, 10*time.Second, 500).Return([]*models.OrderedEvent{}, nil)
+				m.On("GetPendingEventsByAge", mock.Anything, time.Duration(0), 500).Return([]*models.OrderedEvent{}, nil)
 			},
 			expectedLogs: 0,
 		},
@@ -276,14 +177,14 @@ func TestEventOrderingService_flushReadyEvents(t *testing.T) {
 					createTestEvent("delivery-1", "workflow_job", "job-123", 1),
 					createTestEvent("delivery-2", "workflow_job", "job-456", 2),
 				}
-				m.On("GetPendingEventsByAge", mock.Anything, 10*time.Second, 500).Return(events, nil)
+				m.On("GetPendingEventsByAge", mock.Anything, time.Duration(0), 500).Return(events, nil)
 			},
 			expectedLogs: 2,
 		},
 		{
 			name: "database error",
 			mockSetup: func(m *database.MockDatabase) {
-				m.On("GetPendingEventsByAge", mock.Anything, 10*time.Second, 500).Return([]*models.OrderedEvent{}, errors.New("db error"))
+				m.On("GetPendingEventsByAge", mock.Anything, time.Duration(0), 500).Return([]*models.OrderedEvent{}, errors.New("db error"))
 			},
 			expectedLogs: 0,
 		},
@@ -296,7 +197,7 @@ func TestEventOrderingService_flushReadyEvents(t *testing.T) {
 
 			processedCount := 0
 			var mu sync.Mutex
-			processFunc := func(event *models.OrderedEvent) error {
+			processFunc := func(_ context.Context, event *models.OrderedEvent) error {
 				mu.Lock()
 				processedCount++
 				mu.Unlock()
@@ -340,16 +241,16 @@ func TestEventOrderingService_flushReadyEvents_drainsBacklogAcrossIterations(t *
 		createTestEvent("d-tail-2", "workflow_job", "k", 1),
 	}
 
-	mockDB.On("GetPendingEventsByAge", mock.Anything, 10*time.Second, 500).
+	mockDB.On("GetPendingEventsByAge", mock.Anything, time.Duration(0), 500).
 		Return(full(), nil).Once()
-	mockDB.On("GetPendingEventsByAge", mock.Anything, 10*time.Second, 500).
+	mockDB.On("GetPendingEventsByAge", mock.Anything, time.Duration(0), 500).
 		Return(full(), nil).Once()
-	mockDB.On("GetPendingEventsByAge", mock.Anything, 10*time.Second, 500).
+	mockDB.On("GetPendingEventsByAge", mock.Anything, time.Duration(0), 500).
 		Return(partial, nil).Once()
 
 	var processed int
 	var mu sync.Mutex
-	service := NewEventOrderingService(mockDB, func(*models.OrderedEvent) error {
+	service := NewEventOrderingService(mockDB, func(context.Context, *models.OrderedEvent) error {
 		mu.Lock()
 		processed++
 		mu.Unlock()
@@ -433,7 +334,7 @@ func TestEventOrderingService_flushAll(t *testing.T) {
 
 			processedCount := 0
 			var mu sync.Mutex
-			processFunc := func(event *models.OrderedEvent) error {
+			processFunc := func(_ context.Context, event *models.OrderedEvent) error {
 				mu.Lock()
 				processedCount++
 				mu.Unlock()
@@ -464,7 +365,7 @@ func TestEventOrderingService_processEvents(t *testing.T) {
 	tests := []struct {
 		name              string
 		events            []*models.OrderedEvent
-		processFunc       func(*models.OrderedEvent) error
+		processFunc       func(context.Context, *models.OrderedEvent) error
 		expectedProcessed int
 		expectedErrorLogs int
 	}{
@@ -474,7 +375,7 @@ func TestEventOrderingService_processEvents(t *testing.T) {
 				createTestEvent("delivery-1", "workflow_job", "job-123", 1),
 				createTestEvent("delivery-2", "workflow_job", "job-456", 2),
 			},
-			processFunc: func(event *models.OrderedEvent) error {
+			processFunc: func(_ context.Context, event *models.OrderedEvent) error {
 				return nil
 			},
 			expectedProcessed: 2,
@@ -486,7 +387,7 @@ func TestEventOrderingService_processEvents(t *testing.T) {
 				createTestEvent("delivery-1", "workflow_job", "job-123", 1),
 				createTestEvent("delivery-2", "workflow_job", "job-456", 2),
 			},
-			processFunc: func(event *models.OrderedEvent) error {
+			processFunc: func(_ context.Context, event *models.OrderedEvent) error {
 				if event.Sequence.DeliveryID == "delivery-1" {
 					return errors.New("processing error")
 				}
@@ -498,7 +399,7 @@ func TestEventOrderingService_processEvents(t *testing.T) {
 		{
 			name:   "empty events slice",
 			events: []*models.OrderedEvent{},
-			processFunc: func(event *models.OrderedEvent) error {
+			processFunc: func(_ context.Context, event *models.OrderedEvent) error {
 				return nil
 			},
 			expectedProcessed: 0,
@@ -512,8 +413,8 @@ func TestEventOrderingService_processEvents(t *testing.T) {
 
 			processedCount := 0
 			var mu sync.Mutex
-			wrappedProcessFunc := func(event *models.OrderedEvent) error {
-				err := tt.processFunc(event)
+			wrappedProcessFunc := func(ctx context.Context, event *models.OrderedEvent) error {
+				err := tt.processFunc(ctx, event)
 				if err == nil {
 					mu.Lock()
 					processedCount++
@@ -525,7 +426,7 @@ func TestEventOrderingService_processEvents(t *testing.T) {
 			service := NewEventOrderingService(mockDB, wrappedProcessFunc)
 
 			// Call processEvents directly
-			service.processEvents(tt.events)
+			service.processEventsWithContext(context.Background(), tt.events)
 
 			// Give some time for processing to complete
 			time.Sleep(50 * time.Millisecond)
@@ -549,7 +450,7 @@ func TestEventOrderingService_flushWorker(t *testing.T) {
 	// Set up expectations for final flush on shutdown
 	mockDB.On("GetPendingEventsGrouped", mock.Anything, 1000).Return([]*models.OrderedEvent{}, nil).Once()
 
-	processFunc := func(event *models.OrderedEvent) error {
+	processFunc := func(_ context.Context, event *models.OrderedEvent) error {
 		return nil
 	}
 
@@ -572,64 +473,30 @@ func TestEventOrderingService_flushWorker(t *testing.T) {
 
 func TestEventOrderingService_ConcurrentAccess(t *testing.T) {
 	setupTestLoggerForEventOrdering()
-	defer logger.SyncLogger()
-
-	mockDB := new(database.MockDatabase)
-
-	// Allow multiple calls to database methods
-	mockDB.On("StoreWebhookEvents", mock.Anything, mock.AnythingOfType("[]*models.OrderedEvent")).Return(nil).Maybe()
-	mockDB.On("GetPendingEventsByAge", mock.Anything, mock.AnythingOfType("time.Duration"), mock.AnythingOfType("int")).Return([]*models.OrderedEvent{}, nil).Maybe()
-	mockDB.On("GetPendingEventsGrouped", mock.Anything, 1000).Return([]*models.OrderedEvent{}, nil).Maybe()
-
-	processedEvents := make([]string, 0)
-	var mu sync.Mutex
-
-	processFunc := func(event *models.OrderedEvent) error {
-		mu.Lock()
-		processedEvents = append(processedEvents, event.Sequence.DeliveryID)
-		mu.Unlock()
-		return nil
+	for range 25 {
+		s := NewEventOrderingService(new(database.MockDatabase), func(context.Context, *models.OrderedEvent) error { return nil })
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range 75 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				finish, err := s.BeginAdmission()
+				if err == nil {
+					finish()
+				} else if !errors.Is(err, ErrIngestQueueFull) && !errors.Is(err, ErrAdmissionClosed) {
+					t.Error(err)
+				}
+			}()
+		}
+		close(start)
+		s.Stop()
+		wg.Wait()
+		require.Zero(t, s.IngestQueueLen())
+		_, err := s.BeginAdmission()
+		require.ErrorIs(t, err, ErrAdmissionClosed)
 	}
-
-	service := NewEventOrderingService(mockDB, processFunc)
-	service.flushInterval = 50 * time.Millisecond
-
-	// Start the service
-	service.Start()
-
-	// Add events concurrently
-	var wg sync.WaitGroup
-	numGoroutines := 10
-	eventsPerGoroutine := 5
-
-	for i := 0; i < numGoroutines; i++ {
-		wg.Add(1)
-		go func(routineID int) {
-			defer wg.Done()
-			for j := 0; j < eventsPerGoroutine; j++ {
-				event := createTestEvent(
-					string(rune('A'+routineID))+string(rune('0'+j)),
-					"workflow_job",
-					"concurrent-test",
-					1,
-				)
-				_ = service.AddEvent(event)
-			}
-		}(i)
-	}
-
-	wg.Wait()
-
-	// Give time for processing
-	time.Sleep(200 * time.Millisecond)
-
-	// Stop the service
-	service.Stop()
-
-	// Verify no race conditions occurred (test should not panic)
-	assert.True(t, true, "Concurrent access test completed without race conditions")
-
-	mockDB.AssertExpectations(t)
 }
 
 func TestEventOrderingService_ContextCancellation(t *testing.T) {
@@ -641,7 +508,7 @@ func TestEventOrderingService_ContextCancellation(t *testing.T) {
 	// Expect the final flush call when context is cancelled
 	mockDB.On("GetPendingEventsGrouped", mock.Anything, 1000).Return([]*models.OrderedEvent{}, nil).Once()
 
-	processFunc := func(event *models.OrderedEvent) error {
+	processFunc := func(_ context.Context, event *models.OrderedEvent) error {
 		return nil
 	}
 
@@ -660,7 +527,7 @@ func TestEventOrderingService_CustomConfiguration(t *testing.T) {
 	defer logger.SyncLogger()
 
 	mockDB := new(database.MockDatabase)
-	processFunc := func(event *models.OrderedEvent) error {
+	processFunc := func(_ context.Context, event *models.OrderedEvent) error {
 		return nil
 	}
 
@@ -672,8 +539,8 @@ func TestEventOrderingService_CustomConfiguration(t *testing.T) {
 	originalBatchSize := service.batchSize
 
 	// Verify default values
-	assert.Equal(t, 5*time.Second, originalFlushInterval)
-	assert.Equal(t, 10*time.Second, originalMaxAge)
+	assert.Equal(t, time.Second, originalFlushInterval)
+	assert.Equal(t, time.Duration(0), originalMaxAge)
 	assert.Equal(t, 500, originalBatchSize)
 
 	// Modify configuration
@@ -691,7 +558,7 @@ func TestPersistedReplaySkipsLaterSameKeyAfterTransientFailure(t *testing.T) {
 	setupTestLoggerForEventOrdering()
 	defer logger.SyncLogger()
 	var processed []string
-	s := NewEventOrderingService(new(database.MockDatabase), func(event *models.OrderedEvent) error {
+	s := NewEventOrderingService(new(database.MockDatabase), func(_ context.Context, event *models.OrderedEvent) error {
 		processed = append(processed, event.Sequence.DeliveryID)
 		if event.Sequence.DeliveryID == "queued" {
 			return errors.New("transient")
@@ -706,6 +573,6 @@ func TestPersistedReplaySkipsLaterSameKeyAfterTransientFailure(t *testing.T) {
 	for _, event := range events {
 		event.Persisted = true
 	}
-	s.processEvents(events)
+	s.processEventsWithContext(context.Background(), events)
 	assert.Equal(t, []string{"queued", "unrelated"}, processed)
 }

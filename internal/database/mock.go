@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"crypto/sha256"
 	"time"
 
 	"github.com/gateixeira/live-actions/models"
@@ -74,8 +75,8 @@ func (m *MockDatabase) MarkEventProcessed(ctx context.Context, deliveryID string
 	return args.Error(0)
 }
 
-func (m *MockDatabase) MarkEventFailed(ctx context.Context, deliveryID string) error {
-	args := m.Called(ctx, deliveryID)
+func (m *MockDatabase) MarkEventFailed(ctx context.Context, deliveryID string, reason WebhookFailureReason) error {
+	args := m.Called(ctx, deliveryID, reason)
 	return args.Error(0)
 }
 
@@ -285,4 +286,32 @@ func (m *MockDatabase) CachedExternalCheckSummary(ctx context.Context, repositor
 func (m *MockDatabase) DeferEventRetry(ctx context.Context, deliveryID string, retryAt time.Time) error {
 	args := m.Called(ctx, deliveryID, retryAt)
 	return args.Error(0)
+}
+
+func (m *MockDatabase) AdmitWebhookEvent(ctx context.Context, event *models.OrderedEvent, fingerprint [sha256.Size]byte) (AdmissionOutcome, error) {
+	args := m.Called(ctx, event, fingerprint)
+	return args.Get(0).(AdmissionOutcome), args.Error(1)
+}
+
+// These mocks model domain mutations only. Real SQLite receipt/effect
+// behavior is exercised in the signed admission integration tests.
+func (m *MockDatabase) MutateWorkflowJobForDelivery(ctx context.Context, workflowJob models.WorkflowJob, eventTimestamp time.Time, deliveryID string) (JobMutationResult, error) {
+	return m.MutateWorkflowJob(ctx, workflowJob, eventTimestamp)
+}
+func (m *MockDatabase) AddOrUpdateRunForDelivery(ctx context.Context, workflowRun models.WorkflowRun, eventTimestamp time.Time, deliveryID string) (bool, error) {
+	return m.AddOrUpdateRun(ctx, workflowRun, eventTimestamp)
+}
+
+func (m *MockDatabase) WebhookAdmissionUsage(ctx context.Context) (WebhookAdmissionUsage, error) {
+	args := m.Called(ctx)
+	return args.Get(0).(WebhookAdmissionUsage), args.Error(1)
+}
+
+func (m *MockDatabase) WebhookAdmissionDiagnostics(ctx context.Context) (WebhookAdmissionDiagnostics, error) {
+	a := m.Called(ctx)
+	return a.Get(0).(WebhookAdmissionDiagnostics), a.Error(1)
+}
+func (m *MockDatabase) ExpireManagedFailedPayloads(ctx context.Context, now time.Time, limit int) (int, error) {
+	a := m.Called(ctx, now, limit)
+	return a.Int(0), a.Error(1)
 }

@@ -35,6 +35,10 @@ func (h *WorkflowJobHandler) GetEventType() string {
 }
 
 func (h *WorkflowJobHandler) HandleEvent(eventData []byte, sequence *models.EventSequence) error {
+	return h.HandleEventContext(context.Background(), eventData, sequence)
+}
+
+func (h *WorkflowJobHandler) HandleEventContext(ctx context.Context, eventData []byte, sequence *models.EventSequence) error {
 	var event models.WorkflowJobEvent
 	if err := json.Unmarshal(eventData, &event); err != nil {
 		logger.Logger.Error("Failed to parse workflow_job JSON payload",
@@ -62,7 +66,7 @@ func (h *WorkflowJobHandler) HandleEvent(eventData []byte, sequence *models.Even
 	// the lifecycle/terminal transition rules; a real error here means the
 	// write itself failed and the caller should retry / spill, so we must NOT
 	// swallow it.
-	result, err := h.db.MutateWorkflowJob(context.TODO(), event.WorkflowJob, sequence.Timestamp)
+	result, err := h.db.MutateWorkflowJobForDelivery(ctx, event.WorkflowJob, sequence.Timestamp, sequence.DeliveryID)
 	if err != nil {
 		logger.Logger.Error("Error saving job to database",
 			zap.Error(err),

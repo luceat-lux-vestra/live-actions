@@ -357,6 +357,17 @@ make run
 - Deliveries arriving over WebSocket are not visible in GitHub's "Recent
   Deliveries" UI as redeliverable, since the hook stays inactive between
   reconnects.
+- Durability applies only to deliveries successfully admitted locally
+  (HTTP/relay 202 persisted), not every source event. During shutdown the
+  shared admission gate closes before HTTP drain; otherwise admissible
+  relay frames dispatched locally after closure return 503 and are **not**
+  accepted (the subscriber sends that ACK if its connection remains writable).
+  The relay's
+  redelivery contract for that response is undocumented and unverified;
+  do not assume these frames will return. Closing or deleting the
+  temporary hook earlier does not establish source-event continuity.
+  Qualify any required shutdown/reconnect recovery separately: see
+  [durable admission limits](docs/durable-webhook-admission.md).
 
 ## API Endpoints
 
@@ -409,3 +420,5 @@ While GitHub offers [Actions Usage Metrics](https://docs.github.com/en/enterpris
 - **Event Ordering**: GitHub does not guarantee webhook event order; reordering is handled on a best-effort basis.
 
 Before upgrading to schema 17, back up the database. Migration 16 adds the separate external verification table and its retention index; migration 17 adds a covering workflow-run status index without modifying retained evidence. Verify rollback compatibility on the actual database before starting an older binary. Rolling back to a binary that reapplies the old unscoped shared-command repair requires restoring that backup; a binary-only downgrade against the upgraded volume is not supported.
+
+Schema 18 adds durable webhook admission receipts. See [durable admission and rollout constraints](docs/durable-webhook-admission.md); a binary-only downgrade with intake active is not supported.

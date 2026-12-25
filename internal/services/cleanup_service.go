@@ -32,12 +32,18 @@ func NewCleanupService(config *config.Config, db database.DatabaseInterface, ctx
 	}
 }
 
+// The failed-raw retention window is independent of ordinary domain retention.
+const failedPayloadExpiryCheckInterval = time.Minute
+
 // Start begins the cleanup service with periodic data cleanup
 func (cs *CleanupService) Start() {
 	defer close(cs.done)
 
 	ticker := time.NewTicker(cs.config.GetCleanupInterval())
 	defer ticker.Stop()
+	failedTicker := time.NewTicker(failedPayloadExpiryCheckInterval)
+	defer failedTicker.Stop()
+	cs.performFailedPayloadExpiry()
 
 	// Perform initial cleanup on startup
 	if err := cs.performCleanup(); err != nil {
@@ -49,6 +55,8 @@ func (cs *CleanupService) Start() {
 		case <-cs.ctx.Done():
 			logger.Logger.Debug("Cleanup service stopped")
 			return
+		case <-failedTicker.C:
+			cs.performFailedPayloadExpiry()
 		case <-ticker.C:
 			logger.Logger.Info("Cleanup service started",
 				zap.Duration("retention_period", cs.config.GetDataRetentionDuration()),
@@ -58,6 +66,27 @@ func (cs *CleanupService) Start() {
 			if err := cs.performCleanup(); err != nil {
 				logger.Logger.Error("Scheduled cleanup failed", zap.Error(err))
 			}
+		}
+	}
+}
+
+// Sweep expired managed raw in bounded batches with a bounded overall write
+// context. A service outage or backlog can delay physical cleanup; pending
+// work and legacy failure bodies are never eligible for this sweep.
+func (cs *CleanupService) performFailedPayloadExpiry() {
+	ctx, cancel := context.WithTimeout(cs.ctx, 5*time.Second)
+	defer cancel()
+	now := time.Now().UTC()
+	for range 10 {
+		n, err := cs.db.ExpireManagedFailedPayloads(ctx, now, database.MaxFailedPayloadExpiryBatch)
+		if err != nil {
+			if cs.ctx.Err() == nil {
+				logger.Logger.Error("Managed failed webhook payload expiry failed", zap.String("reason", database.AdmissionFailureCategory(err)))
+			}
+			return
+		}
+		if n < database.MaxFailedPayloadExpiryBatch || ctx.Err() != nil {
+			return
 		}
 	}
 }

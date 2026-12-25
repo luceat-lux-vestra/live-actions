@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"time"
 
 	"github.com/gateixeira/live-actions/internal/config"
@@ -11,6 +12,7 @@ import (
 
 type EventHandler interface {
 	HandleEvent(eventData []byte, sequence *models.EventSequence) error
+	HandleEventContext(ctx context.Context, eventData []byte, sequence *models.EventSequence) error
 	GetEventType() string
 	ExtractEventTimestamp(eventData []byte) (time.Time, error)
 	ExtractOrderingKey(eventData []byte) (string, error)
@@ -35,6 +37,13 @@ func NewWebhookHandler(config *config.Config, db database.DatabaseInterface, cla
 // NewWebhookHandlerWithCountRefresh wires the optional committed-change
 // callback before starting replay workers.
 func NewWebhookHandlerWithCountRefresh(config *config.Config, db database.DatabaseInterface, classifier *models.ReviewClassifier, refreshCounts func()) *WebhookHandler {
+	wh := newWebhookHandler(config, db, classifier, refreshCounts)
+	// Replay workers must not observe an incomplete handler registry.
+	wh.orderingService.Start()
+	return wh
+}
+
+func newWebhookHandler(config *config.Config, db database.DatabaseInterface, classifier *models.ReviewClassifier, refreshCounts func()) *WebhookHandler {
 	wh := &WebhookHandler{
 		db:       db,
 		handlers: make(map[string]EventHandler),
@@ -42,7 +51,7 @@ func NewWebhookHandlerWithCountRefresh(config *config.Config, db database.Databa
 
 	wh.reviewClassifier = classifier
 
-	wh.orderingService = services.NewEventOrderingService(db, wh.processOrderedEvent)
+	wh.orderingService = services.NewEventOrderingService(db, wh.processOrderedEventContext)
 
 	jobHandler := NewWorkflowJobHandler(config, db)
 	jobHandler.refreshCounts = refreshCounts
@@ -53,8 +62,6 @@ func NewWebhookHandlerWithCountRefresh(config *config.Config, db database.Databa
 	wh.RegisterHandler(NewCheckRunHandler(db))
 	wh.RegisterHandler(NewCommitStatusHandler(db))
 
-	// Replay workers must not observe an incomplete handler registry.
-	wh.orderingService.Start()
 	return wh
 }
 

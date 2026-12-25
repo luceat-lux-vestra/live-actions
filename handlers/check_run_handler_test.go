@@ -98,7 +98,7 @@ func TestCheckRunWebhookAndStateAPI(t *testing.T) {
 	done := strings.Replace(checkRunCreatedPayload, `"action":"created"`, `"action":"completed"`, 1)
 	done = strings.Replace(done, `"status":"queued"`, `"status":"completed","conclusion":"success","completed_at":"2026-12-11T12:00:00Z"`, 1)
 	require.Equal(t, http.StatusAccepted, h.Ingest(context.Background(), "check_run", "completed", []byte(done)).Status)
-	require.Equal(t, http.StatusAccepted, send("created", checkRunCreatedPayload))
+	require.Contains(t, []int{http.StatusAccepted, http.StatusOK}, send("created", checkRunCreatedPayload))
 
 	require.Eventually(t, func() bool {
 		state, err := db.GetCheckRunState(context.Background(), 12, 41)

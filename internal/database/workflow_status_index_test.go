@@ -117,7 +117,7 @@ func TestWorkflowRunStatusIndexMigrationPreservesCountsAndEvidence(t *testing.T)
 	require.NoError(t, RunMigrations(db.writeDB))
 	var version, total int
 	require.NoError(t, db.readDB.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version))
-	require.Equal(t, 17, version)
+	require.Equal(t, 18, version)
 	plan := workflowRunCountPlan(t, db)
 	t.Log("v17 plan:", plan)
 	require.Contains(t, plan, "USING COVERING INDEX idx_workflow_runs_status")
@@ -135,6 +135,12 @@ func TestWorkflowRunStatusIndexMigrationPreservesCountsAndEvidence(t *testing.T)
 
 	// Qualify the exact down migration on scratch state only. The rollback
 	// removes the added index, not rows, prior tables, or verification data.
+	down18, err := os.ReadFile("migrations/000018_durable_webhook_receipts.down.sql")
+	require.NoError(t, err)
+	_, err = db.writeDB.Exec(string(down18))
+	require.NoError(t, err)
+	_, err = db.writeDB.Exec("DELETE FROM schema_migrations WHERE version=18")
+	require.NoError(t, err)
 	down, err := os.ReadFile("migrations/000017_workflow_run_status_index.down.sql")
 	require.NoError(t, err)
 	_, err = db.writeDB.Exec(string(down))
