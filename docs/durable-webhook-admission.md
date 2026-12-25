@@ -25,8 +25,13 @@ Only the replay worker processes the committed asynchronous payload. Its wake
 channel is a coalescing hint, with periodic scanning for restart and deferred
 retry eligibility. Existing workflow ordering and status/attempt precedence
 remain in effect. Before shutdown, the server closes a mutex-protected
-admission gate, waits for HTTP shutdown (or closes active sockets on timeout),
+admission gate, signals dashboard SSE streams to finish, waits for HTTP
+shutdown (or closes active sockets on timeout),
 then waits for in-flight admission reservations before stopping the worker.
+The stream signal does not cancel ordinary requests or interrupt a frame
+write in progress; the existing frame write deadline and HTTP shutdown
+timeout still bound the fallback. A dashboard request dispatched after that
+signal receives 503 rather than a new stream.
 The final replay passes a five-second context through domain writes and receipt writes; interrupted work stays pending to resume after restart.
 
 This guarantee begins at a committed local admission. It does not establish

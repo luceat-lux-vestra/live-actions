@@ -187,6 +187,18 @@ func SetupAndRun(staticFS embed.FS) {
 	r.StaticFS("/static", http.FS(distFS))
 	r.StaticFS("/assets", http.FS(assetsFS))
 
+	// Create HTTP server
+	srv := &http.Server{
+		Addr:         ":" + cfg.Vars.Port,
+		Handler:      r,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	}
+
+	// Setup graceful shutdown
+	gracefulShutdown := NewGracefulShutdown(srv, 30*time.Second, webhookHandler.CloseAdmission)
+
 	// Routes
 	r.POST("/webhook", handlers.ValidateGitHubWebhook(cfg), webhookHandler.Handle())
 	r.GET("/api/csrf", apiHandler.GetCSRFToken())
@@ -206,7 +218,7 @@ func SetupAndRun(staticFS embed.FS) {
 	r.GET("/api/analytics/failures", handlers.ValidateOrigin(), apiHandler.GetFailureAnalytics())
 	r.GET("/api/analytics/labels", handlers.ValidateOrigin(), apiHandler.GetLabelDemand())
 	r.GET("/api/repositories", handlers.ValidateOrigin(), apiHandler.GetRepositories())
-	r.GET("/events", handlers.ValidateSSEOrigin(), sseHandler.HandleSSE(metricsService.RequestCountRefresh))
+	r.GET("/events", handlers.ValidateSSEOrigin(), sseHandler.HandleSSEUntil(gracefulShutdown.ShutdownStarted(), metricsService.RequestCountRefresh))
 	r.GET("/metrics", metricsHandler.Metrics())
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
@@ -219,18 +231,6 @@ func SetupAndRun(staticFS embed.FS) {
 		logger.Logger.Fatal("Failed to load embedded index.html", zap.Error(err))
 	}
 	r.NoRoute(spaFallbackHandler(indexHTML))
-
-	// Create HTTP server
-	srv := &http.Server{
-		Addr:         ":" + cfg.Vars.Port,
-		Handler:      r,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  60 * time.Second,
-	}
-
-	// Setup graceful shutdown
-	gracefulShutdown := NewGracefulShutdown(srv, 30*time.Second, webhookHandler.CloseAdmission)
 
 	go cleanupService.Start()
 	go metricsService.Start()

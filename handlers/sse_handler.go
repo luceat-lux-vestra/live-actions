@@ -236,14 +236,44 @@ func (h *SSEHandler) HandleSSE(onSubscribe ...func()) gin.HandlerFunc {
 	return h.handleSSE(sseHeartbeatInterval, sseFrameWriteTimeout, onSubscribe...)
 }
 
+// HandleSSEUntil ends dashboard streams when the server starts draining.
+// It does not cancel the HTTP request context or close subscriber buffers;
+// ordinary in-flight requests and the publisher retain their own lifecycles.
+func (h *SSEHandler) HandleSSEUntil(shutdownStarted <-chan struct{}, onSubscribe ...func()) gin.HandlerFunc {
+	return h.handleSSEUntil(shutdownStarted, sseHeartbeatInterval, sseFrameWriteTimeout, onSubscribe...)
+}
+
 func (h *SSEHandler) handleSSE(heartbeatInterval, frameWriteTimeout time.Duration, onSubscribe ...func()) gin.HandlerFunc {
+	return h.handleSSEUntil(nil, heartbeatInterval, frameWriteTimeout, onSubscribe...)
+}
+
+func (h *SSEHandler) handleSSEUntil(shutdownStarted <-chan struct{}, heartbeatInterval, frameWriteTimeout time.Duration, onSubscribe ...func()) gin.HandlerFunc {
+	draining := func() bool {
+		select {
+		case <-shutdownStarted:
+			return true
+		default:
+			return false
+		}
+	}
 	return func(c *gin.Context) {
+		if draining() {
+			c.Status(http.StatusServiceUnavailable)
+			return
+		}
+		sub := h.subscribe()
+		defer h.unsubscribe(sub)
+		// A request racing with the start of shutdown must not register a
+		// lasting stream. A stream already writing a frame retains its
+		// existing bounded write deadline.
+		if draining() {
+			c.Status(http.StatusServiceUnavailable)
+			return
+		}
+
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
 		c.Header("Connection", "keep-alive")
-
-		sub := h.subscribe()
-		defer h.unsubscribe(sub)
 
 		// Use the underlying writer for Flush: Gin's Flush discards write
 		// errors. Keep Gin's renderer so the event wire format is unchanged.
@@ -260,6 +290,9 @@ func (h *SSEHandler) handleSSE(heartbeatInterval, frameWriteTimeout time.Duratio
 			return true
 		}
 		writeFrame := func(name string, data interface{}) bool {
+			if draining() {
+				return false
+			}
 			if !setDeadline(time.Now().Add(frameWriteTimeout)) {
 				return false
 			}
@@ -286,7 +319,7 @@ func (h *SSEHandler) handleSSE(heartbeatInterval, frameWriteTimeout time.Duratio
 			return
 		}
 		// A new stream needs a fresh count even when no workflow changes.
-		if len(onSubscribe) > 0 && onSubscribe[0] != nil {
+		if !draining() && len(onSubscribe) > 0 && onSubscribe[0] != nil {
 			onSubscribe[0]()
 		}
 
@@ -303,7 +336,12 @@ func (h *SSEHandler) handleSSE(heartbeatInterval, frameWriteTimeout time.Duratio
 		defer keepalive.Stop()
 
 		for {
+			if draining() {
+				return
+			}
 			select {
+			case <-shutdownStarted:
+				return
 			case event := <-sub.ch:
 				if !writeEvent(event) {
 					return
