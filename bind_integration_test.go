@@ -198,7 +198,7 @@ func testExplicitLoopbackApplicationEntry(t *testing.T, bindAddress string) {
 	}
 	require.True(t, script && stylesheet, "the real embedded entry assets must be served")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	stream, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/events", nil)
 	require.NoError(t, err)
@@ -247,25 +247,82 @@ func testExplicitLoopbackApplicationEntry(t *testing.T, bindAddress string) {
 	require.Equal(t, http.StatusUnauthorized, webhook(false).StatusCode)
 	require.Equal(t, http.StatusAccepted, webhook(true).StatusCode)
 
-	// Stop with a real active SSE connection. The previously accepted event
-	// must survive normal signal-driven drain and shutdown.
-	require.NoError(t, p.cmd.Process.Signal(syscall.SIGTERM))
-	for scanner.Scan() {
-	}
-	require.NoError(t, scanner.Err())
-	p.wait(t, true)
 	uri := url.URL{Scheme: "file", Path: dbPath, RawQuery: "mode=ro"}
-	db, err := sql.Open("sqlite", uri.String())
+	type receiptSnapshot struct {
+		state        string
+		committed    int
+		fingerprint  []byte
+		pendingBody  sql.NullString
+		pendingState sql.NullString
+		observations int
+	}
+	readReceipt := func() (receiptSnapshot, error) {
+		var snapshot receiptSnapshot
+		db, err := sql.Open("sqlite", uri.String())
+		if err != nil {
+			return snapshot, err
+		}
+		defer db.Close()
+		queryCtx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stop()
+		err = db.QueryRowContext(queryCtx, `SELECT r.outcome, r.native_effect_committed, r.fingerprint,
+			(SELECT raw_payload FROM webhook_events WHERE delivery_id=r.delivery_id),
+			(SELECT status FROM webhook_events WHERE delivery_id=r.delivery_id),
+			(SELECT COUNT(*) FROM commit_status_observations WHERE delivery_id=r.delivery_id AND repository_id=12 AND status_id=41 AND context_key='ci/test')
+			FROM webhook_admission_receipts r WHERE r.delivery_id=?`, delivery).Scan(
+			&snapshot.state, &snapshot.committed, &snapshot.fingerprint, &snapshot.pendingBody, &snapshot.pendingState, &snapshot.observations)
+		return snapshot, err
+	}
+	// HTTP 202 acknowledges a committed receipt, not completion of the
+	// asynchronous replay worker. Check the receipt immediately; if it is
+	// still pending, the precise signed body must remain replayable.
+	accepted, err := readReceipt()
 	require.NoError(t, err)
-	defer db.Close()
-	var state string
-	var committed int
-	require.NoError(t, db.QueryRow("SELECT outcome, native_effect_committed FROM webhook_admission_receipts WHERE delivery_id=?", delivery).Scan(&state, &committed))
-	require.Equal(t, "processed", state)
+	require.Contains(t, []string{"pending", "processed"}, accepted.state)
+	fingerprint := sha256.Sum256([]byte(payload))
+	require.Equal(t, fingerprint[:], accepted.fingerprint)
+	if accepted.state == "pending" {
+		require.True(t, accepted.pendingBody.Valid && accepted.pendingState.Valid)
+		require.Equal(t, payload, accepted.pendingBody.String)
+		require.Equal(t, "pending", accepted.pendingState.String)
+	}
+
+	// Confirm actual processing while the service is still running. Normal
+	// shutdown is allowed to retain durable pending work for restart, so this
+	// bind/entry smoke test must not require shutdown itself to finish replay.
+	require.Eventually(t, func() bool {
+		s, err := readReceipt()
+		return err == nil && s.state == "processed" && s.observations == 1
+	}, 8*time.Second, 50*time.Millisecond, "accepted status did not finish processing: %s", p.log())
+	processed, err := readReceipt()
+	require.NoError(t, err)
+	require.Equal(t, "processed", processed.state)
+	require.Equal(t, fingerprint[:], processed.fingerprint)
 	// External commit-status observations deliberately do not claim a native
 	// workflow effect. Verify the actual persisted observation instead.
-	require.Zero(t, committed)
-	var observations int
-	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM commit_status_observations WHERE delivery_id=? AND repository_id=12 AND status_id=41 AND context_key='ci/test'", delivery).Scan(&observations))
-	require.Equal(t, 1, observations)
+	require.Zero(t, processed.committed)
+	require.False(t, processed.pendingBody.Valid)
+	require.Equal(t, 1, processed.observations)
+
+	// Stop with a real active SSE connection after observing the accepted
+	// event's processed state. The stream request has an overall deadline;
+	// also give the shutdown phase its own bounded diagnostic.
+	require.NoError(t, p.cmd.Process.Signal(syscall.SIGTERM))
+	drainDone := make(chan error, 1)
+	go func() {
+		for scanner.Scan() {
+		}
+		drainDone <- scanner.Err()
+	}()
+	select {
+	case err := <-drainDone:
+		require.NoError(t, err, "SSE stream did not close cleanly during shutdown")
+	case <-time.After(8 * time.Second):
+		cancel()
+		t.Fatalf("SSE stream remained open after SIGTERM: %s", p.log())
+	}
+	p.wait(t, true)
+	persisted, err := readReceipt()
+	require.NoError(t, err)
+	require.Equal(t, processed, persisted, "observed processed receipt and observation must survive shutdown")
 }

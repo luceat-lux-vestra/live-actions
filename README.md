@@ -118,6 +118,11 @@ The UI updates in real time via Server-Sent Events — no manual refresh needed.
 | `GITHUB_EVENTS` | `workflow_run,workflow_job` | Comma-separated event types for the WebSocket subscription (use `*` for all). |
 | `GITHUB_HOST` | `github.com` | GitHub host. Use your `<customer>.ghe.com` subdomain for Enterprise Cloud with data residency, or your GHES hostname for GitHub Enterprise Server. |
 
+Binding to a non-loopback address can expose the backend directly to reachable
+peers; it is not an authentication or network-isolation control. For a
+same-host trusted reverse proxy use loopback, and otherwise independently
+prevent direct access as required by [SECURITY.md](SECURITY.md).
+
 ### Optional workflow run and job reconciliation
 
 By default, Live Actions continues to operate using webhooks only. If a
