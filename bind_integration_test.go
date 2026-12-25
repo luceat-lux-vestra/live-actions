@@ -129,8 +129,22 @@ func TestExplicitBindErrorsBeforeDatabaseInitialization(t *testing.T) {
 }
 
 func TestExplicitLoopbackApplicationEntry(t *testing.T) {
+	testExplicitLoopbackApplicationEntry(t, "127.0.0.1")
+}
+
+func TestExplicitIPv6LoopbackApplicationEntry(t *testing.T) {
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	require.NoError(t, listener.Close())
+	testExplicitLoopbackApplicationEntry(t, "::1")
+}
+
+func testExplicitLoopbackApplicationEntry(t *testing.T, bindAddress string) {
+	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "live.db")
-	p := startBindTestProcess(t, "127.0.0.1", "0", dbPath)
+	p := startBindTestProcess(t, bindAddress, "0", dbPath)
 	addressPattern := regexp.MustCompile(`"listen_address"\s*:\s*"([^"]+)"`)
 	var address string
 	deadline := time.Now().Add(15 * time.Second)
@@ -148,7 +162,7 @@ func TestExplicitLoopbackApplicationEntry(t *testing.T) {
 	require.NotEmpty(t, address, "%s", p.log())
 	host, port, err := net.SplitHostPort(address)
 	require.NoError(t, err)
-	require.Equal(t, "127.0.0.1", host) // the actual reserved listener, not a configured string
+	require.Equal(t, bindAddress, host) // the actual reserved listener, not a configured string
 	require.NotEqual(t, "0", port)
 	base := "http://" + address
 	client := &http.Client{Transport: &http.Transport{}, Timeout: 8 * time.Second}

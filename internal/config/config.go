@@ -196,7 +196,7 @@ func getBindConfiguration() (string, string, error) {
 	}
 	addr, err := netip.ParseAddr(raw)
 	if err != nil || addr.Zone() != "" || addr.Is4In6() || (!addr.IsLoopback() && !addr.IsGlobalUnicast()) {
-		return "", "", fmt.Errorf("BIND_ADDRESS must be a concrete unzoned IPv4 or IPv6 unicast address, not a hostname, wildcard, or endpoint")
+		return "", "", fmt.Errorf("BIND_ADDRESS must be an unzoned IPv4 or IPv6 loopback or global-unicast literal, not a hostname, wildcard, link-local, mapped address, or endpoint")
 	}
 	if rawPort, set := os.LookupEnv("PORT"); set && rawPort == "" {
 		return "", "", fmt.Errorf("PORT must not be empty when BIND_ADDRESS is set")

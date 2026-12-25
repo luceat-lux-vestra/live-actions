@@ -102,7 +102,7 @@ The UI updates in real time via Server-Sent Events — no manual refresh needed.
 |----------|---------|-------------|
 | `WEBHOOK_SECRET` | *(required)* | Secret for GitHub webhook validation |
 | `PORT` | `8080` | Server port |
-| `BIND_ADDRESS` | *(unset; wildcard)* | Explicit concrete IPv4 or IPv6 address, e.g. `127.0.0.1` for a same-host reverse proxy. Hostnames, wildcard/unspecified addresses, zones, IPv4-mapped addresses and address:port forms are not accepted. Explicit binding requires a decimal `PORT` (1–65535 in production). Invalid or unavailable explicit endpoints fail startup before database migration, without fallback. |
+| `BIND_ADDRESS` | *(unset; wildcard)* | Explicit loopback or global-unicast IPv4/IPv6 literal (including private IPv4 and unique-local IPv6), e.g. `127.0.0.1` for a same-host reverse proxy. Hostnames, wildcard/unspecified, link-local, multicast, IPv4 broadcast, zoned or IPv4-mapped addresses and address:port forms are not accepted. Explicit binding requires a decimal `PORT` (1–65535 in production). Invalid or unavailable explicit endpoints fail startup before database migration, without fallback. |
 | `DATABASE_PATH` | `./data/live-actions.db` | SQLite database file path |
 | `LOG_LEVEL` | `info` | Log level (debug, info, warn, error) |
 | `ENVIRONMENT` | `development` | Environment (`development` or `production`) |
