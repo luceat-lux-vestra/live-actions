@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"sync/atomic"
@@ -23,7 +24,8 @@ func TestGracefulShutdownWaitsForActualHTTPHandler(t *testing.T) {
 	listen, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer listen.Close()
-	go srv.Serve(listen)
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(listen) }()
 	defer srv.Close()
 	clientDone := make(chan int, 1)
 	go func() {
@@ -54,6 +56,12 @@ func TestGracefulShutdownWaitsForActualHTTPHandler(t *testing.T) {
 	}
 	close(release)
 	require.Equal(t, http.StatusAccepted, <-clientDone)
+	select {
+	case err := <-serveDone:
+		require.True(t, errors.Is(err, http.ErrServerClosed))
+	case <-time.After(time.Second):
+		t.Fatal("listener did not stop")
+	}
 	select {
 	case <-done:
 	case <-time.After(time.Second):

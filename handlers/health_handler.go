@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/gateixeira/live-actions/internal/database"
 	"github.com/gin-gonic/gin"
 )
 
@@ -66,6 +67,32 @@ func ReadyzHandler(writeDB, readDB *sql.DB, queue queueStatProvider) gin.Handler
 				checks["ingest_queue"] = "saturated"
 			} else {
 				checks["ingest_queue"] = "ok"
+			}
+		}
+
+		if durable, ok := queue.(interface {
+			WebhookAdmissionUsage(context.Context) (database.WebhookAdmissionUsage, error)
+		}); ok {
+			usage, err := durable.WebhookAdmissionUsage(ctx)
+			if err != nil {
+				checks["durable_admission"] = "unavailable"
+				ready = false
+			} else {
+				checks["durable_pending_rows"] = usage.PendingRows
+				checks["durable_pending_payload_bytes"] = usage.PendingPayloadBytes
+				checks["durable_failed_rows"] = usage.FailedRows
+				checks["durable_failed_payload_bytes"] = usage.FailedPayloadBytes
+				checks["durable_managed_failed_payload_bytes"] = usage.ManagedFailedPayloadBytes
+				checks["durable_legacy_failed_payload_bytes"] = usage.LegacyFailedPayloadBytes()
+				checks["durable_managed_failed_payload_byte_limit"] = usage.ManagedFailedPayloadByteLimit
+				checks["durable_row_limit"] = usage.RowLimit
+				checks["durable_payload_byte_limit"] = usage.PayloadByteLimit
+				if usage.AtCapacity() {
+					checks["durable_admission"] = "saturated"
+					ready = false
+				} else {
+					checks["durable_admission"] = "ok"
+				}
 			}
 		}
 

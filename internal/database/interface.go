@@ -94,6 +94,9 @@ type DatabaseInterface interface {
 	GetMetricsSummary(ctx context.Context, since time.Duration) (map[string]float64, models.MetricsUpdateEvent, error)
 
 	// Webhook Events
+	WebhookAdmissionUsage(ctx context.Context) (WebhookAdmissionUsage, error)
+	WebhookAdmissionDiagnostics(ctx context.Context) (WebhookAdmissionDiagnostics, error)
+	ExpireManagedFailedPayloads(ctx context.Context, now time.Time, limit int) (int, error)
 	AdmitWebhookEvent(ctx context.Context, event *models.OrderedEvent, fingerprint [sha256.Size]byte) (AdmissionOutcome, error)
 	StoreWebhookEvent(ctx context.Context, event *models.OrderedEvent) error
 	StoreWebhookEvents(ctx context.Context, events []*models.OrderedEvent) error

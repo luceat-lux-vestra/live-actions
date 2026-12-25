@@ -143,6 +143,24 @@ func SetupAndRun(staticFS embed.FS) {
 			return float64(os.IngestQueueLen())
 		})
 	}
+	pmReg.RegisterWebhookAdmissionUsage(func(ctx context.Context) (pkgmetrics.WebhookAdmissionSample, error) {
+		diagnostic, err := db.WebhookAdmissionDiagnostics(ctx)
+		if err != nil {
+			return pkgmetrics.WebhookAdmissionSample{}, err
+		}
+		usage := diagnostic.Usage
+		sample := pkgmetrics.WebhookAdmissionSample{
+			PendingRows: usage.PendingRows, PendingPayloadBytes: usage.PendingPayloadBytes,
+			FailedRows: usage.FailedRows, FailedPayloadBytes: usage.FailedPayloadBytes,
+			ManagedFailedPayloadBytes:     usage.ManagedFailedPayloadBytes,
+			LegacyFailedPayloadBytes:      usage.LegacyFailedPayloadBytes(),
+			ManagedFailedPayloadByteLimit: usage.ManagedFailedPayloadByteLimit,
+		}
+		for _, f := range diagnostic.Failures {
+			sample.Failures = append(sample.Failures, pkgmetrics.WebhookFailureSample{Reason: f.Reason, Disposition: f.Disposition, Rows: f.Rows})
+		}
+		return sample, nil
+	})
 	pmReg.RegisterSSESubscribers(func() float64 {
 		return float64(sseHandler.SubscriberCount())
 	})

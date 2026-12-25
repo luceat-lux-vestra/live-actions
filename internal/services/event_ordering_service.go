@@ -128,6 +128,12 @@ func (s *EventOrderingService) IngestQueueLen() int {
 }
 func (s *EventOrderingService) IngestQueueCap() int { return s.admissionCapacity }
 
+// WebhookAdmissionUsage reads the durable backlog independently of in-flight
+// reservations. The database maintains a single-row transactional projection.
+func (s *EventOrderingService) WebhookAdmissionUsage(ctx context.Context) (database.WebhookAdmissionUsage, error) {
+	return s.db.WebhookAdmissionUsage(ctx)
+}
+
 // Stop closes admission and waits for every reservation before stopping
 // processing. Accepted payloads remain durable even if the worker cannot
 // finish all replay work during the bounded shutdown flush.

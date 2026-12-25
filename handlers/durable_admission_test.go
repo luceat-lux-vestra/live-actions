@@ -217,7 +217,7 @@ func TestDurableAdmissionShutdownWaitsForInFlightCommit(t *testing.T) {
 	router.POST("/webhook", ValidateGitHubWebhook(cfg), h.Handle())
 	tx, err := w.Begin()
 	require.NoError(t, err)
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	first := make(chan int, 1)
 	go func() {
@@ -321,7 +321,7 @@ func TestDurableAdmissionReplayCancellationPreservesPending(t *testing.T) {
 	require.Len(t, pending, len(admissionEvents))
 	tx, err := w.Begin()
 	require.NoError(t, err)
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	for _, event := range pending {
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
@@ -381,6 +381,9 @@ func TestDurableAdmissionMissingPayloadIsIsolated(t *testing.T) {
 	var reason string
 	require.NoError(t, r.QueryRow("SELECT failure_reason FROM webhook_admission_receipts WHERE delivery_id=? AND outcome='failed'", bad.delivery).Scan(&reason))
 	require.Equal(t, "missing_payload", reason)
+	var disposition string
+	require.NoError(t, r.QueryRow("SELECT failed_payload_disposition FROM webhook_admission_receipts WHERE delivery_id=?", bad.delivery).Scan(&disposition))
+	require.Equal(t, "compact_missing", disposition)
 	require.Equal(t, http.StatusUnprocessableEntity, sendAdmission(router, cfg, bad, context.Background()).Code)
 	var legacy int
 	require.NoError(t, r.QueryRow("SELECT COUNT(*) FROM webhook_admission_receipts WHERE delivery_id='old-missing'").Scan(&legacy))

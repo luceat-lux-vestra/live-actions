@@ -153,6 +153,11 @@ func (h *WebhookHandler) Ingest(ctx context.Context, eventType, deliveryID strin
 	finish, err := h.orderingService.BeginAdmission()
 	if err != nil {
 		queueFull := errors.Is(err, services.ErrIngestQueueFull)
+		reason := "admission_closed"
+		if queueFull {
+			reason = "reservation_limit"
+		}
+		metrics.GetRegistry().WebhookAdmissionFailuresTotal.WithLabelValues(reason).Inc()
 		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "rejected_admission").Inc()
 		return IngestResult{Status: http.StatusServiceUnavailable, Message: "Webhook admission unavailable; redelivery required", QueueFull: queueFull}
 	}
@@ -248,7 +253,9 @@ func (h *WebhookHandler) Ingest(ctx context.Context, eventType, deliveryID strin
 	outcome, err := h.orderingService.AdmitEvent(admissionCtx, orderedEvent, sha256.Sum256(body))
 	if err != nil {
 		// Do not log database errors or payload bodies at admission.
-		logger.Logger.Error("Webhook admission failed", zap.String("event_type", eventType), zap.String("delivery_id", deliveryID))
+		reason := database.AdmissionFailureCategory(err)
+		logger.Logger.Error("Webhook admission failed", zap.String("event_type", eventType), zap.String("delivery_id", deliveryID), zap.String("reason", reason))
+		metrics.GetRegistry().WebhookAdmissionFailuresTotal.WithLabelValues(reason).Inc()
 		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "rejected_persistence").Inc()
 		return IngestResult{Status: http.StatusServiceUnavailable, Message: "Webhook admission failed; redelivery required", QueueFull: errors.Is(err, database.ErrAdmissionCapacity)}
 	}
@@ -266,6 +273,8 @@ func (h *WebhookHandler) Ingest(ctx context.Context, eventType, deliveryID strin
 		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "duplicate_failed").Inc()
 		return IngestResult{Status: http.StatusUnprocessableEntity, Message: "Delivery previously failed; operator review required"}
 	default:
+		metrics.GetRegistry().WebhookAdmissionFailuresTotal.WithLabelValues("inconsistent_state").Inc()
+		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "rejected_persistence").Inc()
 		return IngestResult{Status: http.StatusServiceUnavailable, Message: "Webhook admission unavailable; redelivery required"}
 	}
 }

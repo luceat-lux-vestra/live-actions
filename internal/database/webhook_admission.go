@@ -23,8 +23,8 @@ const (
 	AdmissionProcessed AdmissionOutcome = "processed"
 	AdmissionFailed    AdmissionOutcome = "failed"
 	AdmissionConflict  AdmissionOutcome = "conflict"
-	// Bound the retained, unresolved payloads, not the physical SQLite file.
-	// The capacity includes legacy and failed rows; never evict accepted work.
+	// Bound pending replay payloads, not the physical SQLite file.
+	// Managed failed evidence has its own independent retention budget.
 	maxAdmissionPayloadBytes = 256 * 1024 * 1024
 	maxAdmissionPendingRows  = 10000
 )
@@ -78,7 +78,13 @@ func (db *DBWrapper) admitWebhookEvent(ctx context.Context, event *models.Ordere
 			err = tx.QueryRowContext(ctx, `SELECT event_type, ordering_key, status, raw_payload, received_at, github_timestamp, status_priority
 				FROM webhook_events WHERE delivery_id = ?`, event.Sequence.DeliveryID).
 				Scan(&storedKind, &storedKey, &storedStatus, &payload, &storedReceipt, &storedTimestamp, &storedPriority)
-			if err != nil || storedKind != event.EventType || storedKey != event.OrderingKey ||
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return "", ErrAdmissionState
+				}
+				return "", err
+			}
+			if storedKind != event.EventType || storedKey != event.OrderingKey ||
 				storedStatus != "pending" || !payload.Valid || payload.String != string(event.RawPayload) ||
 				storedReceipt != receivedAt || storedTimestamp != event.Sequence.Timestamp.UTC().Format(time.RFC3339) ||
 				storedPriority != event.StatusPriority {
@@ -110,12 +116,11 @@ func (db *DBWrapper) admitWebhookEvent(ctx context.Context, event *models.Ordere
 		return AdmissionConflict, nil
 	}
 
-	var rows, payloadBytes int64
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(length(CAST(raw_payload AS BLOB))), 0)
-		FROM webhook_events WHERE status IN ('pending', 'failed')`).Scan(&rows, &payloadBytes); err != nil {
+	usage, err := readWebhookAdmissionUsage(ctx, tx)
+	if err != nil {
 		return "", err
 	}
-	if rows >= maxRows || payloadBytes+int64(len(event.RawPayload)) > maxBytes {
+	if usage.PendingRows >= maxRows || usage.PendingPayloadBytes > maxBytes-int64(len(event.RawPayload)) {
 		return "", ErrAdmissionCapacity
 	}
 
@@ -142,6 +147,10 @@ func (db *DBWrapper) admitWebhookEvent(ctx context.Context, event *models.Ordere
 // finishWebhookEvent updates the pending payload row and, if it exists, the
 // admission receipt atomically. Legacy pending rows are still replayable.
 func (db *DBWrapper) finishWebhookEvent(ctx context.Context, deliveryID string, outcome AdmissionOutcome, reason WebhookFailureReason) error {
+	return db.finishWebhookEventWithFailedBudget(ctx, deliveryID, outcome, reason, maxManagedFailedPayloadBytes)
+}
+
+func (db *DBWrapper) finishWebhookEventWithFailedBudget(ctx context.Context, deliveryID string, outcome AdmissionOutcome, reason WebhookFailureReason, failedBudget int64) error {
 	tx, err := db.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -149,17 +158,23 @@ func (db *DBWrapper) finishWebhookEvent(ctx context.Context, deliveryID string, 
 	defer func() { _ = tx.Rollback() }()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	var r sql.Result
-	var failureReason sql.NullString
+	var failureReason, disposition sql.NullString
 	switch outcome {
 	case AdmissionProcessed:
-		r, err = tx.ExecContext(ctx, `UPDATE webhook_events SET status='processed', processed_at=?, raw_payload=NULL
+		r, err = tx.ExecContext(ctx, `UPDATE webhook_events SET status='processed', processed_at=?, raw_payload=NULL, failure_reason=NULL, failed_payload_disposition=NULL
 			WHERE delivery_id=? AND status='pending'`, now, deliveryID)
 	case AdmissionFailed:
 		if reason != WebhookFailurePermanent && reason != WebhookFailureMissingPayload {
 			return ErrAdmissionState
 		}
 		failureReason = sql.NullString{Valid: true, String: string(reason)}
-		r, err = tx.ExecContext(ctx, `UPDATE webhook_events SET status='failed', failure_reason=? WHERE delivery_id=? AND status='pending'`, failureReason, deliveryID)
+		disposition, err = chooseFailedPayloadDisposition(ctx, tx, deliveryID, reason, failedBudget)
+		if err != nil {
+			return err
+		}
+		r, err = tx.ExecContext(ctx, `UPDATE webhook_events SET status='failed', failure_reason=?, failed_payload_disposition=?,
+            raw_payload=CASE WHEN ? IN ('compact_budget','compact_missing') THEN NULL ELSE raw_payload END
+            WHERE delivery_id=? AND status='pending'`, failureReason, disposition, disposition, deliveryID)
 	default:
 		return ErrAdmissionState
 	}
@@ -170,8 +185,8 @@ func (db *DBWrapper) finishWebhookEvent(ctx context.Context, deliveryID string, 
 	if err != nil || n != 1 {
 		return ErrAdmissionState
 	}
-	r, err = tx.ExecContext(ctx, `UPDATE webhook_admission_receipts SET outcome=?, terminal_at=?, failure_reason=?
-		WHERE delivery_id=? AND outcome='pending'`, outcome, now, failureReason, deliveryID)
+	r, err = tx.ExecContext(ctx, `UPDATE webhook_admission_receipts SET outcome=?, terminal_at=?, failure_reason=?, failed_payload_disposition=?
+		WHERE delivery_id=? AND outcome='pending'`, outcome, now, failureReason, disposition, deliveryID)
 	if err != nil {
 		return err
 	}

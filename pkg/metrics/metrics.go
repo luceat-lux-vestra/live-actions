@@ -23,7 +23,8 @@ type Registry struct {
 
 	// Webhook ingest counters: outcome ∈ {accepted, rejected_queue_full,
 	// rejected_invalid, rejected_persistence, ignored, spilled, spill_failed, permanent_failure}.
-	WebhookEventsTotal *prometheus.CounterVec
+	WebhookEventsTotal            *prometheus.CounterVec
+	WebhookAdmissionFailuresTotal *prometheus.CounterVec
 
 	// Ingest queue capacity is set once at startup; depth is supplied by the
 	// service via RegisterIngestQueueDepth.
@@ -70,6 +71,11 @@ func NewRegistry() *Registry {
 			Help: "Total number of webhook deliveries received, partitioned by event type and outcome",
 		}, []string{"event_type", "outcome"}),
 
+		WebhookAdmissionFailuresTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "live_actions_webhook_admission_failures_total",
+			Help: "Webhook admission failures by bounded diagnostic reason",
+		}, []string{"reason"}),
+
 		IngestQueueCapacity: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "live_actions_ingest_queue_capacity",
 			Help: "Maximum concurrent webhook admission reservations",
@@ -104,6 +110,7 @@ func NewRegistry() *Registry {
 		r.QueueDurationSeconds,
 		r.JobConclusionsTotal,
 		r.WebhookEventsTotal,
+		r.WebhookAdmissionFailuresTotal,
 		r.IngestQueueCapacity,
 		r.FlushBatchDurationSeconds,
 		r.FlushBatchEvents,

@@ -301,3 +301,17 @@ func (m *MockDatabase) MutateWorkflowJobForDelivery(ctx context.Context, workflo
 func (m *MockDatabase) AddOrUpdateRunForDelivery(ctx context.Context, workflowRun models.WorkflowRun, eventTimestamp time.Time, deliveryID string) (bool, error) {
 	return m.AddOrUpdateRun(ctx, workflowRun, eventTimestamp)
 }
+
+func (m *MockDatabase) WebhookAdmissionUsage(ctx context.Context) (WebhookAdmissionUsage, error) {
+	args := m.Called(ctx)
+	return args.Get(0).(WebhookAdmissionUsage), args.Error(1)
+}
+
+func (m *MockDatabase) WebhookAdmissionDiagnostics(ctx context.Context) (WebhookAdmissionDiagnostics, error) {
+	a := m.Called(ctx)
+	return a.Get(0).(WebhookAdmissionDiagnostics), a.Error(1)
+}
+func (m *MockDatabase) ExpireManagedFailedPayloads(ctx context.Context, now time.Time, limit int) (int, error) {
+	a := m.Called(ctx, now, limit)
+	return a.Int(0), a.Error(1)
+}

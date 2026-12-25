@@ -47,7 +47,8 @@ func (db *DBWrapper) StoreWebhookEvent(ctx context.Context, event *models.Ordere
                 status = excluded.status,
                 ordering_key = excluded.ordering_key,
                 status_priority = excluded.status_priority,
-                failure_reason = NULL`,
+                failure_reason = NULL,
+                failed_payload_disposition = NULL`,
 			event.Sequence.DeliveryID,
 			event.EventType,
 			event.Sequence.SequenceID,
@@ -109,7 +110,8 @@ func (db *DBWrapper) StoreWebhookEvents(ctx context.Context, events []*models.Or
                 status = excluded.status,
                 ordering_key = excluded.ordering_key,
                 status_priority = excluded.status_priority,
-                failure_reason = NULL`)
+                failure_reason = NULL,
+                failed_payload_disposition = NULL`)
 	if err != nil {
 		return fmt.Errorf("failed to prepare batch insert: %w", err)
 	}

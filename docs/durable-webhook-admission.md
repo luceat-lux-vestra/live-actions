@@ -31,26 +31,113 @@ The final replay passes a five-second context through domain writes and receipt 
 
 The original signed-body SHA-256 fingerprint, delivery ID, event type, ordering
 key, first receipt time and terminal result are retained in the compact
-receipt. The fingerprint establishes request/redelivery identity; this is not an on-disk corruption checksum on every replay. Successful processing clears the pending row's raw payload in the
+receipt. The fingerprint establishes request/redelivery identity; this is not
+an on-disk corruption checksum on every replay and cannot reconstruct a
+payload. Successful processing clears the pending row's raw payload in the
 same transaction as the receipt transition. Successful compact receipts are
 retained for at least seven days, or the configured longer data retention.
-Pending/permanently failed receipts are not aged out. Operational review is
-needed for permanently failed records; missing/empty replay payloads are individually marked failed with a bounded reason so unrelated healthy rows can progress. A failed receipt does not reopen on
-redelivery. Payload limits are logical limits (10 MiB/request, 64 active
-admission reservations, 10,000 unresolved pending or failed rows, and 256
-MiB retained unresolved raw payload). Existing unresolved rows count toward
-those limits. The SQLite file/WAL/index size is **not** capped by this bound.
-No work is discarded to make room for new deliveries. Admission has a
-five-second transaction context deadline. SQLite contention and filesystem
-limits must be qualified on the target.
+Pending payloads and compact failed receipts are not aged out. A failed
+receipt does not reopen on redelivery.
+
+### Pending intake and terminal failure evidence
+
+Pending intake has logical limits (10 MiB/request, 64 active admission
+reservations, 10,000 pending rows and 256 MiB pending raw payload).
+These are independent of terminal failed evidence; permanent failures
+cannot permanently exhaust the pending budget. For newly admitted
+deliveries a permanent failure commits the bounded reason, failed outcome,
+payload disposition, and any clearing of its body in one transaction:
+
+| Failed payload disposition | Local raw body |
+| --- | --- |
+| retained | Retained temporarily within the independent 64 MiB failed raw budget |
+| compact_budget | New body cannot fit that budget; compact evidence only, existing retained bodies are not evicted |
+| compact_missing | Missing or empty replay payload; compact evidence only |
+| expired | After seven days from terminal failure, managed raw cleared but compact evidence kept |
+
+Failed compact receipt/failure metadata remains even if the raw body is
+absent. Raw retained under this policy is diagnostic evidence, not automatic
+replay permission; a matching failed GUID still returns 422. Only managed
+retained failed raw becomes eligible for expiry at seven days. The bounded
+expiry sweep runs at startup and every minute, so physical cleanup can lag
+during downtime, backlog or storage failure; exact time eligibility is
+checked before clearing. No existing legacy failure body is purged or
+assigned a fabricated receipt. Legacy failed raw, including old spills that
+later fail without a verifiable receipt, is grandfathered and reported
+separately. Missing payload failures are isolated so unrelated healthy work
+can progress.
+
+The SQLite file/WAL/index size and compact receipt metadata are **not**
+capped by these logical raw-payload budgets; actual target storage and
+legacy retained raw must be qualified separately. Schema 18 initializes
+pending and failed row/payload-byte counters and a bounded terminal-failure
+reason/disposition breakdown once from existing legacy rows, then maintains
+them transactionally with ordinary queue mutations. New admission reads the
+single usage row rather than rescanning stored payload bodies. Missing or
+invalid accounting fails closed for new work; matching existing receipt
+outcomes can still be resolved independently. This accounting is not a
+checksum for arbitrary out-of-band database changes. Admission has a
+five-second transaction context deadline. Pending work is never discarded
+to make room for new deliveries.
 
 The existing SQLite WAL and NORMAL synchronous policy provides persistence
 across ordinary process crashes under a functioning OS/filesystem, not a
 guarantee across OS failure or power loss. No blanket synchronous setting
 change is made. Existing ingest queue metric names and /readyz depth/capacity
 fields now refer to active admission reservations (not memory-owned work);
-they do not report the durable backlog. Admission failures are separately
-counted. The flush count measures attempts, not verified effects.
+they do not report the durable backlog. /readyz additionally reports durable
+pending rows/bytes and limits, failed rows and total failed raw bytes,
+managed failed raw bytes and budget, and legacy failed raw bytes. It reports
+not ready when a pending limit has been reached or usage cannot be read.
+Larger requests may be refused before the absolute byte cap when remaining
+headroom is insufficient. Failed raw budget pressure is independent of intake
+readiness: new terminal failures that cannot retain raw receive explicit
+compact evidence instead.
+
+Prometheus exposes one consistent admission diagnostic snapshot via
+`live_actions_webhook_admission_usage_rows` (pending/failed),
+`live_actions_webhook_admission_usage_payload_bytes` (pending, failed total,
+managed_failed, legacy_failed; do not add the failed total to its breakdown),
+`live_actions_webhook_managed_failed_payload_byte_limit`, and
+`live_actions_webhook_terminal_failure_rows` (bounded reason/disposition;
+legacy evidence without a prior reason is legacy_unknown and without a
+managed disposition is legacy_untouched). The availability gauge reports
+missing usage as unavailable, not zero. Admission failure reasons are separately
+counted (capacity, reservation, closure, contention, canceled/deadline,
+storage, inconsistent state or other database error); raw database errors
+and signed-body text are not emitted at admission. The flush count measures
+attempts, not verified effects.
+
+### Operator workflow (local authorisation only)
+
+Use aggregate diagnostics to identify a pending backlog, failed reason or
+retained-evidence pressure. For an individual investigation through existing
+owner-authorized local SQLite access, use bounded read-only metadata queries
+such as:
+
+```sql
+SELECT delivery_id, event_type, received_at, terminal_at, outcome,
+       failure_reason, failed_payload_disposition, native_effect_committed
+FROM webhook_admission_receipts
+WHERE outcome = 'failed'
+ORDER BY terminal_at DESC, delivery_id
+LIMIT 100;
+
+SELECT delivery_id, event_type, received_at, failure_reason
+FROM webhook_events
+WHERE status = 'failed' AND failed_payload_disposition IS NULL
+ORDER BY received_at DESC, delivery_id
+LIMIT 100;
+```
+
+Do not export raw bodies or fingerprints, expose individual failure metadata
+through public dashboard routes, or infer replay permission from a compact
+receipt. The current server has no verified owner-only individual-failure
+HTTP route; these bounded local metadata queries and aggregate diagnostics
+are the operational view. Review the exact failure reason/disposition,
+investigate provider/local stored evidence when available under owner
+authorization, and make a separate explicit recovery decision. There is no
+automatic reopening or redelivery of failed receipts in this change.
 
 Before production cutover from an older writer, separately confirm actual
 SQLite schema/backup/restore, unresolved row counts and sizes, recovery and
@@ -58,4 +145,9 @@ latency on the target Android runtime, cloud/webhook intake scope, and
 operator-approved recovery of legacy 202s not corroborated by durable evidence.
 Do not roll back to an older writer while intake is active: that writer
 does not honor the new receipt contract even if it opens the new schema.
-The down migration is for disposable validation, not live data deletion.
+The down migration is for disposable validation only and uses
+SQLite DROP COLUMN (SQLite 3.35+); the application ships its own
+modernc SQLite driver. It is not an operator live-data deletion procedure.
+A redelivery's identity intentionally uses the original signed request
+bytes, not normalized JSON; a changed transport encoding under an
+existing GUID is a conflict, not an inferred duplicate.
