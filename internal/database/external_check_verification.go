@@ -30,23 +30,85 @@ func (db *DBWrapper) ExternalCheckVerificationUpperID(ctx context.Context) (int6
 // limit, using the same uncertainty expression as the observation read APIs.
 // Full snapshot decoding and verifier-side eligibility still guard every lookup.
 func (db *DBWrapper) ListExternalCheckVerificationCandidates(ctx context.Context, cutoff, reverifyBefore time.Time, afterID, throughID int64, limit int, excludeNative bool) ([]ExternalCheckVerificationCandidate, error) {
-	if afterID < 0 || throughID < afterID || limit < 1 || limit > 100 {
+	return db.ListExternalCheckScheduledCandidates(ctx, cutoff, reverifyBefore, afterID, throughID, limit, excludeNative, ExternalCheckVerificationSchedule{TerminalBefore: reverifyBefore, ObsoleteBefore: reverifyBefore})
+}
+
+// ExternalCheckVerificationSchedule separates old confirmed terminal/obsolete
+// rechecks from live candidates and allows a bounded recent/current priority
+// lane without advancing the historical first-observation cursor.
+type ExternalCheckVerificationSchedule struct {
+	TerminalBefore, ObsoleteBefore time.Time
+	PrioritySince                  time.Time
+	PreferActive                   bool
+}
+
+func (db *DBWrapper) ListExternalCheckScheduledCandidates(ctx context.Context, cutoff, reverifyBefore time.Time, afterID, throughID int64, limit int, excludeNative bool, policy ExternalCheckVerificationSchedule) ([]ExternalCheckVerificationCandidate, error) {
+
+	if afterID < 0 || throughID < afterID || limit < 1 || limit > 100 || policy.TerminalBefore.IsZero() || policy.ObsoleteBefore.IsZero() {
 		return nil, fmt.Errorf("invalid verification candidate bounds")
 	}
+	priority := !policy.PrioritySince.IsZero()
+	order := "first_id ASC"
+	if priority {
+		if policy.PreferActive {
+			order = "prior_active DESC, CASE WHEN prior_active THEN priority_time ELSE -priority_time END ASC, first_id ASC"
+		} else {
+			order = "prior_active ASC, CASE WHEN prior_active THEN priority_time ELSE -priority_time END ASC, first_id ASC"
+		}
+	}
+	// Historical pages use the first-observation ID index and stop at the
+	// requested eligible page. Priority scans start only from identities
+	// having a recent receipt (received-at index) or a prior active snapshot
+	// (verification table), not from the entire retained observation history.
+	// The existing exact-revision join below still validates active evidence.
+	innerOrder := "first.id ASC"
+	if priority {
+		innerOrder = order
+	}
+	var prioritySeeds string
+	var args []any
+	if priority {
+		prioritySeeds = `JOIN (
+			SELECT (SELECT MIN(first_ob.id) FROM check_run_observations first_ob
+				WHERE first_ob.repository_id=recent.repository_id AND first_ob.check_run_id=recent.check_run_id) AS first_id
+			FROM check_run_observations recent
+			WHERE recent.received_at_ms >= ?
+			UNION
+			SELECT (SELECT MIN(first_ob.id) FROM check_run_observations first_ob
+				WHERE first_ob.repository_id=prior.repository_id AND first_ob.check_run_id=prior.check_run_id)
+			FROM external_check_verifications prior
+			WHERE json_extract(prior.snapshot,'$.pr_scope')='current_open_head'
+				AND json_extract(prior.snapshot,'$.status') IN ('queued','waiting','requested','pending','in_progress')
+				AND prior.observation_revision=(SELECT MAX(other.id) FROM check_run_observations other
+					WHERE other.repository_id=prior.repository_id AND other.check_run_id=prior.check_run_id)
+		) seeds ON seeds.first_id=first.id`
+		args = append(args, policy.PrioritySince.UnixMilli())
+	}
+	args = append(args, afterID, throughID, excludeNative, cutoff.UnixMilli(), policy.TerminalBefore.UnixMilli(), policy.ObsoleteBefore.UnixMilli(), reverifyBefore.UnixMilli(), limit)
 	rows, err := db.readDB.QueryContext(ctx, `
 		WITH evidence AS NOT MATERIALIZED (
 			SELECT `+checkEvidenceColumns+` FROM check_run_observations
-		), page AS MATERIALIZED (
+		), eligible AS MATERIALIZED (
 			SELECT chosen.*, first.id AS first_id,
 				(SELECT MAX(id) FROM check_run_observations other
-				 WHERE other.repository_id = first.repository_id AND other.check_run_id = first.check_run_id) AS revision
+				 WHERE other.repository_id = first.repository_id AND other.check_run_id = first.check_run_id) AS revision,
+                (SELECT MAX(received_at_ms) FROM evidence other
+                 WHERE other.repository_id=first.repository_id AND other.check_run_id=first.check_run_id) AS last_received,
+                COALESCE(json_extract(verified.snapshot,'$.pr_scope')='current_open_head'
+                    AND json_extract(verified.snapshot,'$.status') IN ('queued','waiting','requested','pending','in_progress'),0) AS prior_active,
+                COALESCE(verified.verified_at_ms, chosen.received_at_ms) AS priority_time
 			FROM check_run_observations first
+            `+prioritySeeds+`
 			JOIN evidence chosen ON chosen.id = (
 				SELECT candidate.id FROM evidence candidate
 				WHERE candidate.repository_id = first.repository_id AND candidate.check_run_id = first.check_run_id
 				ORDER BY `+checkEvidenceOrder+` LIMIT 1
 			)
-			WHERE first.id > ? AND first.id <= ?
+			LEFT JOIN external_check_verifications verified ON verified.repository_id=first.repository_id
+                AND verified.check_run_id=first.check_run_id
+                AND verified.observation_revision=(SELECT MAX(id) FROM check_run_observations other
+                    WHERE other.repository_id=first.repository_id AND other.check_run_id=first.check_run_id)
+            WHERE first.id > ? AND first.id <= ?
 				AND NOT EXISTS (
 					SELECT 1 FROM check_run_observations earlier
 					WHERE earlier.repository_id = first.repository_id AND earlier.check_run_id = first.check_run_id AND earlier.id < first.id
@@ -60,21 +122,17 @@ func (db *DBWrapper) ListExternalCheckVerificationCandidates(ctx context.Context
 					AND COALESCE(json_extract(chosen.snapshot, '$.check_run.app.owner.login'), '') = 'github'))
 				AND (SELECT MAX(received_at_ms) FROM evidence other
 					WHERE other.repository_id = first.repository_id AND other.check_run_id = first.check_run_id) <= ?
-				AND NOT EXISTS (
-					SELECT 1 FROM external_check_verifications verified
-					WHERE verified.repository_id = first.repository_id AND verified.check_run_id = first.check_run_id
-						AND verified.observation_revision = (SELECT MAX(id) FROM check_run_observations other
-							WHERE other.repository_id = first.repository_id AND other.check_run_id = first.check_run_id)
-						AND verified.verified_at_ms >= ?
-				)
+                AND (verified.repository_id IS NULL OR verified.verified_at_ms < CASE
+                    WHEN json_extract(verified.snapshot,'$.status')='completed' THEN ?
+                    WHEN json_extract(verified.snapshot,'$.pr_scope') IN ('obsolete','unknown','unassociated') THEN ?
+                    ELSE ? END)
 				AND (`+checkUncertaintyQuery+`) = 0
-			ORDER BY first.id LIMIT ?
-		)
-		SELECT chosen.id, chosen.delivery_id, chosen.received_at_ms, chosen.snapshot,
-			(SELECT MAX(received_at_ms) FROM evidence other
-				WHERE other.repository_id = chosen.repository_id AND other.check_run_id = chosen.check_run_id),
+            ORDER BY `+innerOrder+` LIMIT ?
+        )
+        SELECT chosen.id, chosen.delivery_id, chosen.received_at_ms, chosen.snapshot,
+			chosen.last_received,
 			0, chosen.first_id, chosen.revision
-		FROM page chosen ORDER BY chosen.first_id`, afterID, throughID, excludeNative, cutoff.UnixMilli(), reverifyBefore.UnixMilli(), limit)
+		FROM eligible chosen ORDER BY `+order, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -131,6 +189,9 @@ func (db *DBWrapper) StoreExternalCheckVerification(ctx context.Context, candida
 		return false, err
 	}
 	count, err := result.RowsAffected()
+	if err == nil && count > 0 {
+		db.checkSummary.invalidate()
+	}
 	return count > 0, err
 }
 
@@ -156,6 +217,17 @@ func (db *DBWrapper) GetExternalCheckVerification(ctx context.Context, repositor
 	}
 	if verification.RepositoryID != repositoryID || verification.CheckRunID != checkRunID || verification.ObservationRevision != revision {
 		return models.ExternalCheckVerification{}, fmt.Errorf("external verification storage identity mismatch")
+	}
+	// A pre-presence snapshot may claim obsolete for a closed PR without
+	// merge-state evidence. Derive unknown for that legacy read only;
+	// the stored evidence remains immutable and current summary agrees.
+	if verification.PRScope == "obsolete" {
+		for _, pr := range verification.PullRequests {
+			if pr.State == "closed" && !pr.MergeStateKnown {
+				verification.PRScope = "unknown"
+				break
+			}
+		}
 	}
 	if err := verification.Validate(); err != nil {
 		return models.ExternalCheckVerification{}, err

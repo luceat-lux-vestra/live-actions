@@ -193,8 +193,31 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
           setRepositoryId('0'); setAppId('0'); setStatus(''); setStatusInput(''); setIncludeNative(false); setSelectedVerification(null); setCursors(['0'])
         }}>Clear filters</button>
       </form>
+      <section aria-label="Verified current PR checks" className="space-y-2">
+        <h2 className="text-sm font-semibold text-gray-200">Current open-PR checks (GitHub API)</h2>
+        <p className="text-xs text-gray-400">Reconciles retained nonterminal check identities with fresh GitHub API snapshots. Running and pending require a verified open PR at its current head; pending is not running. These are partial counts, limited to ten HTTP dispatches per sweep (often only a few checks). API state is not a review provider heartbeat, and checks never observed locally are outside this count.</p>
+        {currentSummary?.data?.current && !currentSummary.error ? <>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">
+            {([
+              ['API running', 'running', 'text-emerald-400'],
+              ['API pending', 'pending', 'text-amber-400'],
+              ['API completed', 'api_completed', 'text-gray-100'],
+              ['Closed / superseded', 'obsolete', 'text-gray-300'],
+              ['Expired terminal evidence', 'last_confirmed_terminal', 'text-gray-400'],
+              ['Expired obsolete evidence', 'last_confirmed_obsolete', 'text-gray-400'],
+              ['Unverified', 'unverified', 'text-orange-400'],
+            ] as const).map(([label, field, color]) => (
+              <div key={field} className="rounded-xl border border-gray-800 bg-gray-900 p-4">
+                <p className="text-xs uppercase tracking-wide text-gray-400">{label}</p>
+                <p className={`mt-1 text-2xl font-semibold tabular-nums ${color}`}>{currentSummary.data!.current![field]}</p>
+              </div>
+            ))}
+          </div>
+          <p className="text-xs text-gray-400">As of {new Date(currentSummary.data.current.as_of).toLocaleString()}; evidence expires after {Math.round(currentSummary.data.current.freshness_seconds / 60)} minutes. Unverified includes missing, denied, ambiguous and expired evidence. Expired terminal or obsolete evidence reports only the last confirmation, not current absence of activity. A zero running count means none verified, not that no reviews are running. API completed repairs the current view only, not webhook history.</p>
+        </> : <p className="text-xs text-amber-400">{currentSummary?.error ? 'Could not refresh the API-reconciled counts. Current status is unknown.' : currentSummary?.data ? 'API reconciliation is disabled or unavailable. Verified running and pending counts are unknown.' : 'Verified current counts unavailable.'}</p>}
+      </section>
       <section aria-label="Check overview" className="space-y-2">
-        <h2 className="text-sm font-semibold text-gray-200">Check overview</h2>
+        <h2 className="text-sm font-semibold text-gray-200">Observed webhook history</h2>
         <p className="text-xs text-gray-400">Observed check identities across the selected repository and provider, independent of table status and pagination. Not a verified live execution count.</p>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">
           {([
@@ -220,12 +243,13 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
         {currentSummary.data.active.length === 0 ? <p className="rounded-lg border border-gray-800 p-4 text-sm text-gray-400">No observed nonterminal checks.</p> :
           <div className="overflow-x-auto rounded-lg border border-gray-800">
             <table className="w-full text-left text-sm text-gray-200">
-              <thead className="bg-gray-900 text-xs text-gray-400"><tr>{['Check / Repository', 'Provider', 'Category', 'Native state', 'Started', 'Observation received', 'API verification'].map((label) => <th key={label} scope="col" className="px-3 py-3">{label}</th>)}</tr></thead>
+              <thead className="bg-gray-900 text-xs text-gray-400"><tr>{['Check / Repository', 'Provider', 'Observed category', 'Native state', 'Current API category', 'Started', 'Observation received', 'API verification'].map((label) => <th key={label} scope="col" className="px-3 py-3">{label}</th>)}</tr></thead>
               <tbody>{currentSummary.data.active.map((check) => <tr key={check.repository_id + ':' + check.check_run_id} className="border-t border-gray-800">
                 <td className="px-3 py-3">{check.name}<div className="text-xs text-gray-500">{check.repository}</div></td>
                 <td className="px-3 py-3">{check.provider}</td>
                 <td className="px-3 py-3">{check.category}</td>
                 <td className="px-3 py-3">{check.native_status.replace(/_/g, ' ')}</td>
+                <td className="px-3 py-3">{!currentSummary.error && check.current_category ? check.current_category.replace(/_/g, ' ') : '—'}{!currentSummary.error && check.current_verified_at && <div className="text-xs text-gray-500">{new Date(check.current_verified_at).toLocaleString()}</div>}</td>
                 <td className="px-3 py-3 text-xs text-gray-400">{check.started_at ? new Date(check.started_at).toLocaleString() : 'Unknown'}</td>
                 <td className="px-3 py-3 text-xs text-gray-400">{new Date(check.observed_at).toLocaleString()}</td>
                 <td className="px-3 py-3">{verificationControl('preview', {

@@ -17,6 +17,7 @@ type externalSummaryKey struct {
 	repositoryID, appID int64
 	excludeNative       bool
 	maxAge              time.Duration
+	verificationAge     time.Duration
 }
 
 type externalSummaryEntry struct {
@@ -47,10 +48,18 @@ type externalSummaryCache struct {
 }
 
 func cloneExternalSummary(value ExternalCheckSummary) ExternalCheckSummary {
+	if value.Current != nil {
+		current := *value.Current
+		value.Current = &current
+	}
 	if value.Active != nil {
 		active := make([]ExternalActiveCheck, len(value.Active))
 		copy(active, value.Active)
 		for i := range active {
+			if active[i].CurrentVerifiedAt != nil {
+				stamp := *active[i].CurrentVerifiedAt
+				active[i].CurrentVerifiedAt = &stamp
+			}
 			if active[i].StartedAt != nil {
 				started := *active[i].StartedAt
 				active[i].StartedAt = &started

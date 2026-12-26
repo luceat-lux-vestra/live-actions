@@ -59,6 +59,7 @@ type DatabaseInterface interface {
 	// Optional external verification is separate from raw observations.
 	ExternalCheckVerificationUpperID(ctx context.Context) (int64, error)
 	ListExternalCheckVerificationCandidates(ctx context.Context, cutoff, reverifyBefore time.Time, afterID, throughID int64, limit int, excludeNative bool) ([]ExternalCheckVerificationCandidate, error)
+	ListExternalCheckScheduledCandidates(ctx context.Context, cutoff, reverifyBefore time.Time, afterID, throughID int64, limit int, excludeNative bool, policy ExternalCheckVerificationSchedule) ([]ExternalCheckVerificationCandidate, error)
 	StoreExternalCheckVerification(ctx context.Context, candidate ExternalCheckVerificationCandidate, verification models.ExternalCheckVerification) (bool, error)
 	// GetExternalCheckVerification returns a separate API snapshot, if its
 	// source revision still matches the retained webhook observations.
@@ -70,6 +71,7 @@ type DatabaseInterface interface {
 	// SummarizeExternalChecks counts retained check identities in the selected scope.
 	SummarizeExternalChecks(ctx context.Context, repositoryID, appID int64, excludeNative bool, cutoff time.Time) (ExternalCheckSummary, error)
 	CachedExternalCheckSummary(ctx context.Context, repositoryID, appID int64, excludeNative bool, maxAge time.Duration) (ExternalCheckSummary, error)
+	CachedExternalCheckSummaryWithVerification(ctx context.Context, repositoryID, appID int64, excludeNative bool, maxAge, verificationAge time.Duration) (ExternalCheckSummary, error)
 
 	// GetExternalCheckHistory returns period-bounded observed completion statistics.
 	GetExternalCheckHistory(ctx context.Context, repositoryID, appID int64, excludeNative bool, from, until time.Time, bucket time.Duration) (ExternalCheckHistory, error)

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gateixeira/live-actions/internal/config"
 	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -65,8 +66,14 @@ func (h *APIHandler) GetExternalCheckVerification() gin.HandlerFunc {
 		}
 		// A recheck is merely eligible at this timestamp, not guaranteed
 		// or proof of provider execution between reads.
-		recheckAfter := time.Duration(max(h.config.Vars.RunReconciliationIntervalMinutes, h.config.Vars.RunReconciliationMinAgeMinutes)) * time.Minute
-		c.JSON(http.StatusOK, gin.H{"enabled": true, "verification": verification, "recheck_due_at": verification.VerifiedAt.Add(recheckAfter)})
+		recheckAfter := time.Duration(h.config.Vars.RunReconciliationIntervalMinutes) * time.Minute
+		if verification.Status == "completed" {
+			recheckAfter = max(recheckAfter, config.ExternalCheckTerminalRecheck)
+		}
+		if verification.PRScope == "obsolete" || verification.PRScope == "unknown" || verification.PRScope == "unassociated" {
+			recheckAfter = max(recheckAfter, config.ExternalCheckObsoleteRecheck)
+		}
+		c.JSON(http.StatusOK, gin.H{"enabled": true, "verification": verification, "recheck_due_at": verification.VerifiedAt.Add(recheckAfter), "expires_at": verification.VerifiedAt.Add(h.config.GetExternalCheckVerificationFreshness())})
 	}
 }
 

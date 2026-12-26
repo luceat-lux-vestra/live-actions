@@ -66,9 +66,10 @@ function VerificationPanel({ target, ready, refreshSignal, connected, panelId }:
   const response = result && 'response' in result ? result.response : null
   const snapshot = response?.enabled === true ? response.verification : null
   const due = Date.parse(response?.recheck_due_at ?? '')
+  const expires = Date.parse(response?.expires_at ?? response?.recheck_due_at ?? '')
   const verified = Date.parse(snapshot?.verified_at ?? '')
-  const snapshotAge = useClientClockLabel((now) => Number.isFinite(due) && now >= due ? 'stale' : 'verified', Boolean(snapshot))
-  const usable = snapshot && matchesTarget(snapshot, target) && Number.isFinite(verified) && Number.isFinite(due) && due >= verified
+  const snapshotAge = useClientClockLabel((now) => Number.isFinite(expires) && now >= expires ? 'stale' : Number.isFinite(due) && now >= due ? 'due' : 'verified', Boolean(snapshot))
+  const usable = snapshot && matchesTarget(snapshot, target) && Number.isFinite(verified) && Number.isFinite(due) && Number.isFinite(expires) && due >= verified && expires >= verified
   return (
     <section id={panelId} aria-label={`GitHub API snapshot for ${target.name}`} className="mt-2 min-w-48 space-y-2 rounded border border-gray-700 bg-gray-900 p-2 text-xs text-gray-300">
       <h3 className="font-semibold text-indigo-300">GitHub API snapshot</h3>
@@ -80,12 +81,13 @@ function VerificationPanel({ target, ready, refreshSignal, connected, panelId }:
       {snapshot && !usable && <p role="status" className="text-amber-400">No matching verification for the displayed observation.</p>}
       {usable && (
         <>
-          <p role="status" className={snapshotAge === 'stale' ? 'text-amber-400' : 'text-gray-200'}>
-            {snapshotAge === 'stale' ? 'Stale snapshot · recheck due' : 'Verified snapshot'}
+          <p role="status" className={snapshotAge !== 'verified' ? 'text-amber-400' : 'text-gray-200'}>
+            {snapshotAge === 'stale' ? (response?.expires_at ? 'Expired snapshot · last confirmed' : 'Stale snapshot · recheck due') : snapshotAge === 'due' ? 'Verified snapshot · recheck eligible' : 'Verified snapshot'}
           </p>
           <dl className="space-y-1">
             <div className="flex flex-wrap gap-1"><dt className="text-gray-400">API status:</dt><dd>{snapshot.status.replace(/_/g, ' ')}</dd></div>
             {snapshot.conclusion && <div className="flex flex-wrap gap-1"><dt className="text-gray-400">API conclusion:</dt><dd>{snapshot.conclusion.replace(/_/g, ' ')}</dd></div>}
+            {snapshot.pr_scope && <div className="flex flex-wrap gap-1"><dt className="text-gray-400">PR scope:</dt><dd>{snapshot.pr_scope.replace(/_/g, " ")}</dd></div>}
             <div className="flex flex-wrap gap-1"><dt className="text-gray-400">Verified at:</dt><dd>{timeLabel(snapshot.verified_at)}</dd></div>
             <div className="flex flex-wrap gap-1"><dt className="text-gray-400">Source observation revision:</dt><dd>{snapshot.observation_revision}</dd></div>
             <div className="flex flex-wrap gap-1"><dt className="text-gray-400">Source receipt:</dt><dd>{timeLabel(snapshot.last_received_at)}</dd></div>

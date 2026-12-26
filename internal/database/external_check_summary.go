@@ -22,6 +22,8 @@ type ExternalActiveCheck struct {
 	LastReceivedAt      time.Time  `json:"last_received_at"`
 	ObservationID       int64      `json:"observation_id"`
 	ObservationRevision int64      `json:"observation_revision"`
+	CurrentCategory     string     `json:"current_category,omitempty"`
+	CurrentVerifiedAt   *time.Time `json:"current_verified_at,omitempty"`
 }
 
 const externalActivePreviewLimit = 25
@@ -29,12 +31,28 @@ const externalActivePreviewLimit = 25
 // ExternalCheckSummary counts retained check identities, not executions across
 // different evidence sources. Completed is a retained-history count.
 type ExternalCheckSummary struct {
-	Running   int64                 `json:"running"`
-	Pending   int64                 `json:"pending"`
-	Stale     int64                 `json:"stale"`
-	Unknown   int64                 `json:"unknown"`
-	Completed int64                 `json:"completed"`
-	Active    []ExternalActiveCheck `json:"active"`
+	Running   int64                        `json:"running"`
+	Pending   int64                        `json:"pending"`
+	Stale     int64                        `json:"stale"`
+	Unknown   int64                        `json:"unknown"`
+	Completed int64                        `json:"completed"`
+	Active    []ExternalActiveCheck        `json:"active"`
+	Current   *ExternalCurrentCheckSummary `json:"current,omitempty"`
+}
+
+// ExternalCurrentCheckSummary partitions known observed nonterminal check
+// identities using fresh API evidence. It is not coverage of unseen checks or
+// proof that a review provider process is still executing.
+type ExternalCurrentCheckSummary struct {
+	Running          int64     `json:"running"`
+	Pending          int64     `json:"pending"`
+	APICompleted     int64     `json:"api_completed"`
+	LastTerminal     int64     `json:"last_confirmed_terminal"`
+	LastObsolete     int64     `json:"last_confirmed_obsolete"`
+	Obsolete         int64     `json:"obsolete"`
+	Unverified       int64     `json:"unverified"`
+	FreshnessSeconds int64     `json:"freshness_seconds"`
+	AsOf             time.Time `json:"as_of"`
 }
 
 // SummarizeExternalChecks uses the same representative and uncertainty rules
@@ -45,7 +63,7 @@ func (db *DBWrapper) SummarizeExternalChecks(ctx context.Context, repositoryID, 
 	if repositoryID < 0 || appID < -1 || cutoff.IsZero() {
 		return summary, fmt.Errorf("invalid external check summary filters")
 	}
-	return db.queryExternalCheckSummary(ctx, repositoryID, appID, excludeNative, cutoff)
+	return db.queryExternalCheckSummary(ctx, repositoryID, appID, excludeNative, cutoff, time.Time{}, 0)
 }
 
 // CachedExternalCheckSummary is the live-dashboard read path. Explicit historical
@@ -56,13 +74,27 @@ func (db *DBWrapper) CachedExternalCheckSummary(ctx context.Context, repositoryI
 	}
 	key := externalSummaryKey{repositoryID: repositoryID, appID: appID, excludeNative: excludeNative, maxAge: maxAge}
 	return db.checkSummary.get(ctx, key, func(ctx context.Context) (ExternalCheckSummary, error) {
-		return db.queryExternalCheckSummary(ctx, repositoryID, appID, excludeNative, time.Now().Add(-maxAge))
+		return db.queryExternalCheckSummary(ctx, repositoryID, appID, excludeNative, time.Now().Add(-maxAge), time.Time{}, 0)
 	})
 }
 
-func (db *DBWrapper) queryExternalCheckSummary(ctx context.Context, repositoryID, appID int64, excludeNative bool, cutoff time.Time) (ExternalCheckSummary, error) {
+// CachedExternalCheckSummaryWithVerification retains the same historical
+// partition and adds a separate, freshness-bounded current API partition.
+func (db *DBWrapper) CachedExternalCheckSummaryWithVerification(ctx context.Context, repositoryID, appID int64, excludeNative bool, maxAge, verificationAge time.Duration) (ExternalCheckSummary, error) {
+	if repositoryID < 0 || appID < -1 || maxAge <= 0 || verificationAge <= 0 {
+		return ExternalCheckSummary{}, fmt.Errorf("invalid verified summary filters")
+	}
+	key := externalSummaryKey{repositoryID: repositoryID, appID: appID, excludeNative: excludeNative, maxAge: maxAge, verificationAge: verificationAge}
+	return db.checkSummary.get(ctx, key, func(ctx context.Context) (ExternalCheckSummary, error) {
+		now := time.Now().UTC()
+		return db.queryExternalCheckSummary(ctx, repositoryID, appID, excludeNative, now.Add(-maxAge), now, verificationAge)
+	})
+}
+
+func (db *DBWrapper) queryExternalCheckSummary(ctx context.Context, repositoryID, appID int64, excludeNative bool, cutoff, verificationNow time.Time, verificationAge time.Duration) (ExternalCheckSummary, error) {
 	var summary ExternalCheckSummary
 	var activeJSON string
+	var current ExternalCurrentCheckSummary
 	err := db.readDB.QueryRowContext(ctx, `
 		WITH evidence AS NOT MATERIALIZED (
 			SELECT `+checkEvidenceColumns+` FROM check_run_observations
@@ -103,12 +135,46 @@ func (db *DBWrapper) queryExternalCheckSummary(ctx context.Context, repositoryID
 				ELSE 'pending'
 			END AS category
 			FROM representatives chosen
-		)
-		SELECT COALESCE(SUM(category = 'running'), 0),
+        ), current_states AS MATERIALIZED (
+            SELECT c.repository_id, c.check_run_id, v.verified_at_ms, CASE
+                WHEN v.repository_id IS NULL THEN 'unverified'
+                WHEN json_extract(v.snapshot,'$.pr_scope')='obsolete' AND (
+                    COALESCE(json_array_length(v.snapshot,'$.pull_requests'),0)=0 OR EXISTS (
+                        SELECT 1 FROM json_each(v.snapshot,'$.pull_requests') pr
+                        WHERE json_extract(pr.value,'$.state')='closed'
+                            AND COALESCE(json_extract(pr.value,'$.merge_state_known'),0)<>1
+                    )) THEN 'unverified'
+                WHEN v.verified_at_ms <= ? THEN CASE
+                    WHEN json_extract(v.snapshot,'$.status')='completed' THEN 'last_terminal'
+                    WHEN json_extract(v.snapshot,'$.pr_scope')='obsolete' THEN 'last_obsolete'
+                    ELSE 'unverified' END
+                WHEN json_extract(v.snapshot,'$.status')='completed' THEN 'api_completed'
+                WHEN json_extract(v.snapshot,'$.pr_scope')='obsolete' THEN 'obsolete'
+                WHEN json_extract(v.snapshot,'$.pr_scope')='current_open_head'
+                     AND json_extract(v.snapshot,'$.status')='in_progress' THEN 'running'
+                WHEN json_extract(v.snapshot,'$.pr_scope')='current_open_head'
+                     AND json_extract(v.snapshot,'$.status') IN ('queued','waiting','requested','pending') THEN 'pending'
+                ELSE 'unverified'
+            END AS current_category
+            FROM classified c
+            LEFT JOIN external_check_verifications v ON v.repository_id=c.repository_id AND v.check_run_id=c.check_run_id
+                AND v.observation_revision=(SELECT MAX(o.id) FROM check_run_observations o
+                    WHERE o.repository_id=c.repository_id AND o.check_run_id=c.check_run_id)
+                AND v.verified_at_ms <= ?
+            WHERE ? AND c.category<>'completed'
+        )
+        SELECT COALESCE(SUM(category = 'running'), 0),
 			COALESCE(SUM(category = 'pending'), 0),
 			COALESCE(SUM(category = 'stale'), 0),
 			COALESCE(SUM(category = 'unknown'), 0),
 			COALESCE(SUM(category = 'completed'), 0),
+            (SELECT COALESCE(SUM(current_category='running'),0) FROM current_states),
+            (SELECT COALESCE(SUM(current_category='pending'),0) FROM current_states),
+            (SELECT COALESCE(SUM(current_category='api_completed'),0) FROM current_states),
+            (SELECT COALESCE(SUM(current_category='obsolete'),0) FROM current_states),
+            (SELECT COALESCE(SUM(current_category='last_terminal'),0) FROM current_states),
+            (SELECT COALESCE(SUM(current_category='last_obsolete'),0) FROM current_states),
+            (SELECT COALESCE(SUM(current_category='unverified'),0) FROM current_states),
 			(SELECT json_group_array(json_object(
 				'repository_id', repository_id, 'check_run_id', check_run_id,
 				'repository', json_extract(snapshot, '$.repository.full_name'),
@@ -118,6 +184,8 @@ func (db *DBWrapper) queryExternalCheckSummary(ctx context.Context, repositoryID
 					CASE WHEN json_extract(snapshot, '$.check_run.app.id') > 0
 						THEN 'App #' || json_extract(snapshot, '$.check_run.app.id') END, 'Unidentified provider'),
 				'native_status', native_status, 'category', category,
+                'current_category', (SELECT current_category FROM current_states cs WHERE cs.repository_id=active.repository_id AND cs.check_run_id=active.check_run_id),
+                'current_verified_at', (SELECT strftime('%Y-%m-%dT%H:%M:%fZ',cs.verified_at_ms/1000.0,'unixepoch') FROM current_states cs WHERE cs.repository_id=active.repository_id AND cs.check_run_id=active.check_run_id),
 				'started_at', json_extract(snapshot, '$.check_run.started_at'),
 				'observed_at', strftime('%Y-%m-%dT%H:%M:%fZ', received_at_ms / 1000.0, 'unixepoch'),
 				'observation_id', id,
@@ -130,13 +198,18 @@ func (db *DBWrapper) queryExternalCheckSummary(ctx context.Context, repositoryID
 				ORDER BY CASE category WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
 					received_at_ms DESC, repository_id, check_run_id LIMIT ?) active)
 		FROM classified`, repositoryID, repositoryID, excludeNative, appID, appID,
-		cutoff.UnixMilli(), cutoff.UTC().Format(nativeTimeLayout), cutoff.UnixMilli(), externalActivePreviewLimit).Scan(
-		&summary.Running, &summary.Pending, &summary.Stale, &summary.Unknown, &summary.Completed, &activeJSON)
+		cutoff.UnixMilli(), cutoff.UTC().Format(nativeTimeLayout), cutoff.UnixMilli(), verificationNow.Add(-verificationAge).UnixMilli(), verificationNow.UnixMilli(), verificationAge > 0, externalActivePreviewLimit).Scan(
+		&summary.Running, &summary.Pending, &summary.Stale, &summary.Unknown, &summary.Completed, &current.Running, &current.Pending, &current.APICompleted, &current.Obsolete, &current.LastTerminal, &current.LastObsolete, &current.Unverified, &activeJSON)
 	if err != nil {
 		return ExternalCheckSummary{}, fmt.Errorf("summarize external checks: %w", err)
 	}
 	if err := json.Unmarshal([]byte(activeJSON), &summary.Active); err != nil {
 		return ExternalCheckSummary{}, fmt.Errorf("decode external active preview: %w", err)
+	}
+	if verificationAge > 0 {
+		current.AsOf = verificationNow
+		current.FreshnessSeconds = int64(verificationAge / time.Second)
+		summary.Current = &current
 	}
 	return summary, nil
 }

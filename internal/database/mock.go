@@ -199,6 +199,12 @@ func (m *MockDatabase) ExternalCheckVerificationUpperID(ctx context.Context) (in
 	return id, args.Error(1)
 }
 
+func (m *MockDatabase) ListExternalCheckScheduledCandidates(ctx context.Context, cutoff, reverifyBefore time.Time, afterID, throughID int64, limit int, excludeNative bool, policy ExternalCheckVerificationSchedule) ([]ExternalCheckVerificationCandidate, error) {
+	args := m.Called(ctx, cutoff, reverifyBefore, afterID, throughID, limit, excludeNative, policy)
+	candidates, _ := args.Get(0).([]ExternalCheckVerificationCandidate)
+	return candidates, args.Error(1)
+}
+
 func (m *MockDatabase) ListExternalCheckVerificationCandidates(ctx context.Context, cutoff, reverifyBefore time.Time, afterID, throughID int64, limit int, excludeNative bool) ([]ExternalCheckVerificationCandidate, error) {
 	args := m.Called(ctx, cutoff, reverifyBefore, afterID, throughID, limit, excludeNative)
 	candidates, _ := args.Get(0).([]ExternalCheckVerificationCandidate)
@@ -279,6 +285,12 @@ func (m *MockDatabase) SummarizeReviewActivity(ctx context.Context, from, until 
 
 func (m *MockDatabase) CachedExternalCheckSummary(ctx context.Context, repositoryID, appID int64, excludeNative bool, maxAge time.Duration) (ExternalCheckSummary, error) {
 	args := m.Called(ctx, repositoryID, appID, excludeNative, maxAge)
+	summary, _ := args.Get(0).(ExternalCheckSummary)
+	return summary, args.Error(1)
+}
+
+func (m *MockDatabase) CachedExternalCheckSummaryWithVerification(ctx context.Context, repositoryID, appID int64, excludeNative bool, maxAge, verificationAge time.Duration) (ExternalCheckSummary, error) {
+	args := m.Called(ctx, repositoryID, appID, excludeNative, maxAge, verificationAge)
 	summary, _ := args.Get(0).(ExternalCheckSummary)
 	return summary, args.Error(1)
 }

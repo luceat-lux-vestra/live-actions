@@ -136,7 +136,7 @@ func SetupAndRun(staticFS embed.FS) {
 			logger.Logger.Fatal("Invalid workflow run reconciliation configuration", zap.Error(err))
 		}
 		if cfg.Vars.ExternalCheckReconciliationEnabled {
-			if err := reconciler.EnableExternalCheckVerification(db); err != nil {
+			if err := reconciler.EnableExternalCheckVerification(db, handlers.SendExternalChecksUpdate); err != nil {
 				logger.Logger.Fatal("Invalid external check verification configuration", zap.Error(err))
 			}
 		}
