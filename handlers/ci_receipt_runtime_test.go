@@ -62,7 +62,8 @@ func TestProviderReceiptOnlyNewAuthenticatedAttemptAfterCommittedNativeEffect(t 
 	e := ciTestEvent(42, 1, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "completed", "completed", "success", f.at)
 	ack := f.sendReceipt(t, e, "1234")
 	require.Equal(t, http.StatusAccepted, ack.Code)
-	nonce := ack.Header().Get(CIReceiptHeader)
+	// Result captures headers committed on the wire; Header() remains mutable after WriteHeader.
+	nonce := ack.Result().Header.Get(CIReceiptHeader)
 	require.Len(t, nonce, 43)
 	f.apply(t, e.delivery)
 	f.receipt(t, e.delivery, "processed", 1)
@@ -82,7 +83,7 @@ func TestProviderReceiptOnlyNewAuthenticatedAttemptAfterCommittedNativeEffect(t 
 	}
 	dup := f.sendReceipt(t, e, "1234")
 	require.Equal(t, http.StatusOK, dup.Code)
-	require.Empty(t, dup.Header().Get(CIReceiptHeader))
+	require.Empty(t, dup.Result().Header.Get(CIReceiptHeader))
 	f.noNotify(t)
 }
 func TestProviderReceiptMissingOrAmbiguousHookAndRecoveryNoSignal(t *testing.T) {
@@ -91,7 +92,7 @@ func TestProviderReceiptMissingOrAmbiguousHookAndRecoveryNoSignal(t *testing.T) 
 		e := ciTestEvent(int64(90+i), 1, "no-provider-"+string(rune('a'+i)), "completed", "completed", "success", f.at)
 		ack := f.sendReceipt(t, e, hooks...)
 		require.Equal(t, http.StatusAccepted, ack.Code)
-		require.Empty(t, ack.Header().Get(CIReceiptHeader))
+		require.Empty(t, ack.Result().Header.Get(CIReceiptHeader))
 		f.apply(t, e.delivery)
 		f.receipt(t, e.delivery, "processed", 1)
 		f.noNotify(t)
@@ -100,7 +101,7 @@ func TestProviderReceiptMissingOrAmbiguousHookAndRecoveryNoSignal(t *testing.T) 
 	e := ciTestEvent(99, 1, "recovery-provider", "completed", "completed", "success", f.at)
 	ack := f.sendReceipt(t, e, "1234")
 	require.Equal(t, http.StatusAccepted, ack.Code)
-	require.Empty(t, ack.Header().Get(CIReceiptHeader))
+	require.Empty(t, ack.Result().Header.Get(CIReceiptHeader))
 	f.h.SetCICompletionRecoveryMode(false)
 	f.apply(t, e.delivery)
 	f.receipt(t, e.delivery, "processed", 1)
@@ -112,7 +113,7 @@ func TestProviderCanaryOneTargetAndRefusedProofNeverDelivers(t *testing.T) {
 	refusedBefore := ciObservationValue(t, "attest", "proof_refused")
 	e := ciTestEvent(88, 1, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "completed", "completed", "failure", f.at)
 	ack := f.sendReceipt(t, e, "1234")
-	require.NotEmpty(t, ack.Header().Get(CIReceiptHeader))
+	require.NotEmpty(t, ack.Result().Header.Get(CIReceiptHeader))
 	require.Equal(t, reservedBefore+1, ciObservationValue(t, "attest", "reserved"))
 	f.apply(t, e.delivery)
 	select {
@@ -132,7 +133,7 @@ func TestProviderCanaryOneTargetAndRefusedProofNeverDelivers(t *testing.T) {
 	next := ciTestEvent(89, 1, "aaaaaaaa-bbbb-cccc-dddd-ffffffffffff", "completed", "completed", "success", f.at)
 	ack = f.sendReceipt(t, next, "1234")
 	require.Equal(t, http.StatusAccepted, ack.Code)
-	require.Empty(t, ack.Header().Get(CIReceiptHeader))
+	require.Empty(t, ack.Result().Header.Get(CIReceiptHeader))
 	f.apply(t, next.delivery)
 	f.noNotify(t)
 }
@@ -141,7 +142,7 @@ func TestProviderDefaultOffDoesNotReturnReceiptHeader(t *testing.T) {
 	e := ciTestEvent(87, 1, "live-default", "completed", "completed", "success", f.at)
 	ack := f.sendReceipt(t, e, "1234")
 	require.Equal(t, http.StatusAccepted, ack.Code)
-	require.Empty(t, ack.Header().Get(CIReceiptHeader))
+	require.Empty(t, ack.Result().Header.Get(CIReceiptHeader))
 }
 
 func TestProviderCanaryActualReceiptProofObservationIsNotDeviceDelivery(t *testing.T) {
@@ -151,7 +152,7 @@ func TestProviderCanaryActualReceiptProofObservationIsNotDeviceDelivery(t *testi
 	reserved := ciObservationValue(t, "attest", "reserved")
 	e := ciTestEvent(91, 1, "aaaaaaaa-bbbb-cccc-dddd-111111111111", "completed", "completed", "success", f.at)
 	ack := f.sendReceipt(t, e, "1234")
-	require.NotEmpty(t, ack.Header().Get(CIReceiptHeader))
+	require.NotEmpty(t, ack.Result().Header.Get(CIReceiptHeader))
 	require.Equal(t, reserved+1, ciObservationValue(t, "attest", "reserved"))
 	f.apply(t, e.delivery)
 	f.receipt(t, e.delivery, "processed", 1)
@@ -175,7 +176,7 @@ func TestProviderCanaryActualReceiptProofObservationIsNotDeviceDelivery(t *testi
 	require.Equal(t, acknowledged, ciObservationValue(t, "attest", "handoff_acknowledged"))
 	next := ciTestEvent(92, 1, "aaaaaaaa-bbbb-cccc-dddd-222222222222", "completed", "completed", "success", f.at)
 	ack = f.sendReceipt(t, next, "1234")
-	require.Empty(t, ack.Header().Get(CIReceiptHeader))
+	require.Empty(t, ack.Result().Header.Get(CIReceiptHeader))
 	f.apply(t, next.delivery)
 	f.receipt(t, next.delivery, "processed", 1)
 	f.noNotify(t)
