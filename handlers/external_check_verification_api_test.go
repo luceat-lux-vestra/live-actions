@@ -48,7 +48,7 @@ func TestExternalCheckVerificationAPISeparatesDisabledMissingAndSnapshot(t *test
 	require.NotEmpty(t, snapshot["verified_at"])
 	due, err := time.Parse(time.RFC3339Nano, result["recheck_due_at"].(string))
 	require.NoError(t, err)
-	require.True(t, due.Equal(verification.VerifiedAt.Add(time.Hour)))
+	require.True(t, due.Equal(verification.VerifiedAt.Add(24*time.Hour)))
 	require.NotContains(t, result, "observation")
 	db.AssertExpectations(t)
 }

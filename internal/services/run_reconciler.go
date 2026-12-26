@@ -255,15 +255,22 @@ func (r *RunReconciler) fetchReconciliation(ctx context.Context, endpoint string
 }
 
 func (r *RunReconciler) fetchReconciliationWithClient(ctx context.Context, client *http.Client, endpoint string) ([]byte, error) {
+	body, _, err := r.fetchReconciliationResponse(ctx, client, endpoint)
+	return body, err
+}
+
+// Return whether pagination metadata is present, without exposing response
+// headers or changing the shared bounded/authenticated request policy.
+func (r *RunReconciler) fetchReconciliationResponse(ctx context.Context, client *http.Client, endpoint string) ([]byte, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+r.token)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer resp.Body.Close()
 
@@ -282,17 +289,17 @@ func (r *RunReconciler) fetchReconciliationWithClient(ctx context.Context, clien
 				}
 			}
 		}
-		return nil, &reconciliationHTTPError{status: resp.StatusCode}
+		return nil, false, &reconciliationHTTPError{status: resp.StatusCode}
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReconciliationResponseBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read GitHub Actions response: %w", err)
+		return nil, false, fmt.Errorf("read GitHub Actions response: %w", err)
 	}
 	if len(body) > maxReconciliationResponseBytes {
-		return nil, fmt.Errorf("GitHub Actions response exceeds size limit")
+		return nil, false, fmt.Errorf("GitHub Actions response exceeds size limit")
 	}
-	return body, nil
+	return body, len(resp.Header.Values("Link")) != 0, nil
 }
 
 // isReconciliationRateLimited distinguishes GitHub's rate-limit responses

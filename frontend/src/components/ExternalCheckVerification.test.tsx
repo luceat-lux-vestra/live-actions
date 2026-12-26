@@ -53,6 +53,18 @@ describe('External check API snapshot inspector', () => {
     expect(getExternalCheckVerification).toHaveBeenCalledExactlyOnceWith(12, 41, expect.any(AbortSignal))
   })
 
+  it('keeps expired last-confirmed evidence visible without requiring recheck to be due', async () => {
+    const value = response()
+    value.verification!.verified_at = new Date(Date.now() - 3_600_000).toISOString()
+    value.expires_at = new Date(Date.now() - 1_800_000).toISOString()
+    value.recheck_due_at = new Date(Date.now() + 23 * 3_600_000).toISOString()
+    getExternalCheckVerification.mockResolvedValue(value)
+    render(<ExternalCheckVerification {...props} expanded />)
+    expect(await screen.findByText('Expired snapshot · last confirmed')).toBeInTheDocument()
+    expect(screen.getByText('completed')).toBeInTheDocument()
+    expect(screen.queryByText('No matching verification for the displayed observation.')).not.toBeInTheDocument()
+  })
+
   it('shows a recheck-due snapshot as stale, not fresh', async () => {
     getExternalCheckVerification.mockResolvedValue(response(true))
     render(<ExternalCheckVerification {...props} expanded />)

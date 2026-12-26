@@ -175,13 +175,15 @@ Confirmed repository names and validated run URLs are refreshed on reconciliatio
 
 `EXTERNAL_CHECK_RECONCILIATION_ENABLED` defaults to `false`. Enabling it
 requires an already configured read-only `RUN_RECONCILIATION_TOKEN` with
-repository **Checks: read** permission in addition to its existing Actions
-read permission. The service does not assume the latter includes Checks read,
-and it never uses webhook or provider credentials for this purpose. Do not
+repository **Checks: read** and **Pull requests: read** permissions in addition
+to its existing Actions read permission. Without PR read permission, check API
+evidence can still confirm completion, but nonterminal PR scope remains unknown.
+The service never uses webhook or provider credentials for this purpose. Do not
 broaden existing permissions without operator review.
 
-The same worker checks aged nonterminal, unambiguous external observations
-after the native run/job sweeps, sharing API origin validation and rate-limit
+The same worker checks nonterminal, unambiguous external observations without
+waiting for the native run minimum age, after the native run/job sweeps, sharing
+API origin validation and rate-limit
 backoff. Each external sweep allows at most ten delegated HTTP transport
 dispatches, including allowed same-origin redirects. The budget counts calls
 to the underlying `http.RoundTripper`, not individual wire attempts: Go may
@@ -194,8 +196,31 @@ Failed or inaccessible lookups do not invent a result. Non-rate-limited failures
 bounded (1,024 entries), process-local one-hour cooldown for the unchanged
 observation revision; restarting the service clears it. Diagnostic logs
 identify the lookup stage, safe reason and HTTP status without raw transport
-messages. Fresh verified snapshots are eligible for rechecking after
-the longer of the reconciliation interval and minimum age. An intervening
+messages. Each ordinary sweep reserves at least five of the ten transport
+dispatches for the historical cursor, using a separate bounded priority lane for recently received
+or previously current/open-head checks; the priority lane sees newer arrivals
+even while historical pagination is in progress. Fresh current snapshots are
+eligible after the reconciliation interval; API terminal and obsolete,
+unassociated or unknown-scope snapshots are rechecked after at least 24 hours and one hour respectively. Expired
+terminal/obsolete evidence remains visible as last-confirmed only, not current
+absence of activity. Any identity exhausting a partial slice, including
+leftover historical budget, is assigned a full-width opportunity in one of two bounded
+lane-specific exact-revision deferral slots. A slot is revalidated before any
+full attempt and is cleared on newer revision, completion, retention/eligibility
+expiry or a fresh verification. Oldest pending slot gets the whole ten-request
+cap; it cannot be overwritten or duplicated by a later arrival. A wide sweep
+ends after that one attempt, and history-only wide turns alternate with a
+normal recent/current priority opportunity (if priority consumes zero requests,
+history can use the otherwise idle full cap). Of budget-exhaustion outcomes,
+only actual full-cap exhaustion cools the revision and allows subsequent
+identities to progress. The first bounded commit-associated PR page (at most
+ten entries) supplies base repository ID, PR number, open/closed state and
+current head SHA. Only a positive current open head match is eligible for
+running/pending; closed/superseded requires a complete nonempty associated page
+and a separate complete negative open-head page (the commit-association API can
+omit open PRs for default-branch commits). No pagination is followed. Missing,
+malformed, inaccessible or incomplete negative evidence stays unverified.
+Unknown PR scope also cools down for one hour per revision. An intervening
 webhook observation invalidates the prior verification, even at the same
 receipt millisecond.
 
@@ -207,12 +232,27 @@ eligibility time, or null when disabled or unverified. It never makes a
 GitHub request on behalf of the caller. The dashboard offers a one-row API
 snapshot inspector in the nonterminal preview
 and observed check table. It retains the separate observed state, status and
-verification provenance, and labels recheck-due snapshots as stale. Both preview
+verification provenance, distinguishing recheck eligibility from expiry after
+two intervals. Both preview
 and history rows require exact representative observation ID, monotonic revision
 and final receipt-time provenance before displaying a matching API snapshot.
 Webhook history, observed check counters, historical samples, native run/job
 metrics, commit statuses and review evidence are
 unchanged. A verification timestamp is not a provider heartbeat.
+
+The overview has a separate **Current open-PR checks (GitHub API)** partition of
+retained nonterminal observations when verification is explicitly enabled.
+Only exact current-revision API snapshots at most two reconciliation intervals
+old contribute to current categories; expired terminal/obsolete snapshots are
+retained and labeled separately. API-completed checks and checks whose only associated PRs are
+closed/superseded do not count toward running or pending. An unassociated,
+ambiguous, expired or not yet scanned identity is unverified. Counts are
+partial (checks never observed locally are not included) and pending is never
+running. Disabled/failed summaries show unavailable, rather than a misleading
+zero. The older observed cards, retained history and native metrics are
+unchanged; API snapshots do not synthesize webhook receipts, CI-end events,
+provider actions or notifications. Successful writes invalidate the dashboard
+cache/SSE view only.
 
 ## Review activity
 

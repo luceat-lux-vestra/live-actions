@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -102,7 +103,7 @@ func TestExternalCheckVerificationIsSeparateEvidence(t *testing.T) {
 			if !tc.wantError && tc.wantStatus == "completed" && (verification.Conclusion != "failure" || verification.CompletedAt == nil || verification.StartedAt == nil) {
 				t.Fatalf("missing authoritative completion evidence: %+v", verification)
 			}
-			if tc.wantError && verification != (models.ExternalCheckVerification{}) {
+			if tc.wantError && !reflect.DeepEqual(verification, models.ExternalCheckVerification{}) {
 				t.Fatalf("failed lookup returned partial evidence: %+v", verification)
 			}
 			if tc.statusCode == 403 && !r.retryAt.IsZero() {

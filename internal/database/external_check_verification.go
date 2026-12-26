@@ -30,23 +30,55 @@ func (db *DBWrapper) ExternalCheckVerificationUpperID(ctx context.Context) (int6
 // limit, using the same uncertainty expression as the observation read APIs.
 // Full snapshot decoding and verifier-side eligibility still guard every lookup.
 func (db *DBWrapper) ListExternalCheckVerificationCandidates(ctx context.Context, cutoff, reverifyBefore time.Time, afterID, throughID int64, limit int, excludeNative bool) ([]ExternalCheckVerificationCandidate, error) {
-	if afterID < 0 || throughID < afterID || limit < 1 || limit > 100 {
+	return db.ListExternalCheckScheduledCandidates(ctx, cutoff, reverifyBefore, afterID, throughID, limit, excludeNative, ExternalCheckVerificationSchedule{TerminalBefore: reverifyBefore, ObsoleteBefore: reverifyBefore})
+}
+
+// ExternalCheckVerificationSchedule separates old confirmed terminal/obsolete
+// rechecks from live candidates and allows a bounded recent/current priority
+// lane without advancing the historical first-observation cursor.
+type ExternalCheckVerificationSchedule struct {
+	TerminalBefore, ObsoleteBefore time.Time
+	PrioritySince                  time.Time
+	PreferActive                   bool
+}
+
+func (db *DBWrapper) ListExternalCheckScheduledCandidates(ctx context.Context, cutoff, reverifyBefore time.Time, afterID, throughID int64, limit int, excludeNative bool, policy ExternalCheckVerificationSchedule) ([]ExternalCheckVerificationCandidate, error) {
+
+	if afterID < 0 || throughID < afterID || limit < 1 || limit > 100 || policy.TerminalBefore.IsZero() || policy.ObsoleteBefore.IsZero() {
 		return nil, fmt.Errorf("invalid verification candidate bounds")
+	}
+	priority := !policy.PrioritySince.IsZero()
+	order := "first_id ASC"
+	if priority {
+		if policy.PreferActive {
+			order = "prior_active DESC, CASE WHEN prior_active THEN priority_time ELSE -priority_time END ASC, first_id ASC"
+		} else {
+			order = "prior_active ASC, CASE WHEN prior_active THEN priority_time ELSE -priority_time END ASC, first_id ASC"
+		}
 	}
 	rows, err := db.readDB.QueryContext(ctx, `
 		WITH evidence AS NOT MATERIALIZED (
 			SELECT `+checkEvidenceColumns+` FROM check_run_observations
-		), page AS MATERIALIZED (
+		), eligible AS MATERIALIZED (
 			SELECT chosen.*, first.id AS first_id,
 				(SELECT MAX(id) FROM check_run_observations other
-				 WHERE other.repository_id = first.repository_id AND other.check_run_id = first.check_run_id) AS revision
+				 WHERE other.repository_id = first.repository_id AND other.check_run_id = first.check_run_id) AS revision,
+                (SELECT MAX(received_at_ms) FROM evidence other
+                 WHERE other.repository_id=first.repository_id AND other.check_run_id=first.check_run_id) AS last_received,
+                COALESCE(json_extract(verified.snapshot,'$.pr_scope')='current_open_head'
+                    AND json_extract(verified.snapshot,'$.status') IN ('queued','waiting','requested','pending','in_progress'),0) AS prior_active,
+                COALESCE(verified.verified_at_ms, chosen.received_at_ms) AS priority_time
 			FROM check_run_observations first
 			JOIN evidence chosen ON chosen.id = (
 				SELECT candidate.id FROM evidence candidate
 				WHERE candidate.repository_id = first.repository_id AND candidate.check_run_id = first.check_run_id
 				ORDER BY `+checkEvidenceOrder+` LIMIT 1
 			)
-			WHERE first.id > ? AND first.id <= ?
+			LEFT JOIN external_check_verifications verified ON verified.repository_id=first.repository_id
+                AND verified.check_run_id=first.check_run_id
+                AND verified.observation_revision=(SELECT MAX(id) FROM check_run_observations other
+                    WHERE other.repository_id=first.repository_id AND other.check_run_id=first.check_run_id)
+            WHERE first.id > ? AND first.id <= ?
 				AND NOT EXISTS (
 					SELECT 1 FROM check_run_observations earlier
 					WHERE earlier.repository_id = first.repository_id AND earlier.check_run_id = first.check_run_id AND earlier.id < first.id
@@ -60,21 +92,21 @@ func (db *DBWrapper) ListExternalCheckVerificationCandidates(ctx context.Context
 					AND COALESCE(json_extract(chosen.snapshot, '$.check_run.app.owner.login'), '') = 'github'))
 				AND (SELECT MAX(received_at_ms) FROM evidence other
 					WHERE other.repository_id = first.repository_id AND other.check_run_id = first.check_run_id) <= ?
-				AND NOT EXISTS (
-					SELECT 1 FROM external_check_verifications verified
-					WHERE verified.repository_id = first.repository_id AND verified.check_run_id = first.check_run_id
-						AND verified.observation_revision = (SELECT MAX(id) FROM check_run_observations other
-							WHERE other.repository_id = first.repository_id AND other.check_run_id = first.check_run_id)
-						AND verified.verified_at_ms >= ?
-				)
+                AND (verified.repository_id IS NULL OR verified.verified_at_ms < CASE
+                    WHEN json_extract(verified.snapshot,'$.status')='completed' THEN ?
+                    WHEN json_extract(verified.snapshot,'$.pr_scope') IN ('obsolete','unknown','unassociated') THEN ?
+                    ELSE ? END)
 				AND (`+checkUncertaintyQuery+`) = 0
-			ORDER BY first.id LIMIT ?
-		)
-		SELECT chosen.id, chosen.delivery_id, chosen.received_at_ms, chosen.snapshot,
+			), page AS MATERIALIZED (
+            SELECT * FROM eligible
+            WHERE NOT ? OR prior_active OR last_received >= ?
+            ORDER BY `+order+` LIMIT ?
+        )
+        SELECT chosen.id, chosen.delivery_id, chosen.received_at_ms, chosen.snapshot,
 			(SELECT MAX(received_at_ms) FROM evidence other
 				WHERE other.repository_id = chosen.repository_id AND other.check_run_id = chosen.check_run_id),
 			0, chosen.first_id, chosen.revision
-		FROM page chosen ORDER BY chosen.first_id`, afterID, throughID, excludeNative, cutoff.UnixMilli(), reverifyBefore.UnixMilli(), limit)
+		FROM page chosen ORDER BY `+order, afterID, throughID, excludeNative, cutoff.UnixMilli(), policy.TerminalBefore.UnixMilli(), policy.ObsoleteBefore.UnixMilli(), reverifyBefore.UnixMilli(), priority, policy.PrioritySince.UnixMilli(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -131,6 +163,9 @@ func (db *DBWrapper) StoreExternalCheckVerification(ctx context.Context, candida
 		return false, err
 	}
 	count, err := result.RowsAffected()
+	if err == nil && count > 0 {
+		db.checkSummary.invalidate()
+	}
 	return count > 0, err
 }
 

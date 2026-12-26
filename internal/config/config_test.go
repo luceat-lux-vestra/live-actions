@@ -2,7 +2,9 @@ package config
 
 import (
 	"os"
+	"strconv"
 	"testing"
+	"time"
 )
 
 func TestNewConfig(t *testing.T) {
@@ -262,5 +264,27 @@ func TestExternalCheckReconciliationExplicitOptIn(t *testing.T) {
 				t.Fatal("enabled reconciliation accepted invalid duration")
 			}
 		})
+	}
+}
+
+func TestExternalVerificationFreshnessOverflowGuard(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "development")
+	t.Setenv("WEBHOOK_TRANSPORT", "http")
+	t.Setenv("RUN_RECONCILIATION_TOKEN", "mock-only")
+	t.Setenv("RUN_RECONCILIATION_MIN_AGE_MINUTES", "60")
+	const maxSafe = int64((1<<63 - 1) / (2 * time.Minute))
+	t.Setenv("RUN_RECONCILIATION_INTERVAL_MINUTES", strconv.FormatInt(maxSafe+1, 10))
+	t.Setenv("EXTERNAL_CHECK_RECONCILIATION_ENABLED", "false")
+	if _, err := NewConfig(); err != nil {
+		t.Fatalf("native-only previously valid config rejected: %v", err)
+	}
+	t.Setenv("EXTERNAL_CHECK_RECONCILIATION_ENABLED", "true")
+	if _, err := NewConfig(); err == nil {
+		t.Fatal("overflowing external freshness accepted")
+	}
+	t.Setenv("RUN_RECONCILIATION_INTERVAL_MINUTES", strconv.FormatInt(maxSafe, 10))
+	cfg, err := NewConfig()
+	if err != nil || cfg.GetExternalCheckVerificationFreshness() <= 0 {
+		t.Fatalf("safe boundary rejected: %v", err)
 	}
 }

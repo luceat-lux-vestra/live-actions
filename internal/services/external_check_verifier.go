@@ -83,6 +83,10 @@ func (r *RunReconciler) externalCheckRepositoryPath(state models.CheckRunState) 
 // persist the result. Explicit configuration requires Checks read permission
 // in addition to the existing read-only reconciliation scope.
 func (r *RunReconciler) verifyExternalCheck(ctx context.Context, candidate database.ExternalCheckVerificationCandidate, client *http.Client) (models.ExternalCheckVerification, error) {
+	return r.verifyExternalCheckSnapshot(ctx, candidate, client, false)
+}
+
+func (r *RunReconciler) verifyExternalCheckSnapshot(ctx context.Context, candidate database.ExternalCheckVerificationCandidate, client *http.Client, includePRScope bool) (models.ExternalCheckVerification, error) {
 	var result models.ExternalCheckVerification
 	state := candidate.State
 	if candidate.Revision != state.ObservationRevision || candidate.Revision < state.Observation.ID || candidate.Revision <= 0 {
@@ -153,8 +157,97 @@ func (r *RunReconciler) verifyExternalCheck(ctx context.Context, candidate datab
 		LastReceivedAt: state.LastReceivedAt, VerifiedAt: time.Now().UTC(),
 		Status: check.Status, Conclusion: check.Conclusion, StartedAt: check.StartedAt, CompletedAt: check.CompletedAt,
 	}
+	if includePRScope && verification.Status != "completed" {
+		// A missing or denied PR lookup is never proof of current activity.
+		prs, complete, scopeErr := r.lookupCheckPullRequests(ctx, client, canonicalRepoPath, verification)
+		if ctx.Err() != nil {
+			return result, ctx.Err()
+		}
+		if errors.Is(scopeErr, errExternalCheckBudget) || time.Now().Before(r.retryAt) {
+			return result, scopeErr
+		}
+		verification.PRScope = "unknown"
+		if scopeErr == nil {
+			scope, assessErr := models.AssessExternalCheckPRScope(repository.ID, check.HeadSHA, prs, complete)
+			if assessErr == nil {
+				verification.PRScope, verification.PullRequests, verification.PRListComplete = scope, prs, complete
+			}
+		}
+		// Keep the earlier check snapshot time as a conservative freshness bound.
+	}
 	if err := verification.Validate(); err != nil {
 		return result, &externalCheckFailure{kind: "invalid_verification_snapshot", stage: "check"}
 	}
 	return verification, nil
+}
+
+// Pull request association is a bounded, same-origin read, independent of the
+// check-run payload's often-empty pull_requests list. A full first page proves
+// positive current membership only, never absence or exclusive obsolescence.
+func (r *RunReconciler) lookupCheckPullRequests(ctx context.Context, client *http.Client, repoPath string, v models.ExternalCheckVerification) ([]models.ExternalCheckPullRequest, bool, error) {
+	limit := strconv.Itoa(models.MaxExternalCheckPullRequests)
+	associated, complete, err := r.fetchCheckPRPage(ctx, client, r.apiBase+repoPath+"/commits/"+v.HeadSHA+"/pulls?per_page="+limit)
+	if err != nil {
+		return nil, false, err
+	}
+	scope, err := models.AssessExternalCheckPRScope(v.RepositoryID, v.HeadSHA, associated, complete)
+	if err != nil {
+		return nil, false, err
+	}
+	if scope == "current_open_head" {
+		return associated, complete, nil
+	}
+
+	// The commit-associated endpoint can omit open PRs for a commit already
+	// on the default branch (GitHub REST commits documentation). A negative
+	// association page is not sufficient to infer obsolete/current absence.
+	open, openComplete, err := r.fetchCheckPRPage(ctx, client, r.apiBase+repoPath+"/pulls?state=open&per_page="+limit)
+	if err != nil {
+		return nil, false, err
+	}
+	if _, err := models.AssessExternalCheckPRScope(v.RepositoryID, v.HeadSHA, open, openComplete); err != nil {
+		return nil, false, err
+	}
+	for _, pr := range open {
+		if pr.State != "open" {
+			return nil, false, &externalCheckFailure{kind: "invalid_open_pull_request_response", stage: "pull_requests"}
+		}
+	}
+	for _, pr := range open {
+		if strings.EqualFold(pr.HeadSHA, v.HeadSHA) {
+			// Positive proof is sufficient regardless of pagination. Retain
+			// the exact current head evidence without inventing association.
+			return []models.ExternalCheckPullRequest{pr}, false, nil
+		}
+	}
+	// Obsolete can be inferred only with a complete negative open-head scan
+	// and a complete nonempty associated PR page. No pagination is followed.
+	return associated, complete && openComplete, nil
+}
+
+func (r *RunReconciler) fetchCheckPRPage(ctx context.Context, client *http.Client, endpoint string) ([]models.ExternalCheckPullRequest, bool, error) {
+	body, hasPagination, err := r.fetchReconciliationResponse(ctx, client, endpoint)
+	if err != nil {
+		return nil, false, &externalCheckFailure{kind: "lookup_failed", stage: "pull_requests", cause: err}
+	}
+	var response []struct {
+		Number int64  `json:"number"`
+		State  string `json:"state"`
+		Base   struct {
+			Repo struct {
+				ID int64 `json:"id"`
+			} `json:"repo"`
+		} `json:"base"`
+		Head struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil || response == nil || len(response) > models.MaxExternalCheckPullRequests {
+		return nil, false, &externalCheckFailure{kind: "invalid_pull_request_response", stage: "pull_requests"}
+	}
+	prs := make([]models.ExternalCheckPullRequest, 0, len(response))
+	for _, pr := range response {
+		prs = append(prs, models.ExternalCheckPullRequest{Number: pr.Number, RepositoryID: pr.Base.Repo.ID, State: pr.State, HeadSHA: pr.Head.SHA})
+	}
+	return prs, !hasPagination && len(response) < models.MaxExternalCheckPullRequests, nil
 }

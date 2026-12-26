@@ -3,6 +3,7 @@ package models
 import (
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -10,19 +11,22 @@ import (
 // webhook, native job, or historical completion. ObservationRevision is the
 // monotonic maximum retained observation ID in the check identity at selection.
 type ExternalCheckVerification struct {
-	RepositoryID        int64      `json:"repository_id"`
-	CheckRunID          int64      `json:"check_run_id"`
-	AppID               int64      `json:"app_id"`
-	HeadSHA             string     `json:"head_sha"`
-	FirstObservation    int64      `json:"first_observation_id"`
-	ObservationID       int64      `json:"observation_id"`
-	ObservationRevision int64      `json:"observation_revision"`
-	LastReceivedAt      time.Time  `json:"last_received_at"`
-	VerifiedAt          time.Time  `json:"verified_at"`
-	Status              string     `json:"status"`
-	Conclusion          string     `json:"conclusion"`
-	StartedAt           *time.Time `json:"started_at"`
-	CompletedAt         *time.Time `json:"completed_at"`
+	RepositoryID        int64                      `json:"repository_id"`
+	CheckRunID          int64                      `json:"check_run_id"`
+	AppID               int64                      `json:"app_id"`
+	HeadSHA             string                     `json:"head_sha"`
+	FirstObservation    int64                      `json:"first_observation_id"`
+	ObservationID       int64                      `json:"observation_id"`
+	ObservationRevision int64                      `json:"observation_revision"`
+	LastReceivedAt      time.Time                  `json:"last_received_at"`
+	VerifiedAt          time.Time                  `json:"verified_at"`
+	Status              string                     `json:"status"`
+	Conclusion          string                     `json:"conclusion"`
+	StartedAt           *time.Time                 `json:"started_at"`
+	CompletedAt         *time.Time                 `json:"completed_at"`
+	PRScope             string                     `json:"pr_scope,omitempty"`
+	PRListComplete      bool                       `json:"pr_list_complete,omitempty"`
+	PullRequests        []ExternalCheckPullRequest `json:"pull_requests,omitempty"`
 }
 
 // ValidExternalCheckVerificationStatus limits verified states to recognized
@@ -73,5 +77,51 @@ func (v ExternalCheckVerification) Validate() error {
 	} else if v.Conclusion != "" || v.CompletedAt != nil {
 		return fmt.Errorf("nonterminal external verification contains terminal evidence")
 	}
+	if v.PRScope != "" {
+		scope, err := AssessExternalCheckPRScope(v.RepositoryID, v.HeadSHA, v.PullRequests, v.PRListComplete)
+		if v.Status == "completed" || err != nil || scope != v.PRScope {
+			return fmt.Errorf("invalid external pull request scope evidence")
+		}
+	} else if v.PRListComplete || len(v.PullRequests) != 0 {
+		return fmt.Errorf("external pull request evidence lacks classification")
+	}
 	return nil
+}
+
+// A bounded API result establishes PR association at the snapshot time only.
+// The check identity is counted once even if associated with multiple PRs.
+type ExternalCheckPullRequest struct {
+	Number       int64  `json:"number"`
+	RepositoryID int64  `json:"repository_id"`
+	State        string `json:"state"`
+	HeadSHA      string `json:"head_sha"`
+}
+
+const MaxExternalCheckPullRequests = 10
+
+func AssessExternalCheckPRScope(repositoryID int64, headSHA string, prs []ExternalCheckPullRequest, complete bool) (string, error) {
+	if len(prs) > MaxExternalCheckPullRequests || (complete && len(prs) == MaxExternalCheckPullRequests) {
+		return "unknown", fmt.Errorf("invalid bounded pull request list")
+	}
+	seen := make(map[int64]bool)
+	current := false
+	for _, pr := range prs {
+		_, err := hex.DecodeString(pr.HeadSHA)
+		if pr.Number <= 0 || seen[pr.Number] || pr.RepositoryID != repositoryID ||
+			(pr.State != "open" && pr.State != "closed") || len(pr.HeadSHA) != 40 || err != nil {
+			return "unknown", fmt.Errorf("invalid pull request association")
+		}
+		seen[pr.Number] = true
+		current = current || (pr.State == "open" && strings.EqualFold(pr.HeadSHA, headSHA))
+	}
+	if current {
+		return "current_open_head", nil
+	}
+	if !complete {
+		return "unknown", nil
+	}
+	if len(prs) == 0 {
+		return "unassociated", nil
+	}
+	return "obsolete", nil
 }

@@ -208,12 +208,16 @@ export interface ExternalCheckVerification {
   conclusion: string
   started_at: string | null
   completed_at: string | null
+  pr_scope?: "current_open_head" | "obsolete" | "unassociated" | "unknown"
+  pr_list_complete?: boolean
+  pull_requests?: { number: number; repository_id: number; state: "open" | "closed"; head_sha: string }[]
 }
 
 export interface ExternalCheckVerificationResponse {
   enabled: boolean
   verification: ExternalCheckVerification | null
   recheck_due_at?: string
+  expires_at?: string
 }
 
 export interface CheckRunStatesResponse {
@@ -277,11 +281,25 @@ export interface ExternalActiveCheck {
   provider: string
   native_status: string
   category: 'running' | 'pending' | 'stale' | 'unknown'
+  current_category?: 'running' | 'pending' | 'api_completed' | 'obsolete' | 'last_terminal' | 'last_obsolete' | 'unverified'
+  current_verified_at?: string
   started_at: string | null
   observed_at: string
   last_received_at: string
   observation_id: number
   observation_revision: number
+}
+
+export interface ExternalCurrentCheckSummary {
+  running: number
+  pending: number
+  api_completed: number
+  obsolete: number
+  last_confirmed_terminal: number
+  last_confirmed_obsolete: number
+  unverified: number
+  freshness_seconds: number
+  as_of: string
 }
 
 export interface ExternalCheckSummary {
@@ -291,6 +309,7 @@ export interface ExternalCheckSummary {
   unknown: number
   completed: number
   active: ExternalActiveCheck[]
+  current?: ExternalCurrentCheckSummary
 }
 
 export interface ExternalCheckHistoryPoint {

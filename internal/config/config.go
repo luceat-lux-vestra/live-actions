@@ -86,7 +86,7 @@ func NewConfig() (*Config, error) {
 		return nil, fmt.Errorf("EXTERNAL_CHECK_RECONCILIATION_ENABLED must be boolean")
 	}
 	if externalCheckReconciliation && runReconciliationToken == "" {
-		return nil, fmt.Errorf("external check verification requires an explicitly configured read-only reconciliation token with Checks read access")
+		return nil, fmt.Errorf("external check verification requires an explicitly configured read-only reconciliation token with Checks and Pull requests read access")
 	}
 
 	runReconciliationInterval, runReconciliationMinAge := 15, 60
@@ -94,6 +94,9 @@ func NewConfig() (*Config, error) {
 		runReconciliationInterval, err = getPositiveDurationEnvOrDefault("RUN_RECONCILIATION_INTERVAL_MINUTES", 15, time.Minute)
 		if err != nil {
 			return nil, err
+		}
+		if externalCheckReconciliation && int64(runReconciliationInterval) > int64((1<<63-1)/(2*time.Minute)) {
+			return nil, fmt.Errorf("RUN_RECONCILIATION_INTERVAL_MINUTES too large for external verification freshness")
 		}
 		runReconciliationMinAge, err = getPositiveDurationEnvOrDefault("RUN_RECONCILIATION_MIN_AGE_MINUTES", 60, time.Minute)
 		if err != nil {
@@ -278,4 +281,25 @@ func (c *Config) GetExternalCheckStaleThreshold() time.Duration {
 		hours = c.Vars.ExternalCheckStaleHours
 	}
 	return time.Duration(hours) * time.Hour
+}
+
+// External snapshots retain old terminal/obsolete evidence separately from
+// fresh current scope. Rechecking those older categories need not displace
+// the current/open-head check cadence.
+const ExternalCheckTerminalRecheck = 24 * time.Hour
+const ExternalCheckObsoleteRecheck = time.Hour
+
+// GetExternalCheckVerificationFreshness returns two intervals without overflow.
+// NewConfig rejects excessive enabled intervals; the bound also protects
+// directly constructed config fixtures/consumers.
+func (c *Config) GetExternalCheckVerificationFreshness() time.Duration {
+	n := int64(c.Vars.RunReconciliationIntervalMinutes)
+	if n <= 0 {
+		return 30 * time.Minute
+	}
+	const maxMinutes = int64((1<<63 - 1) / (2 * time.Minute))
+	if n > maxMinutes {
+		n = maxMinutes
+	}
+	return 2 * time.Duration(n) * time.Minute
 }

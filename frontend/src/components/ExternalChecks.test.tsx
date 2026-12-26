@@ -51,6 +51,22 @@ describe('ExternalChecks', () => {
   })
 
 
+  it('shows a separate reconciled current partition without changing observed history', async () => {
+    getExternalCheckSummary.mockResolvedValue({
+      running: 7, pending: 5, stale: 8, unknown: 0, completed: 5563, active: [],
+      current: { running: 1, pending: 0, api_completed: 10, obsolete: 9, last_confirmed_terminal: 2, last_confirmed_obsolete: 3, unverified: 1, freshness_seconds: 1800, as_of: new Date().toISOString() },
+    })
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    const current = screen.getByRole('region', { name: 'Verified current PR checks' })
+    await within(current).findByText('API running')
+    expect(within(current).getByText('10')).toBeInTheDocument()
+    expect(within(current).getByText('9')).toBeInTheDocument()
+    const history = screen.getByRole('region', { name: 'Check overview' })
+    expect(within(history).getByText('7')).toBeInTheDocument()
+    expect(within(history).getByText('5563')).toBeInTheDocument()
+    expect(getExternalCheckVerification).not.toHaveBeenCalled()
+  })
+
   it('preserves the full Unicode code-point limit in both native state filters', async () => {
     render(<ExternalChecks ready refreshSignal={0} connected />)
     await screen.findByText('Quality Gate')

@@ -1,10 +1,12 @@
 package handlers
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gateixeira/live-actions/internal/database"
 	"github.com/stretchr/testify/mock"
@@ -31,5 +33,23 @@ func TestExternalCheckSummaryAPI(t *testing.T) {
 	w = httptest.NewRecorder()
 	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/external-checks/summary?include_native=true", nil))
 	require.Equal(t, http.StatusInternalServerError, w.Code)
+	db.AssertExpectations(t)
+}
+
+func TestExternalCheckSummaryAPIUsesVerifiedPartitionOnlyWhenEnabled(t *testing.T) {
+	router, db, cfg := setupAPITest()
+	cfg.Vars.GitHubHost = "github.com"
+	cfg.Vars.ExternalCheckReconciliationEnabled = true
+	cfg.Vars.RunReconciliationIntervalMinutes = 15
+	router.GET("/api/external-checks/summary", NewAPIHandler(cfg, db).GetExternalCheckSummary())
+	now := time.Now().UTC()
+	expected := database.ExternalCheckSummary{Running: 7, Pending: 5, Stale: 8, Completed: 5563, Current: &database.ExternalCurrentCheckSummary{APICompleted: 10, Obsolete: 9, Unverified: 1, AsOf: now, FreshnessSeconds: 1800}}
+	db.On("CachedExternalCheckSummaryWithVerification", mock.Anything, int64(0), int64(0), true, mock.Anything, 30*time.Minute).Return(expected, nil).Once()
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/external-checks/summary", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	var actual database.ExternalCheckSummary
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &actual))
+	require.Equal(t, expected, actual)
 	db.AssertExpectations(t)
 }

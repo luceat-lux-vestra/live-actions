@@ -28,8 +28,11 @@ func (s *externalCheckTestStore) ExternalCheckVerificationUpperID(context.Contex
 	}
 	return highest, nil
 }
-func (s *externalCheckTestStore) ListExternalCheckVerificationCandidates(_ context.Context, _, _ time.Time, after, upper int64, limit int, _ bool) ([]database.ExternalCheckVerificationCandidate, error) {
+func (s *externalCheckTestStore) ListExternalCheckScheduledCandidates(_ context.Context, _, _ time.Time, after, upper int64, limit int, _ bool, policy database.ExternalCheckVerificationSchedule) ([]database.ExternalCheckVerificationCandidate, error) {
 	var result []database.ExternalCheckVerificationCandidate
+	if !policy.PrioritySince.IsZero() {
+		return result, nil
+	}
 	for _, c := range s.candidates {
 		if c.State.FirstObservationID > after && c.State.FirstObservationID <= upper {
 			result = append(result, c)
@@ -86,6 +89,8 @@ func TestExternalCheckSweepBoundsRedirectsAndResumesPartiallyCheckedIdentity(t *
 		case strings.HasPrefix(req.URL.Path, "/repos/owner/repo/check-runs/"):
 			id, _ := strconv.ParseInt(strings.TrimPrefix(req.URL.Path, "/repos/owner/repo/check-runs/"), 10, 64)
 			body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/%d","id":%d,"app":{"id":12},"head_sha":"%s","status":"in_progress"}`, id, id, externalCheckTestHead)
+		case strings.HasPrefix(req.URL.Path, "/repos/owner/repo/commits/"):
+			body = fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":"%s"}}]`, externalCheckTestHead)
 		default:
 			t.Fatalf("unexpected path: %s", req.URL.Path)
 		}
@@ -99,11 +104,11 @@ func TestExternalCheckSweepBoundsRedirectsAndResumesPartiallyCheckedIdentity(t *
 		t.Fatal(err)
 	}
 	r.sweepExternalChecks(context.Background())
-	if calls != externalCheckRequestBudget || len(store.verified) != 4 || r.external.cursor != 12 {
+	if calls != externalCheckRequestBudget || len(store.verified) != 3 || r.external.cursor != 9 {
 		t.Fatalf("first sweep calls=%d verified=%d cursor=%d", calls, len(store.verified), r.external.cursor)
 	}
 	r.sweepExternalChecks(context.Background())
-	if calls != 14 || len(store.verified) != 6 || r.external.cursor != 0 || r.external.upperID != 0 {
+	if calls != 19 || len(store.verified) != 6 || r.external.cursor != 0 || r.external.upperID != 0 {
 		t.Fatalf("second sweep calls=%d verified=%d cursor=%d upper=%d", calls, len(store.verified), r.external.cursor, r.external.upperID)
 	}
 	for i, verified := range store.verified {
