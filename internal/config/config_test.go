@@ -2,7 +2,9 @@ package config
 
 import (
 	"os"
+	"strconv"
 	"testing"
+	"time"
 )
 
 func TestNewConfig(t *testing.T) {
@@ -199,4 +201,90 @@ func TestNewConfigGitHubRepos(t *testing.T) {
 			t.Fatal("NewConfig() accepted both GITHUB_REPOS and GITHUB_REPO")
 		}
 	})
+}
+
+func TestDisabledRunReconciliationIgnoresUnusedDurations(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "development")
+	t.Setenv("WEBHOOK_TRANSPORT", "http")
+	t.Setenv("RUN_RECONCILIATION_TOKEN", "")
+	t.Setenv("RUN_RECONCILIATION_INTERVAL_MINUTES", "invalid")
+	t.Setenv("RUN_RECONCILIATION_MIN_AGE_MINUTES", "0")
+	cfg, err := NewConfig()
+	if err != nil {
+		t.Fatalf("disabled reconciliation blocked startup: %v", err)
+	}
+	if cfg.Vars.RunReconciliationIntervalMinutes != 15 || cfg.Vars.RunReconciliationMinAgeMinutes != 60 {
+		t.Fatal("disabled reconciliation did not retain defaults")
+	}
+	t.Setenv("RUN_RECONCILIATION_TOKEN", "test-token")
+	if _, err := NewConfig(); err == nil {
+		t.Fatal("enabled reconciliation accepted invalid interval")
+	}
+	t.Setenv("RUN_RECONCILIATION_INTERVAL_MINUTES", "15")
+	if _, err := NewConfig(); err == nil {
+		t.Fatal("enabled reconciliation accepted invalid minimum age")
+	}
+}
+
+func TestExternalCheckReconciliationExplicitOptIn(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "development")
+	t.Setenv("WEBHOOK_TRANSPORT", "http")
+	t.Setenv("RUN_RECONCILIATION_TOKEN", "mock-only-token")
+	t.Setenv("RUN_RECONCILIATION_INTERVAL_MINUTES", "15")
+	t.Setenv("RUN_RECONCILIATION_MIN_AGE_MINUTES", "60")
+	t.Setenv("EXTERNAL_CHECK_RECONCILIATION_ENABLED", "")
+	cfg, err := NewConfig()
+	if err != nil || cfg.Vars.ExternalCheckReconciliationEnabled {
+		t.Fatalf("default must be disabled: %v", err)
+	}
+	t.Setenv("EXTERNAL_CHECK_RECONCILIATION_ENABLED", "true")
+	cfg, err = NewConfig()
+	if err != nil || !cfg.Vars.ExternalCheckReconciliationEnabled {
+		t.Fatalf("explicit opt-in failed: %v", err)
+	}
+	t.Setenv("RUN_RECONCILIATION_TOKEN", "")
+	if _, err := NewConfig(); err == nil {
+		t.Fatal("enabled external reconciliation missing read-only token")
+	}
+	t.Setenv("RUN_RECONCILIATION_TOKEN", "mock-only-token")
+	t.Setenv("EXTERNAL_CHECK_RECONCILIATION_ENABLED", "invalid")
+	if _, err := NewConfig(); err == nil {
+		t.Fatal("malformed feature flag accepted")
+	}
+	t.Setenv("EXTERNAL_CHECK_RECONCILIATION_ENABLED", "true")
+	for _, tc := range []struct{ key, value string }{
+		{"RUN_RECONCILIATION_INTERVAL_MINUTES", "-1"},
+		{"RUN_RECONCILIATION_INTERVAL_MINUTES", "0"},
+		{"RUN_RECONCILIATION_MIN_AGE_MINUTES", "-1"},
+		{"RUN_RECONCILIATION_MIN_AGE_MINUTES", "0"},
+	} {
+		t.Run(tc.key+"="+tc.value, func(t *testing.T) {
+			t.Setenv(tc.key, tc.value)
+			if _, err := NewConfig(); err == nil {
+				t.Fatal("enabled reconciliation accepted invalid duration")
+			}
+		})
+	}
+}
+
+func TestExternalVerificationFreshnessOverflowGuard(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "development")
+	t.Setenv("WEBHOOK_TRANSPORT", "http")
+	t.Setenv("RUN_RECONCILIATION_TOKEN", "mock-only")
+	t.Setenv("RUN_RECONCILIATION_MIN_AGE_MINUTES", "60")
+	const maxSafe = int64((1<<63 - 1) / (2 * time.Minute))
+	t.Setenv("RUN_RECONCILIATION_INTERVAL_MINUTES", strconv.FormatInt(maxSafe+1, 10))
+	t.Setenv("EXTERNAL_CHECK_RECONCILIATION_ENABLED", "false")
+	if _, err := NewConfig(); err != nil {
+		t.Fatalf("native-only previously valid config rejected: %v", err)
+	}
+	t.Setenv("EXTERNAL_CHECK_RECONCILIATION_ENABLED", "true")
+	if _, err := NewConfig(); err == nil {
+		t.Fatal("overflowing external freshness accepted")
+	}
+	t.Setenv("RUN_RECONCILIATION_INTERVAL_MINUTES", strconv.FormatInt(maxSafe, 10))
+	cfg, err := NewConfig()
+	if err != nil || cfg.GetExternalCheckVerificationFreshness() <= 0 {
+		t.Fatalf("safe boundary rejected: %v", err)
+	}
 }

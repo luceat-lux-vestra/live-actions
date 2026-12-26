@@ -5,6 +5,7 @@ import (
 	"embed"
 	"errors"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"github.com/gateixeira/live-actions/internal/middleware"
 	"github.com/gateixeira/live-actions/internal/services"
 	"github.com/gateixeira/live-actions/internal/services/ghws"
+	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
 	pkgmetrics "github.com/gateixeira/live-actions/pkg/metrics"
 	"github.com/gin-gonic/gin"
@@ -29,9 +31,19 @@ import (
 // dependency on the handlers package.
 type ingestAdapter struct{ h *handlers.WebhookHandler }
 
-func (a ingestAdapter) Ingest(eventType, deliveryID string, body []byte) ghws.IngestResult {
-	r := a.h.Ingest(eventType, deliveryID, body)
-	return ghws.IngestResult{Status: r.Status, Message: r.Message}
+func (a ingestAdapter) Ingest(ctx context.Context, eventType, deliveryID string, body []byte) ghws.IngestResult {
+	r := a.h.Ingest(ctx, eventType, deliveryID, body)
+	return ghws.IngestResult{Status: r.Status, Message: r.Message, QueueFull: r.QueueFull}
+}
+
+// reconciliationNotifier is invoked only after a repaired run/job has committed.
+// It signals the same coalesced current-count refresh used by webhook writes;
+// it does not sample or append history itself.
+func reconciliationNotifier(refreshCounts func(), notify func(models.WorkflowUpdateEvent)) func(models.WorkflowUpdateEvent) {
+	return func(update models.WorkflowUpdateEvent) {
+		refreshCounts()
+		notify(update)
+	}
 }
 
 // SetupAndRun configures the router and starts the server
@@ -47,6 +59,24 @@ func SetupAndRun(staticFS embed.FS) {
 
 	if cfg.IsProduction() {
 		gin.SetMode(gin.ReleaseMode)
+	}
+
+	classifier, err := models.LoadReviewClassifier(cfg.Vars.ReviewActivityRulesFile)
+	if err != nil {
+		logger.Logger.Fatal("Invalid review activity rules", zap.Error(err))
+	}
+
+	// Reserve an explicitly configured listener before opening/migrating the
+	// database. A bind failure must not migrate data, retry on another address,
+	// or fall back to the historical wildcard. Reuse the same socket to avoid
+	// a check-then-bind race. Unset BIND_ADDRESS keeps the previous lifecycle.
+	var listener net.Listener
+	if cfg.Vars.BindAddress != "" {
+		listener, err = net.Listen("tcp", cfg.GetListenAddress())
+		if err != nil {
+			logger.Logger.Fatal("Failed to bind explicit listen address", zap.Error(err))
+		}
+		defer func() { _ = listener.Close() }()
 	}
 
 	// Ensure data directory exists for SQLite
@@ -73,17 +103,49 @@ func SetupAndRun(staticFS embed.FS) {
 	}()
 
 	db := database.NewDBWrapper(writeDB, readDB)
+	defer db.StopExternalQueries()
 
 	ctx := context.Background()
 
 	cleanupService := services.NewCleanupService(cfg, db, ctx)
-	metricsService := services.NewMetricsUpdateService(db, 2*time.Second, ctx)
+	metricsService := services.NewMetricsUpdateService(db, 2*time.Second, ctx, handlers.SendMetricsUpdate)
 
 	handlers.InitSSEHandler()
 	sseHandler := handlers.GetSSEHandler()
-	webhookHandler := handlers.NewWebhookHandler(cfg, db)
+	requestCountRefresh := func() {
+		// Without a connected viewer the periodic sample is sufficient.
+		if sseHandler.SubscriberCount() > 0 {
+			metricsService.RequestCountRefresh()
+		}
+	}
+	webhookHandler := handlers.NewWebhookHandlerWithCountRefresh(cfg, db, classifier, requestCountRefresh)
 	apiHandler := handlers.NewAPIHandler(cfg, db)
 	metricsHandler := handlers.NewMetricsHandler()
+
+	reconcileCtx, stopReconcile := context.WithCancel(ctx)
+	defer stopReconcile()
+	var reconcileWG sync.WaitGroup
+	if cfg.Vars.RunReconciliationToken != "" {
+		reconciler, err := services.NewRunReconciler(
+			db, cfg.Vars.GitHubHost, cfg.Vars.RunReconciliationToken,
+			time.Duration(cfg.Vars.RunReconciliationIntervalMinutes)*time.Minute,
+			time.Duration(cfg.Vars.RunReconciliationMinAgeMinutes)*time.Minute,
+			reconciliationNotifier(requestCountRefresh, handlers.SendWorkflowUpdate),
+		)
+		if err != nil {
+			logger.Logger.Fatal("Invalid workflow run reconciliation configuration", zap.Error(err))
+		}
+		if cfg.Vars.ExternalCheckReconciliationEnabled {
+			if err := reconciler.EnableExternalCheckVerification(db, handlers.SendExternalChecksUpdate); err != nil {
+				logger.Logger.Fatal("Invalid external check verification configuration", zap.Error(err))
+			}
+		}
+		reconcileWG.Add(1)
+		go func() {
+			defer reconcileWG.Done()
+			reconciler.Run(reconcileCtx)
+		}()
+	}
 
 	// Register dynamic Prometheus collectors now that pools and services exist.
 	pmReg := pkgmetrics.GetRegistry()
@@ -94,6 +156,26 @@ func SetupAndRun(staticFS embed.FS) {
 		pmReg.RegisterIngestQueueDepth(func() float64 {
 			return float64(os.IngestQueueLen())
 		})
+	}
+	if err := pmReg.RegisterWebhookAdmissionUsage(func(ctx context.Context) (pkgmetrics.WebhookAdmissionSample, error) {
+		diagnostic, err := db.WebhookAdmissionDiagnostics(ctx)
+		if err != nil {
+			return pkgmetrics.WebhookAdmissionSample{}, err
+		}
+		usage := diagnostic.Usage
+		sample := pkgmetrics.WebhookAdmissionSample{
+			PendingRows: usage.PendingRows, PendingPayloadBytes: usage.PendingPayloadBytes,
+			FailedRows: usage.FailedRows, FailedPayloadBytes: usage.FailedPayloadBytes,
+			ManagedFailedPayloadBytes:     usage.ManagedFailedPayloadBytes,
+			LegacyFailedPayloadBytes:      usage.LegacyFailedPayloadBytes(),
+			ManagedFailedPayloadByteLimit: usage.ManagedFailedPayloadByteLimit,
+		}
+		for _, f := range diagnostic.Failures {
+			sample.Failures = append(sample.Failures, pkgmetrics.WebhookFailureSample{Reason: f.Reason, Disposition: f.Disposition, Rows: f.Rows})
+		}
+		return sample, nil
+	}); err != nil {
+		logger.Logger.Fatal("Failed to register durable webhook admission metrics", zap.Error(err))
 	}
 	pmReg.RegisterSSESubscribers(func() float64 {
 		return float64(sseHandler.SubscriberCount())
@@ -119,16 +201,38 @@ func SetupAndRun(staticFS embed.FS) {
 	r.StaticFS("/static", http.FS(distFS))
 	r.StaticFS("/assets", http.FS(assetsFS))
 
+	// Create HTTP server
+	srv := &http.Server{
+		Addr:         cfg.GetListenAddress(),
+		Handler:      r,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	}
+
+	// Setup graceful shutdown
+	gracefulShutdown := NewGracefulShutdown(srv, 30*time.Second, webhookHandler.CloseAdmission)
+
 	// Routes
 	r.POST("/webhook", handlers.ValidateGitHubWebhook(cfg), webhookHandler.Handle())
 	r.GET("/api/csrf", apiHandler.GetCSRFToken())
 	r.GET("/api/workflow-runs", handlers.ValidateOrigin(), apiHandler.GetWorkflowRuns())
+	r.GET("/api/external-checks", handlers.ValidateOrigin(), apiHandler.ListCheckRunStates())
+	r.GET("/api/review-activity/summary", handlers.ValidateOrigin(), apiHandler.GetReviewActivitySummary())
+	r.GET("/api/commit-statuses/summary", handlers.ValidateOrigin(), apiHandler.GetCommitStatusSummary())
+	r.GET("/api/review-activity", handlers.ValidateOrigin(), apiHandler.ListReviewActivity())
+	r.GET("/api/commit-statuses", handlers.ValidateOrigin(), apiHandler.ListCommitStatusStates())
+	r.GET("/api/external-checks/summary", handlers.ValidateOrigin(), apiHandler.GetExternalCheckSummary())
+	r.GET("/api/external-checks/history", handlers.ValidateOrigin(), apiHandler.GetExternalCheckHistory())
+	r.GET("/api/external-checks/options", handlers.ValidateOrigin(), apiHandler.GetCheckRunOptions())
+	r.GET("/api/external-checks/:repository_id/:check_run_id", handlers.ValidateOrigin(), apiHandler.GetCheckRunState())
+	r.GET("/api/external-checks/:repository_id/:check_run_id/verification", handlers.ValidateOrigin(), apiHandler.GetExternalCheckVerification())
 	r.GET("/api/workflow-jobs/:run_id", handlers.ValidateOrigin(), apiHandler.GetWorkflowJobsByRunID())
 	r.GET("/api/metrics/query_range", handlers.ValidateOrigin(), apiHandler.GetCurrentMetrics())
 	r.GET("/api/analytics/failures", handlers.ValidateOrigin(), apiHandler.GetFailureAnalytics())
 	r.GET("/api/analytics/labels", handlers.ValidateOrigin(), apiHandler.GetLabelDemand())
 	r.GET("/api/repositories", handlers.ValidateOrigin(), apiHandler.GetRepositories())
-	r.GET("/events", handlers.ValidateSSEOrigin(), sseHandler.HandleSSE())
+	r.GET("/events", handlers.ValidateSSEOrigin(), sseHandler.HandleSSEUntil(gracefulShutdown.ShutdownStarted(), metricsService.RequestCountRefresh))
 	r.GET("/metrics", metricsHandler.Metrics())
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
@@ -142,21 +246,9 @@ func SetupAndRun(staticFS embed.FS) {
 	}
 	r.NoRoute(spaFallbackHandler(indexHTML))
 
-	// Create HTTP server
-	srv := &http.Server{
-		Addr:         ":" + cfg.Vars.Port,
-		Handler:      r,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  60 * time.Second,
-	}
-
-	// Setup graceful shutdown
-	gracefulShutdown := NewGracefulShutdown(srv, 30*time.Second)
-
 	go cleanupService.Start()
 	go metricsService.Start()
-	go gracefulShutdown.Start()
+	gracefulShutdown.Start()
 
 	// Optional: open a WebSocket relay subscription so deliveries can flow
 	// without a publicly reachable HTTP endpoint.
@@ -201,8 +293,13 @@ func SetupAndRun(staticFS embed.FS) {
 		close(wsDone)
 	}
 
+	listenAddress := srv.Addr
+	if listener != nil {
+		listenAddress = listener.Addr().String()
+	}
 	logger.Logger.Info("Starting server",
 		zap.String("port", cfg.Vars.Port),
+		zap.String("listen_address", listenAddress),
 		zap.String("environment", cfg.Vars.Environment),
 		zap.Bool("tls_enabled", cfg.Vars.TLSEnabled),
 		zap.Int("data_retention_days", cfg.Vars.DataRetentionDays),
@@ -211,7 +308,12 @@ func SetupAndRun(staticFS embed.FS) {
 	)
 
 	// Start server
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if listener != nil {
+		err = srv.Serve(listener)
+	} else {
+		err = srv.ListenAndServe()
+	}
+	if err != nil && err != http.ErrServerClosed {
 		logger.Logger.Error("Failed to start server", zap.Error(err))
 		os.Exit(1)
 	}
@@ -224,6 +326,8 @@ func SetupAndRun(staticFS embed.FS) {
 		wsCancel()
 		<-wsDone
 	}
+	stopReconcile()
+	reconcileWG.Wait()
 	webhookHandler.Shutdown()
 	cleanupService.Stop()
 	metricsService.Stop()

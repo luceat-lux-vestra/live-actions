@@ -248,7 +248,7 @@ func (h *APIHandler) GetCurrentMetrics() gin.HandlerFunc {
 
 		since := periodToDuration(period)
 
-		summary, err := h.db.GetMetricsSummary(c.Request.Context(), since)
+		summary, counts, err := h.db.GetMetricsSummary(c.Request.Context(), since)
 		if err != nil {
 			logger.Logger.Error("Failed to get metrics summary", zap.Error(err))
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve metrics"})
@@ -271,7 +271,9 @@ func (h *APIHandler) GetCurrentMetrics() gin.HandlerFunc {
 		}
 
 		response := &models.MetricsResponse{
-			CurrentMetrics: summary,
+			JobCountsEpoch:    counts.Epoch,
+			JobCountsRevision: counts.Revision,
+			CurrentMetrics:    summary,
 		}
 		response.TimeSeries.RunningJobs = models.TimeSeriesData{
 			Status: "success",
@@ -294,6 +296,7 @@ func (h *APIHandler) GetCurrentMetrics() gin.HandlerFunc {
 			},
 		}
 
+		c.Header("Cache-Control", "no-store")
 		c.JSON(http.StatusOK, response)
 	}
 }

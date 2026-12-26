@@ -1,0 +1,437 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { ExternalChecks } from './ExternalChecks'
+import type { CheckRunState } from '../api/types'
+
+const { getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary, getExternalCheckVerification } = vi.hoisted(() => ({
+  getCheckRunOptions: vi.fn(),
+  getCheckRunStates: vi.fn(),
+  getCommitStatusStates: vi.fn(),
+  getExternalCheckSummary: vi.fn(),
+  getExternalCheckVerification: vi.fn(),
+}))
+vi.mock('./ExternalEvidenceOverview', () => ({ CommitStatusOverview: () => null }))
+vi.mock('./ExternalActivityChart', () => ({ ExternalActivityChart: () => null }))
+vi.mock('../api/client', () => ({ getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary, getExternalCheckVerification }))
+
+const state: CheckRunState = {
+  first_observation_id: 1, observation_revision: 3,
+  last_received_at: '2026-12-11T12:01:00Z',
+  ordering_uncertain: true,
+  observation: { id: 2, event: {
+    repository: { id: 12, full_name: 'owner/repo' },
+    check_run: {
+      id: 41, name: 'Quality Gate', head_sha: '0123456789', status: 'completed',
+      conclusion: 'neutral', details_url: 'javascript:alert(1)', html_url: '',
+      started_at: null, completed_at: null, app: { id: 88, name: 'Arbitrary App', slug: 'arbitrary' },
+      pull_requests: [],
+    },
+  } },
+}
+
+describe('ExternalChecks', () => {
+  beforeEach(() => {
+    getExternalCheckSummary.mockResolvedValue({ running: 3, pending: 2, stale: 1, unknown: 0, completed: 120, active: [] })
+    getCheckRunOptions.mockResolvedValue({
+      repositories: [{ id: 12, label: 'owner/repo' }],
+      providers: [{ id: 88, label: 'Arbitrary App' }],
+      truncated: false,
+    })
+    getCheckRunStates.mockResolvedValue({ checks: [state], next_before_id: 1 })
+    getCommitStatusStates.mockResolvedValue({ statuses: [{
+      first_observation_id: 4, last_received_at: '2026-12-11T12:01:00Z',
+      event: { id: 44, repository: { id: 12, full_name: 'owner/repo' }, sha: '0123456789',
+        context: 'custom/quality', state: 'success', description: 'Passed', target_url: 'javascript:alert(1)',
+        created_at: '2026-12-11T12:00:00Z', updated_at: null, sender: { id: 77, login: 'service-bot' } },
+    }], next_before_id: 0 })
+  })
+  afterEach(() => {
+    cleanup()
+    vi.resetAllMocks()
+  })
+
+
+  it('shows a separate reconciled current partition without changing observed history', async () => {
+    getExternalCheckSummary.mockResolvedValue({
+      running: 7, pending: 5, stale: 8, unknown: 0, completed: 5563, active: [],
+      current: { running: 1, pending: 0, api_completed: 10, obsolete: 9, last_confirmed_terminal: 2, last_confirmed_obsolete: 3, unverified: 1, freshness_seconds: 1800, as_of: new Date().toISOString() },
+    })
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    const current = screen.getByRole('region', { name: 'Verified current PR checks' })
+    await within(current).findByText('API running')
+    expect(within(current).getByText(/partial counts, limited to ten HTTP dispatches per sweep/)).toBeInTheDocument()
+    expect(within(current).getByText('10')).toBeInTheDocument()
+    expect(within(current).getByText('9')).toBeInTheDocument()
+    const history = screen.getByRole('region', { name: 'Check overview' })
+    expect(within(history).getByText('7')).toBeInTheDocument()
+    expect(within(history).getByText('5563')).toBeInTheDocument()
+    expect(getExternalCheckVerification).not.toHaveBeenCalled()
+  })
+
+  it('preserves the full Unicode code-point limit in both native state filters', async () => {
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await screen.findByText('Quality Gate')
+    const value = '😀'.repeat(128)
+    const status = screen.getByLabelText('Native status')
+    expect(status).toHaveAttribute('maxLength', '256')
+    const overLimit = '界'.repeat(64) + 'X' + '尾'.repeat(64)
+    fireEvent.change(status, { target: { value: overLimit } })
+    expect(status).toHaveValue(overLimit)
+    expect(status).toHaveAttribute('aria-invalid', 'true')
+    expect(screen.getByRole('button', { name: 'Apply status' })).toBeDisabled()
+    fireEvent.change(status, { target: { value } })
+    expect(status).toHaveValue(value)
+    fireEvent.click(screen.getByRole('button', { name: 'Apply status' }))
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(expect.objectContaining({ status: value }), expect.any(AbortSignal)))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    await screen.findByText('custom/quality')
+    const state = screen.getByLabelText('Native state')
+    expect(state).toHaveAttribute('maxLength', '256')
+    fireEvent.change(state, { target: { value: overLimit } })
+    expect(state).toHaveValue(overLimit)
+    expect(screen.getByRole('button', { name: 'Apply filters' })).toBeDisabled()
+    fireEvent.change(state, { target: { value } })
+    expect(state).toHaveValue(value)
+    const context = screen.getByLabelText('Context')
+    const longContext = '界'.repeat(256) + 'X' + '尾'.repeat(256)
+    fireEvent.change(context, { target: { value: longContext } })
+    expect(context).toHaveValue(longContext)
+    expect(screen.getByRole('button', { name: 'Apply filters' })).toBeDisabled()
+    fireEvent.change(context, { target: { value: '😀'.repeat(512) } })
+    expect(screen.getByRole('button', { name: 'Apply filters' })).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }))
+    await waitFor(() => expect(getCommitStatusStates).toHaveBeenLastCalledWith(expect.objectContaining({ state: value }), expect.any(AbortSignal)))
+  })
+
+  it('does not refresh check data when another evidence stream changes', async () => {
+    const { rerender } = render(<ExternalChecks ready connected refreshSignal={0} statusRefreshSignal={0} reviewRefreshSignal={0} />)
+    expect(await screen.findByText('Quality Gate')).toBeInTheDocument()
+    rerender(<ExternalChecks ready connected refreshSignal={0} statusRefreshSignal={1} reviewRefreshSignal={1} />)
+    expect(getCheckRunStates).toHaveBeenCalledTimes(1)
+    expect(getExternalCheckSummary).toHaveBeenCalledTimes(1)
+    rerender(<ExternalChecks ready connected refreshSignal={1} statusRefreshSignal={1} reviewRefreshSignal={1} />)
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(getExternalCheckSummary).toHaveBeenCalledTimes(2))
+    fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    expect(await screen.findByText('custom/quality')).toBeInTheDocument()
+    rerender(<ExternalChecks ready connected refreshSignal={2} statusRefreshSignal={1} reviewRefreshSignal={2} />)
+    expect(getCommitStatusStates).toHaveBeenCalledTimes(1)
+    rerender(<ExternalChecks ready connected refreshSignal={2} statusRefreshSignal={2} reviewRefreshSignal={2} />)
+    await waitFor(() => expect(getCommitStatusStates).toHaveBeenCalledTimes(2))
+  })
+
+  it('shows summary counts for the full scope and keeps them independent of pagination', async () => {
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    expect(await screen.findByText('120')).toBeInTheDocument()
+    await screen.findByRole('option', { name: 'Arbitrary App (88)' })
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(expect.objectContaining({ beforeId: '1' }), expect.any(AbortSignal)))
+    expect(getExternalCheckSummary).toHaveBeenCalledTimes(1)
+    fireEvent.change(screen.getByLabelText('Native status'), { target: { value: 'completed' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Apply status' }))
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'completed', beforeId: '0' }), expect.any(AbortSignal)))
+    expect(getExternalCheckSummary).toHaveBeenCalledTimes(1)
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: '88' } })
+    await waitFor(() => expect(getExternalCheckSummary).toHaveBeenLastCalledWith('0', '88', false, expect.any(AbortSignal)))
+  })
+
+  it('shows a nonterminal preview independently of the recent history page', async () => {
+    getExternalCheckSummary.mockResolvedValueOnce({
+      running: 1, pending: 0, stale: 0, unknown: 0, completed: 100,
+      active: [{ repository_id: 12, check_run_id: 91, repository: 'owner/repo', name: 'External CI build',
+        provider: 'Custom App', native_status: 'in_progress', category: 'running',
+        started_at: '2026-12-11T12:00:00Z', observed_at: '2026-12-11T12:01:00Z', last_received_at: '2026-12-11T12:01:00Z', observation_id: 1, observation_revision: 2 }],
+    })
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    expect(await screen.findByText('External CI build')).toBeInTheDocument()
+    expect(await screen.findByText('Quality Gate')).toBeInTheDocument()
+  })
+
+  it('inspects one verified snapshot without changing the observed stale and history counts', async () => {
+    const active = {
+      repository_id: 12, check_run_id: 91, repository: 'owner/repo', name: 'Stale review',
+      provider: 'Custom App', native_status: 'queued', category: 'stale',
+      started_at: null, observed_at: '2026-12-11T12:01:00Z', last_received_at: '2026-12-11T12:01:00Z', observation_id: 1, observation_revision: 2,
+    }
+    getExternalCheckSummary.mockResolvedValue({
+      running: 0, pending: 0, stale: 2, unknown: 0, completed: 120,
+      active: [active, { ...active, check_run_id: 92, name: 'Other review', observation_id: 3, observation_revision: 4 }],
+    })
+    getExternalCheckVerification.mockImplementation((_repositoryId, checkRunId) => Promise.resolve({
+      enabled: true, recheck_due_at: new Date(Date.now() + 3600_000).toISOString(),
+      verification: {
+        repository_id: 12, check_run_id: checkRunId, app_id: 88, head_sha: "0123456789012345678901234567890123456789", observation_id: checkRunId === 91 ? 1 : 3, observation_revision: checkRunId === 91 ? 2 : 4,
+        last_received_at: active.last_received_at, verified_at: new Date().toISOString(), status: 'completed',
+        conclusion: checkRunId === 91 ? 'failure' : 'success',
+      },
+    }))
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    expect(await screen.findByText('Stale review')).toBeInTheDocument()
+    expect(getExternalCheckVerification).not.toHaveBeenCalled()
+    const overview = screen.getByRole('region', { name: 'Check overview' })
+    const observedPreview = screen.getByRole('region', { name: 'Nonterminal check preview' })
+    fireEvent.click(within(observedPreview).getByRole('button', { name: 'Inspect API snapshot for Stale review' }))
+    const first = screen.getByRole('region', { name: 'GitHub API snapshot for Stale review' })
+    expect(await within(first).findByText('failure')).toBeInTheDocument()
+    expect(within(overview).getByText('120')).toBeInTheDocument()
+    expect(within(overview).getByText('2')).toBeInTheDocument()
+    expect(within(observedPreview).getAllByText('stale')).toHaveLength(2)
+    expect(within(observedPreview).getAllByText('queued')).toHaveLength(2)
+    expect(getExternalCheckVerification).toHaveBeenCalledTimes(1)
+    fireEvent.click(within(observedPreview).getByRole('button', { name: 'Inspect API snapshot for Other review' }))
+    expect(await within(screen.getByRole('region', { name: 'GitHub API snapshot for Other review' })).findByText('success')).toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'GitHub API snapshot for Stale review' })).not.toBeInTheDocument()
+    expect(getExternalCheckVerification).toHaveBeenCalledTimes(2)
+  })
+
+  it('rejects an API snapshot for a later same-millisecond preview revision until the new row is displayed', async () => {
+    const active = {
+      repository_id: 12, check_run_id: 91, repository: 'owner/repo', name: 'Revision-sensitive review',
+      provider: 'Custom App', native_status: 'queued', category: 'stale',
+      started_at: null, observed_at: '2026-12-11T12:01:00Z', last_received_at: '2026-12-11T12:01:00Z',
+      observation_id: 11, observation_revision: 12,
+    }
+    const overview = { running: 0, pending: 0, stale: 1, unknown: 0, completed: 120 }
+    getExternalCheckSummary.mockResolvedValueOnce({ ...overview, active: [active] })
+      .mockResolvedValue({ ...overview, active: [{ ...active, observation_revision: 13 }] })
+    getExternalCheckVerification.mockResolvedValue({
+      enabled: true, recheck_due_at: new Date(Date.now() + 3600_000).toISOString(),
+      verification: {
+        repository_id: 12, check_run_id: 91, app_id: 88, head_sha: '0123456789012345678901234567890123456789',
+        observation_id: 11, observation_revision: 13, last_received_at: active.last_received_at,
+        verified_at: new Date().toISOString(), status: 'completed', conclusion: 'failure',
+      },
+    })
+    const { rerender } = render(<ExternalChecks ready refreshSignal={0} connected />)
+    expect(await screen.findByText(active.name)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect API snapshot for Revision-sensitive review' }))
+    expect(await screen.findByText('No matching verification for the displayed observation.')).toBeInTheDocument()
+    expect(screen.queryByText('failure')).not.toBeInTheDocument()
+    rerender(<ExternalChecks ready refreshSignal={1} connected />)
+    await waitFor(() => expect(within(screen.getByRole('region', { name: 'GitHub API snapshot for Revision-sensitive review' })).getByText('failure')).toBeInTheDocument())
+    const counts = screen.getByRole('region', { name: 'Check overview' })
+    expect(within(counts).getByText('120')).toBeInTheDocument()
+    expect(within(counts).getByText('1')).toBeInTheDocument()
+  })
+
+  it('distinguishes an unavailable overview from zero evidence and recovers on retry', async () => {
+    getExternalCheckSummary.mockRejectedValueOnce(new Error('summary unavailable'))
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    const overview = screen.getByRole('region', { name: 'Check overview' })
+    expect(await within(overview).findByText(/Counts unavailable/)).toBeInTheDocument()
+    expect(within(overview).getAllByText('—')).toHaveLength(5)
+    expect(within(overview).queryByText('No retained check evidence in this scope.')).not.toBeInTheDocument()
+    expect(await screen.findByText('Quality Gate')).toBeInTheDocument()
+    getExternalCheckSummary.mockResolvedValueOnce({ running: 0, pending: 0, stale: 0, unknown: 0, completed: 0, active: [] })
+    fireEvent.click(within(overview).getByRole('button', { name: 'Retry overview' }))
+    expect(await within(overview).findByText('No retained check evidence in this scope.')).toBeInTheDocument()
+    expect(within(overview).getAllByText('0')).toHaveLength(5)
+  })
+
+  it('retains same-scope counts after refresh failure but not after scope change', async () => {
+    const { rerender } = render(<ExternalChecks ready refreshSignal={0} connected />)
+    const overview = screen.getByRole('region', { name: 'Check overview' })
+    expect(await within(overview).findByText('120')).toBeInTheDocument()
+    getExternalCheckSummary.mockRejectedValueOnce(new Error('refresh unavailable'))
+    rerender(<ExternalChecks ready refreshSignal={1} connected />)
+    expect(await within(overview).findByText(/Showing the last successful result/)).toBeInTheDocument()
+    expect(within(overview).getByText('120')).toBeInTheDocument()
+    getExternalCheckSummary.mockRejectedValueOnce(new Error('new scope unavailable'))
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: '88' } })
+    expect(await within(overview).findByText(/Counts unavailable/)).toBeInTheDocument()
+    expect(within(overview).queryByText('120')).not.toBeInTheDocument()
+    expect(within(overview).getAllByText('—')).toHaveLength(5)
+  })
+
+  it.each(['checks', 'statuses'] as const)('keeps Previous available after a failed next page in %s', async (source) => {
+    const api = source === 'checks' ? getCheckRunStates : getCommitStatusStates
+    if (source === 'statuses') {
+      const response = await getCommitStatusStates()
+      getCommitStatusStates.mockClear()
+      getCommitStatusStates.mockResolvedValue({ ...response, next_before_id: 4 })
+    }
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    if (source === 'statuses') fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled())
+    api.mockRejectedValueOnce(new Error('page unavailable'))
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    expect(await screen.findByRole('alert')).toBeInTheDocument()
+    expect(screen.getByText('Page 2')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Previous' }))
+    await waitFor(() => expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ beforeId: '0' }), expect.any(AbortSignal)))
+    expect(await screen.findByText(source === 'checks' ? 'Quality Gate' : 'custom/quality')).toBeInTheDocument()
+  })
+
+  it.each(['checks', 'statuses'] as const)('retains same-page %s rows after a refresh error', async (source) => {
+    const api = source === 'checks' ? getCheckRunStates : getCommitStatusStates
+    const { rerender } = render(<ExternalChecks ready refreshSignal={0} connected />)
+    if (source === 'statuses') fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    const row = source === 'checks' ? 'Quality Gate' : 'custom/quality'
+    expect(await screen.findByText(row)).toBeInTheDocument()
+    api.mockRejectedValueOnce(new Error('refresh failed'))
+    rerender(<ExternalChecks ready refreshSignal={1} connected />)
+    expect(await screen.findByText(/Showing last successful result/)).toBeInTheDocument()
+    expect(screen.getByText(row)).toBeInTheDocument()
+  })
+
+  it('renders native values and uncertainty without unsafe links', async () => {
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    expect(await screen.findByText('Quality Gate')).toBeInTheDocument()
+    expect(screen.getByRole('group', { name: 'Activity source' })).toBeInTheDocument()
+    expect(screen.getByText('neutral')).toBeInTheDocument()
+    expect(screen.getByText('Ordering uncertain')).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Quality Gate' })).not.toBeInTheDocument()
+  })
+
+  it('shows legacy statuses without identifying the sender as an app', async () => {
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await screen.findByText('Quality Gate')
+    fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    expect(await screen.findByText('custom/quality')).toBeInTheDocument()
+    expect(screen.getByText('service-bot')).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'custom/quality' })).not.toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Context'), { target: { value: 'custom/quality ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }))
+    await waitFor(() => expect(getCommitStatusStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ context: 'custom/quality ', beforeId: '0' }), expect.any(AbortSignal),
+    ))
+  })
+
+  it('uses stable provider identity and resets pagination on filter changes', async () => {
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await screen.findByText('Quality Gate')
+    await screen.findByRole('option', { name: 'Arbitrary App (88)' })
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ beforeId: '1' }), expect.any(AbortSignal),
+    ))
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: '88' } })
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ appId: '88', beforeId: '0' }), expect.any(AbortSignal),
+    ))
+  })
+
+  it.each(['checks', 'statuses'] as const)('queues same-filter refreshes in %s without aborting', async (source) => {
+    const api = source === 'checks' ? getCheckRunStates : getCommitStatusStates
+    let resolve!: (value: unknown) => void
+    const delayed = new Promise((res) => { resolve = res })
+    api.mockReturnValueOnce(delayed)
+    const { rerender } = render(<ExternalChecks ready refreshSignal={0} connected />)
+    if (source === 'statuses') fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    await waitFor(() => expect(api).toHaveBeenCalledTimes(1))
+    const signal = api.mock.calls[0][1] as AbortSignal
+    rerender(<ExternalChecks ready refreshSignal={1} connected />)
+    rerender(<ExternalChecks ready refreshSignal={2} connected />)
+    expect(signal.aborted).toBe(false)
+    expect(api).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      resolve(source === 'checks' ? { checks: [state], next_before_id: 0 } : { statuses: [], next_before_id: 0 })
+      await delayed
+    })
+    await waitFor(() => expect(api).toHaveBeenCalledTimes(2))
+    expect(signal.aborted).toBe(false)
+  })
+
+  it('cancels the previous query when a filter changes', async () => {
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await screen.findByText('Quality Gate')
+    await screen.findByRole('option', { name: 'Arbitrary App (88)' })
+    getCheckRunStates.mockReturnValueOnce(new Promise(() => {}))
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: '88' } })
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenCalledTimes(2))
+    const signal = getCheckRunStates.mock.calls[1][1] as AbortSignal
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: '0' } })
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenCalledTimes(3))
+    expect(signal.aborted).toBe(true)
+  })
+
+  it.each(['checks', 'statuses'] as const)('keeps %s data available during option discovery failures and recovery', async (source) => {
+    const { rerender } = render(<ExternalChecks ready={false} refreshSignal={0} connected />)
+    if (source === 'statuses') fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    getCheckRunOptions.mockRejectedValueOnce(new Error('discovery failed'))
+    rerender(<ExternalChecks ready refreshSignal={0} connected />)
+    const row = source === 'checks' ? 'Quality Gate' : 'custom/quality'
+    const warning = /Filter choices could not be refreshed/
+    expect(await screen.findByText(row)).toBeInTheDocument()
+    expect(await screen.findByText(warning)).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+    rerender(<ExternalChecks ready refreshSignal={1} connected />)
+    expect(await screen.findByRole('option', { name: 'owner/repo (12)' })).toBeInTheDocument()
+    expect(screen.queryByText(warning)).not.toBeInTheDocument()
+
+    getCheckRunOptions.mockRejectedValueOnce(new Error('background discovery failed'))
+    rerender(<ExternalChecks ready refreshSignal={2} connected />)
+    expect(await screen.findByText(warning)).toBeInTheDocument()
+    expect(screen.getByText(row)).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'owner/repo (12)' })).toBeInTheDocument()
+
+    rerender(<ExternalChecks ready refreshSignal={3} connected />)
+    await waitFor(() => expect(screen.queryByText(warning)).not.toBeInTheDocument())
+    expect(screen.getByText(row)).toBeInTheDocument()
+  })
+
+  it.each(['checks', 'statuses'] as const)('renders %s before slow filter discovery and waits for the batch before refreshing', async (source) => {
+    const api = source === 'checks' ? getCheckRunStates : getCommitStatusStates
+    const { rerender } = render(<ExternalChecks ready={false} refreshSignal={0} connected />)
+    if (source === 'statuses') fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    let resolveOptions!: (value: unknown) => void
+    const delayed = new Promise((resolve) => { resolveOptions = resolve })
+    getCheckRunOptions.mockReturnValueOnce(delayed)
+
+    rerender(<ExternalChecks ready refreshSignal={0} connected />)
+    expect(await screen.findByText(source === 'checks' ? 'Quality Gate' : 'custom/quality')).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'owner/repo (12)' })).not.toBeInTheDocument()
+
+    rerender(<ExternalChecks ready refreshSignal={1} connected />)
+    rerender(<ExternalChecks ready refreshSignal={2} connected />)
+    expect(api).toHaveBeenCalledTimes(1)
+    expect(getCheckRunOptions).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      resolveOptions({ repositories: [{ id: 12, label: 'owner/repo' }], providers: [], truncated: false })
+      await delayed
+    })
+    expect(await screen.findByRole('option', { name: 'owner/repo (12)' })).toBeInTheDocument()
+    await waitFor(() => expect(api).toHaveBeenCalledTimes(2))
+    expect(getCheckRunOptions).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['checks', 'statuses'] as const)('renders filter choices before slow %s observations', async (source) => {
+    const api = source === 'checks' ? getCheckRunStates : getCommitStatusStates
+    const { rerender } = render(<ExternalChecks ready={false} refreshSignal={0} connected />)
+    if (source === 'statuses') fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    let rejectData!: (reason: Error) => void
+    const delayed = new Promise((_resolve, reject) => { rejectData = reject })
+    api.mockReturnValueOnce(delayed)
+    rerender(<ExternalChecks ready refreshSignal={0} connected />)
+    expect(await screen.findByRole('option', { name: 'owner/repo (12)' })).toBeInTheDocument()
+    expect(screen.getByText(source === 'checks' ? 'Loading checks…' : 'Loading commit statuses…')).toBeInTheDocument()
+
+    await act(async () => {
+      rejectData(new Error('observations failed'))
+      await delayed.catch(() => undefined)
+    })
+    expect(await screen.findByRole('alert')).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'owner/repo (12)' })).toBeInTheDocument()
+  })
+
+  it('ignores late discovery results from a cancelled filter generation', async () => {
+    let resolveOptions!: (value: unknown) => void
+    const delayed = new Promise((resolve) => { resolveOptions = resolve })
+    getCheckRunOptions.mockReturnValueOnce(delayed)
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await screen.findByText('Quality Gate')
+    const signal = getCheckRunOptions.mock.calls[0][0] as AbortSignal
+    fireEvent.click(screen.getByLabelText('Include native Actions'))
+    expect(await screen.findByRole('option', { name: 'owner/repo (12)' })).toBeInTheDocument()
+    expect(signal.aborted).toBe(true)
+    await act(async () => {
+      resolveOptions({ repositories: [{ id: 999, label: 'obsolete/repo' }], providers: [], truncated: false })
+      await delayed
+    })
+    expect(screen.queryByRole('option', { name: 'obsolete/repo (999)' })).not.toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'owner/repo (12)' })).toBeInTheDocument()
+  })
+})

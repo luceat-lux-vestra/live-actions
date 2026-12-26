@@ -1,11 +1,14 @@
 package handlers
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -279,30 +282,77 @@ func TestSSEHandler_HandleSSE_EventForwarding(t *testing.T) {
 func TestSSEHandler_HandleSSE_KeepAlive(t *testing.T) {
 	setupSSETest()
 
-	handler := &SSEHandler{
-		subs: make(map[*sseSubscriber]struct{}),
+	handler := &SSEHandler{subs: make(map[*sseSubscriber]struct{})}
+	const serverWriteTimeout = 150 * time.Millisecond
+	const heartbeatInterval = 300 * time.Millisecond
+	router := gin.New()
+	router.GET("/events", ValidateSSEOrigin(), handler.handleSSE(heartbeatInterval, serverWriteTimeout, func() {
+		handler.sendCountSnapshot(models.MetricsUpdateEvent{RunningJobs: 1})
+	}))
+	router.GET("/api/deadline-control", func(c *gin.Context) {
+		_, _ = c.Writer.WriteString("started\n")
+		c.Writer.Flush()
+		time.Sleep(heartbeatInterval)
+		_, _ = c.Writer.WriteString("finished\n")
+	})
+
+	server := httptest.NewUnstartedServer(router)
+	server.Config.WriteTimeout = serverWriteTimeout
+	server.Start()
+	t.Cleanup(server.Close)
+	client := server.Client()
+	client.Timeout = 3 * time.Second
+
+	rejected, err := client.Get(server.URL + "/events")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusForbidden, rejected.StatusCode)
+	require.NoError(t, rejected.Body.Close())
+
+	readFrame := func(in *bufio.Scanner) string {
+		t.Helper()
+		var lines []string
+		for in.Scan() {
+			line := in.Text()
+			if line == "" {
+				return strings.Join(lines, "\n")
+			}
+			lines = append(lines, line)
+		}
+		require.NoError(t, in.Err())
+		t.Fatal("stream ended before the next SSE frame")
+		return ""
+	}
+	connect := func() (*http.Response, *bufio.Scanner) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, server.URL+"/events", nil)
+		require.NoError(t, err)
+		req.Header.Set("Origin", server.URL)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, "text/event-stream", resp.Header.Get("Content-Type"))
+		reader := bufio.NewScanner(resp.Body)
+		require.Contains(t, readFrame(reader), "connected")
+		require.Contains(t, readFrame(reader), "metrics_update")
+		return resp, reader
 	}
 
-	router := gin.New()
-	router.GET("/events", handler.HandleSSE())
+	first, reader := connect()
+	require.Contains(t, readFrame(reader), "event:ping")
+	require.Contains(t, readFrame(reader), "event:ping")
+	require.NoError(t, first.Body.Close())
+	require.Eventually(t, func() bool { return handler.SubscriberCount() == 0 }, time.Second, 10*time.Millisecond)
+	second, _ := connect()
+	require.NoError(t, second.Body.Close())
 
-	req, _ := http.NewRequest("GET", "/events", nil)
-	w := httptest.NewRecorder()
-
-	// Use a longer timeout to test keepalive (but shorter than 30s for testing)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	req = req.WithContext(ctx)
-
-	router.ServeHTTP(w, req)
-
-	body := w.Body.String()
-
-	// Should contain initial connection event at minimum
-	assert.Contains(t, body, "event:message", "Response should contain SSE events")
-
-	// Note: Testing the full 30-second keepalive would make tests too slow,
-	// but we can verify the structure is correct
+	control, err := client.Get(server.URL + "/api/deadline-control")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = control.Body.Close() })
+	require.Equal(t, http.StatusOK, control.StatusCode)
+	data, readErr := io.ReadAll(control.Body)
+	require.Error(t, readErr)
+	require.Equal(t, "started\n", string(data))
 }
 
 func TestSendMetricsUpdate(t *testing.T) {
@@ -319,16 +369,38 @@ func TestSendMetricsUpdate(t *testing.T) {
 		Timestamp:   time.Now().Format(time.RFC3339),
 	}
 
-	// Send metrics update (coalesced; flushed within ~defaultCoalesceInterval)
+	// Absolute count snapshots bypass the invalidation coalescer.
 	SendMetricsUpdate(testUpdate)
 
 	select {
-	case event := <-sub.ch:
+	case event := <-sub.counts:
 		assert.Equal(t, "metrics_update", event.Type)
 		assert.Equal(t, testUpdate, event.Data)
-	case <-time.After(1 * time.Second):
-		t.Fatal("Metrics update event was not received")
+	default:
+		t.Fatal("Metrics update was not published immediately")
 	}
+}
+
+func TestCountSnapshotsReplaceSlowSubscriberPendingCounts(t *testing.T) {
+	setupSSETest()
+	InitSSEHandler()
+	slow := sseHandler.subscribe()
+	defer sseHandler.unsubscribe(slow)
+	fast := sseHandler.subscribe()
+	defer sseHandler.unsubscribe(fast)
+
+	for i := 0; i < subscriberBufferSize; i++ {
+		sseHandler.SendEvent("workflow_update", i)
+	}
+	for i := int64(1); i <= int64(subscriberBufferSize*2); i++ {
+		update := models.MetricsUpdateEvent{RunningJobs: int(i), Epoch: "server", Revision: i}
+		SendMetricsUpdate(update)
+		require.Equal(t, update, (<-fast.counts).Data)
+	}
+	require.Len(t, slow.ch, subscriberBufferSize)
+	require.Len(t, slow.counts, 1)
+	event := <-slow.counts
+	require.Equal(t, int64(subscriberBufferSize*2), event.Data.(models.MetricsUpdateEvent).Revision)
 }
 
 func TestSendMetricsUpdate_NilHandler(t *testing.T) {
@@ -556,4 +628,70 @@ func TestSSEHandler_HandleSSE_JSONMarshalError(t *testing.T) {
 	body := w.Body.String()
 	assert.Contains(t, body, "connected", "Handler should still send initial connection event")
 	assert.NotContains(t, body, "bad_event", "Bad event should not appear in output")
+}
+
+// Close the lifecycle signal during initial header setup, after the handler
+// has registered the subscriber but before it tries to send the first frame.
+// This provides a deterministic interleaving without production test hooks.
+type drainingInitialHeaderWriter struct {
+	gin.ResponseWriter
+	onHeader func()
+}
+
+func (w *drainingInitialHeaderWriter) Header() http.Header {
+	header := w.ResponseWriter.Header()
+	if w.onHeader != nil {
+		callback := w.onHeader
+		w.onHeader = nil
+		callback()
+	}
+	return header
+}
+
+func TestSSEHandler_HandleSSEUntilInitialFrameDrainRace(t *testing.T) {
+	setupSSETest()
+	h := &SSEHandler{}
+	shutdownStarted := make(chan struct{})
+	router := gin.New()
+	var boundaryReached, refreshed bool
+	router.Use(func(c *gin.Context) {
+		c.Writer = &drainingInitialHeaderWriter{
+			ResponseWriter: c.Writer,
+			onHeader: func() {
+				require.Equal(t, 1, h.SubscriberCount(), "subscription is already registered")
+				boundaryReached = true
+				close(shutdownStarted)
+			},
+		}
+		c.Next()
+	})
+	router.GET("/events", h.HandleSSEUntil(shutdownStarted, func() { refreshed = true }))
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/events", nil))
+	require.True(t, boundaryReached)
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	require.Empty(t, recorder.Body.String())
+	require.NotEqual(t, "text/event-stream", recorder.Header().Get("Content-Type"))
+	require.NotEqual(t, "keep-alive", recorder.Header().Get("Connection"))
+	require.False(t, refreshed)
+	require.Zero(t, h.SubscriberCount())
+}
+
+func TestSSEHandler_HandleSSEUntilKeepsEstablishedResponse(t *testing.T) {
+	setupSSETest()
+	h := &SSEHandler{}
+	shutdownStarted := make(chan struct{})
+	router := gin.New()
+	router.GET("/events", h.HandleSSEUntil(shutdownStarted, func() {
+		// The initial frame has completed; a later drain ends the stream
+		// normally and must not rewrite its already-committed response.
+		close(shutdownStarted)
+	}))
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/events", nil))
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Equal(t, "text/event-stream", recorder.Header().Get("Content-Type"))
+	require.Contains(t, recorder.Body.String(), "SSE connection established")
+	require.Zero(t, h.SubscriberCount())
 }

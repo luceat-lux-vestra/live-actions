@@ -214,3 +214,199 @@ func TestJobStatusPriority_OrdersLifecycleMonotonically(t *testing.T) {
 	_, ok := models.JobStatusPriority(models.JobStatus("xxx"))
 	assert.False(t, ok)
 }
+
+func TestAddOrUpdateRunAttempts(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	run := newRun(1, models.JobStatusCompleted)
+	run.RunAttempt, run.UpdatedAt, run.Conclusion = 1, now, "failure"
+	changed, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+	run.RunAttempt, run.Status, run.Conclusion = 2, models.JobStatusInProgress, ""
+	run.UpdatedAt = now.Add(time.Minute)
+	changed, err = db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+	for _, attempt := range []int64{0, 1} {
+		late := run
+		late.RunAttempt, late.Status, late.Conclusion = attempt, models.JobStatusCompleted, "failure"
+		changed, err := db.AddOrUpdateRun(ctx, late, now)
+		require.NoError(t, err)
+		require.False(t, changed)
+	}
+	run.Status, run.Conclusion = models.JobStatusCompleted, "success"
+	changed, err = db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+	run.Status = models.JobStatusInProgress
+	changed, err = db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	require.False(t, changed)
+	runs, _, err := db.GetWorkflowRunsPaginated(ctx, 1, 10, "", "")
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.EqualValues(t, 2, runs[0].RunAttempt)
+	require.Equal(t, "success", runs[0].Conclusion)
+}
+
+func TestLegacyTerminalRunRequiresNewerRerunEvidence(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	run := newRun(1, models.JobStatusCompleted)
+	run.UpdatedAt, run.Conclusion = now, "failure"
+	_, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	run.RunAttempt, run.Status = 2, models.JobStatusInProgress
+	changed, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	require.False(t, changed)
+	run.UpdatedAt = now.Add(time.Minute)
+	changed, err = db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+}
+
+func TestWorkflowJobAttemptEvidence(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	run := newRun(10, models.JobStatusInProgress)
+	run.RunAttempt, run.UpdatedAt = 2, now
+	_, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	job := newJob(1, models.JobStatusCompleted)
+	job.RunID, job.RunAttempt, job.Conclusion = 10, 1, "failure"
+	_, err = db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	job.ID, job.RunAttempt, job.Status, job.Conclusion = 2, 2, models.JobStatusQueued, ""
+	_, err = db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	job.RunAttempt, job.Status = 0, models.JobStatusInProgress
+	_, err = db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	got, err := db.GetWorkflowJobByID(ctx, 2)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, got.RunAttempt)
+	job.RunAttempt, job.Status = 1, models.JobStatusCompleted
+	changed, err := db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	require.False(t, changed)
+	jobs, err := db.GetWorkflowJobsByRunID(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, jobs, 2)
+	require.EqualValues(t, 2, jobs[0].RunAttempt)
+	require.EqualValues(t, 1, jobs[1].RunAttempt)
+
+	job.ID, job.RunAttempt, job.Conclusion = 3, 0, "success"
+	_, err = db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	job.RunAttempt = 2
+	changed, err = db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+	got, err = db.GetWorkflowJobByID(ctx, 3)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, got.RunAttempt)
+}
+
+func TestLegacyTerminalRunEnrichesOnlyMatchingAttemptEvidence(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	run := newRun(1, models.JobStatusCompleted)
+	run.UpdatedAt, run.Conclusion = now, "failure"
+	_, err := db.AddOrUpdateRun(ctx, run, now)
+	require.NoError(t, err)
+	replay := run
+	replay.RunAttempt, replay.Conclusion = 1, "success"
+	changed, err := db.AddOrUpdateRun(ctx, replay, now)
+	require.NoError(t, err)
+	require.False(t, changed)
+	replay.Conclusion, replay.UpdatedAt = "failure", now.Add(time.Second)
+	changed, err = db.AddOrUpdateRun(ctx, replay, now)
+	require.NoError(t, err)
+	require.False(t, changed)
+	replay.UpdatedAt = now
+	changed, err = db.AddOrUpdateRun(ctx, replay, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+	runs, _, err := db.GetWorkflowRunsPaginated(ctx, 1, 10, "", "")
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.EqualValues(t, 1, runs[0].RunAttempt)
+	require.Equal(t, "failure", runs[0].Conclusion)
+}
+
+func TestQueuedFilterKeepsUnknownAndNewerAttemptEvidence(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for i, attempt := range []int64{0, 1, 2, 3} {
+		id := int64(i + 1)
+		run := newRun(id, models.JobStatusInProgress)
+		run.RunAttempt, run.UpdatedAt = 2, now
+		_, err := db.AddOrUpdateRun(ctx, run, now)
+		require.NoError(t, err)
+		job := newJob(id, models.JobStatusQueued)
+		job.RunID, job.RunAttempt = id, attempt
+		_, err = db.AddOrUpdateJob(ctx, job, now)
+		require.NoError(t, err)
+	}
+	runs, total, err := db.GetWorkflowRunsPaginated(ctx, 1, 10, "", "queued")
+	require.NoError(t, err)
+	require.Equal(t, 3, total)
+	require.Len(t, runs, 3)
+	for _, run := range runs {
+		require.NotEqualValues(t, 2, run.ID)
+	}
+}
+
+func TestLateJobAttemptEnrichesCompletedJobWithoutRegression(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	job := newJob(1, models.JobStatusCompleted)
+	job.RunID, job.Conclusion = 41, "success"
+	job.CompletedAt = now
+	_, err := db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	late := job
+	late.Status, late.Conclusion, late.RunAttempt = models.JobStatusQueued, "", 2
+	late.CompletedAt = time.Time{}
+	changed, err := db.AddOrUpdateJob(ctx, late, now.Add(time.Second))
+	require.NoError(t, err)
+	require.True(t, changed)
+	got, err := db.GetWorkflowJobByID(ctx, job.ID)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, got.RunAttempt)
+	require.Equal(t, models.JobStatusCompleted, got.Status)
+	require.Equal(t, "success", got.Conclusion)
+	require.False(t, got.CompletedAt.IsZero())
+}
+
+func TestStaleCleanupBeforeLateAttemptEnrichmentReturnsNoLifecycleWrite(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	job := newJob(1, models.JobStatusQueued)
+	job.RunID, job.CreatedAt = 41, now.Add(-2*time.Hour)
+	_, err := db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	marked, err := db.CleanupStaleJobs(ctx, time.Hour)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, marked)
+	job.Status, job.RunAttempt = models.JobStatusInProgress, 2
+	job.StartedAt = now
+	result, err := db.MutateWorkflowJob(ctx, job, now)
+	require.NoError(t, err)
+	require.True(t, result.Changed)
+	require.False(t, result.LifecycleWrite)
+	require.Equal(t, models.JobStatus("stale"), result.PreviousStatus)
+	got, err := db.GetWorkflowJobByID(ctx, job.ID)
+	require.NoError(t, err)
+	require.Equal(t, models.JobStatus("stale"), got.Status)
+	require.EqualValues(t, 2, got.RunAttempt)
+}

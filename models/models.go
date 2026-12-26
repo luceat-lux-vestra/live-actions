@@ -30,6 +30,7 @@ type WorkflowRunEvent struct {
 }
 
 type WorkflowJob struct {
+	RunAttempt  int64     `json:"run_attempt,omitempty"`
 	ID          int64     `json:"id" binding:"required"`
 	Name        string    `json:"name" binding:"required"`
 	Status      JobStatus `json:"status" binding:"required"`
@@ -43,6 +44,7 @@ type WorkflowJob struct {
 }
 
 type WorkflowRun struct {
+	RunAttempt     int64     `json:"run_attempt,omitempty"`
 	ID             int64     `json:"id" binding:"required"`
 	Name           string    `json:"name" binding:"required"`
 	Status         JobStatus `json:"status" binding:"required"`
@@ -63,7 +65,11 @@ type Repository struct {
 type MetricsUpdateEvent struct {
 	RunningJobs int    `json:"running_jobs"`
 	QueuedJobs  int    `json:"queued_jobs"`
+	RunningRuns int    `json:"running_runs"`
+	QueuedRuns  int    `json:"queued_runs"`
 	Timestamp   string `json:"timestamp"`
+	Epoch       string `json:"epoch,omitempty"`
+	Revision    int64  `json:"revision,omitempty"`
 }
 
 type WorkflowUpdateEvent struct {
@@ -91,13 +97,8 @@ type OrderedEvent struct {
 	ProcessedAt    *time.Time    `json:"processed_at,omitempty"`
 	OrderingKey    string        `json:"ordering_key"`
 	StatusPriority int           `json:"status_priority"`
-	// Persisted is true when this event was read back from the
-	// webhook_events spill table (cold path). On the happy path the event
-	// is processed straight off the in-memory ingest channel and never
-	// touches webhook_events, so Persisted stays false. The webhook
-	// processor uses this to decide whether to call MarkEventProcessed/
-	// MarkEventFailed; for non-persisted events that would write a row
-	// that doesn't exist.
+	// Persisted marks events read from the durable pending queue (including
+	// legacy spills); processing must finalize their matching row and receipt.
 	Persisted bool `json:"-"`
 }
 
@@ -109,8 +110,10 @@ type EventBuffer struct {
 }
 
 type MetricsResponse struct {
-	CurrentMetrics map[string]float64 `json:"current_metrics"`
-	TimeSeries     struct {
+	JobCountsEpoch    string             `json:"job_counts_epoch,omitempty"`
+	JobCountsRevision int64              `json:"job_counts_revision,omitempty"`
+	CurrentMetrics    map[string]float64 `json:"current_metrics"`
+	TimeSeries        struct {
 		RunningJobs TimeSeriesData `json:"running_jobs"`
 		QueuedJobs  TimeSeriesData `json:"queued_jobs"`
 	} `json:"time_series"`

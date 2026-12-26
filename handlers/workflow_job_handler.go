@@ -9,6 +9,7 @@ import (
 
 	"github.com/gateixeira/live-actions/internal/config"
 	"github.com/gateixeira/live-actions/internal/database"
+	"github.com/gateixeira/live-actions/internal/services"
 	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
 	"github.com/gateixeira/live-actions/pkg/metrics"
@@ -16,9 +17,10 @@ import (
 )
 
 type WorkflowJobHandler struct {
-	mutex  sync.RWMutex
-	db     database.DatabaseInterface
-	config *config.Config
+	mutex         sync.RWMutex
+	db            database.DatabaseInterface
+	config        *config.Config
+	refreshCounts func()
 }
 
 func NewWorkflowJobHandler(config *config.Config, db database.DatabaseInterface) *WorkflowJobHandler {
@@ -33,13 +35,17 @@ func (h *WorkflowJobHandler) GetEventType() string {
 }
 
 func (h *WorkflowJobHandler) HandleEvent(eventData []byte, sequence *models.EventSequence) error {
+	return h.HandleEventContext(context.Background(), eventData, sequence)
+}
+
+func (h *WorkflowJobHandler) HandleEventContext(ctx context.Context, eventData []byte, sequence *models.EventSequence) error {
 	var event models.WorkflowJobEvent
 	if err := json.Unmarshal(eventData, &event); err != nil {
 		logger.Logger.Error("Failed to parse workflow_job JSON payload",
 			zap.Error(err),
 			zap.String("delivery_id", sequence.DeliveryID),
 			zap.String("event_id", sequence.EventID))
-		return fmt.Errorf("invalid JSON payload: %w", err)
+		return fmt.Errorf("invalid JSON payload: %v: %w", err, services.ErrPermanent)
 	}
 
 	event.WorkflowJob.Status = models.JobStatus(event.Action)
@@ -56,21 +62,11 @@ func (h *WorkflowJobHandler) HandleEvent(eventData []byte, sequence *models.Even
 		return nil
 	}
 
-	// Get the previous state of this job from database to handle transitions correctly
-	previousJob, err := h.db.GetWorkflowJobByID(context.TODO(), event.WorkflowJob.ID)
-	if err != nil {
-		logger.Logger.Error("Error getting previous job state",
-			zap.Error(err),
-			zap.Int64("job_id", event.WorkflowJob.ID))
-		// Non-fatal: previousJob falls back to its zero value, so the
-		// transition log line below will read previous_status as empty.
-	}
-
 	// Store job data in database with atomicity checks. AddOrUpdateJob applies
 	// the lifecycle/terminal transition rules; a real error here means the
 	// write itself failed and the caller should retry / spill, so we must NOT
 	// swallow it.
-	updated, err := h.db.AddOrUpdateJob(context.TODO(), event.WorkflowJob, sequence.Timestamp)
+	result, err := h.db.MutateWorkflowJobForDelivery(ctx, event.WorkflowJob, sequence.Timestamp, sequence.DeliveryID)
 	if err != nil {
 		logger.Logger.Error("Error saving job to database",
 			zap.Error(err),
@@ -80,12 +76,35 @@ func (h *WorkflowJobHandler) HandleEvent(eventData []byte, sequence *models.Even
 	}
 
 	// If the job was not updated due to atomicity constraints, skip further processing
-	if !updated {
-		logger.Logger.Info("Skipping older event for job that already reached terminal state",
+	if !result.Changed {
+		logger.Logger.Info("Skipping workflow job event without a committed change",
 			zap.Int64("job_id", event.WorkflowJob.ID),
 			zap.String("incoming_status", string(event.WorkflowJob.Status)),
 			zap.Time("event_timestamp", sequence.Timestamp),
 			zap.String("delivery_id", sequence.DeliveryID))
+		return nil
+	}
+
+	// Both lifecycle and attempt-only commits can change the count projection.
+	// Signal only after a successful write, never on a rejected event.
+	if h.refreshCounts != nil {
+		h.refreshCounts()
+	}
+
+	// Both lifecycle and attempt-only commits invalidate the native job list.
+	update := models.WorkflowUpdateEvent{
+		Type:      "job",
+		ID:        event.WorkflowJob.ID,
+		Timestamp: time.Now().Format(time.RFC3339),
+	}
+	if result.LifecycleWrite {
+		update.Action = event.Action
+		update.Status = string(event.WorkflowJob.Status)
+	}
+	SendWorkflowUpdate(update)
+
+	if !result.LifecycleWrite {
+		logger.Logger.Debug("Enriched job attempt without changing lifecycle", zap.Int64("job_id", event.WorkflowJob.ID))
 		return nil
 	}
 
@@ -96,13 +115,12 @@ func (h *WorkflowJobHandler) HandleEvent(eventData []byte, sequence *models.Even
 		zap.String("action", event.Action),
 		zap.Int64("job_id", event.WorkflowJob.ID),
 		zap.String("current_status", string(event.WorkflowJob.Status)),
-		zap.String("previous_status", string(previousJob.Status)),
+		zap.String("previous_status", string(result.PreviousStatus)),
 		zap.String("delivery_id", sequence.DeliveryID),
 		zap.Time("event_timestamp", sequence.Timestamp),
 		zap.Time("received_at", sequence.ReceivedAt))
 
-	// Handle state transitions correctly
-	h.handleJobStatusTransition(previousJob.Status, event.WorkflowJob.Status, event.WorkflowJob)
+	h.handleJobStatusTransition(result.PreviousStatus, event.WorkflowJob.Status, event.WorkflowJob)
 
 	logger.Logger.Debug("Event handled successfully", zap.String("event_type", h.GetEventType()))
 	return nil
