@@ -89,6 +89,7 @@ function VerificationPanel({ target, ready, refreshSignal, connected, panelId }:
             {snapshot.conclusion && <div className="flex flex-wrap gap-1"><dt className="text-gray-400">API conclusion:</dt><dd>{snapshot.conclusion.replace(/_/g, ' ')}</dd></div>}
             {snapshot.pr_scope && <div className="flex flex-wrap gap-1"><dt className="text-gray-400">PR scope:</dt><dd>{snapshot.pr_scope.replace(/_/g, " ")}</dd></div>}
             <div className="flex flex-wrap gap-1"><dt className="text-gray-400">Verified at:</dt><dd>{timeLabel(snapshot.verified_at)}</dd></div>
+            {response?.recheck_due_at && <div className="flex flex-wrap gap-1"><dt className="text-gray-400">Recheck eligible at:</dt><dd>{timeLabel(response.recheck_due_at)}</dd></div>}
             <div className="flex flex-wrap gap-1"><dt className="text-gray-400">Source observation revision:</dt><dd>{snapshot.observation_revision}</dd></div>
             <div className="flex flex-wrap gap-1"><dt className="text-gray-400">Source receipt:</dt><dd>{timeLabel(snapshot.last_received_at)}</dd></div>
           </dl>
