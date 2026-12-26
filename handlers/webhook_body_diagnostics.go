@@ -65,7 +65,7 @@ func recordWebhookBodyReadFailure(req *http.Request, err error, received int, du
 	event := unverifiedEventHint(req.Header.Get(GitHubEventHeader))
 	registry := metrics.GetRegistry()
 	registry.WebhookBodyReadFailuresTotal.WithLabelValues(reason, event).Inc()
-	registry.WebhookBodyReadDurationSeconds.WithLabelValues(reason).Observe(duration.Seconds())
+	registry.WebhookBodyReadDurationSeconds.WithLabelValues("failure").Observe(duration.Seconds())
 	fields := []zap.Field{
 		zap.String("stage", "pre_hmac_body_read"),
 		zap.String("reason", reason),

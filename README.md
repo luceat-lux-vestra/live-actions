@@ -179,7 +179,9 @@ bounded event hint and canonical UUID delivery hint (if any) help correlate
 proxy and GitHub delivery timeouts. These hints are unverified, not admission
 receipts. The diagnostic counters and histogram have bounded labels:
 `live_actions_webhook_body_read_failures_total` and
-`live_actions_webhook_body_read_duration_seconds`. No request body, raw
+`live_actions_webhook_body_read_duration_seconds`. The duration histogram has
+only `outcome="success"` and `outcome="failure"`; the failure counter retains
+the bounded reason and event-hint breakdown. No request body, raw
 transport error, signature, arbitrary header or peer address is emitted.
 The existing HTTP limits, signature validation, response codes and timeout
 policies are unchanged.

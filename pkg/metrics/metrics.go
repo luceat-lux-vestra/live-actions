@@ -85,7 +85,7 @@ func NewRegistry() *Registry {
 		}, []string{"reason", "event_hint"}),
 		WebhookBodyReadDurationSeconds: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "live_actions_webhook_body_read_duration_seconds",
-			Help:    "Pre-authentication bounded webhook request-body read wall time",
+			Help:    "Pre-authentication webhook request-body read wall time by success or failure",
 			Buckets: []float64{0.001, 0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10, 20, 30},
 		}, []string{"outcome"}),
 
