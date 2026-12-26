@@ -171,6 +171,21 @@ a legacy terminal row requires an explicit rerun number and a strictly newer
 native update timestamp. Per-attempt history and job grouping are unchanged.
 Confirmed repository names and validated run URLs are refreshed on reconciliation.
 
+### Webhook transport diagnostics
+
+Failed request-body reads are reported before HMAC validation and durable
+admission. The structured reason, elapsed time, byte counts, context state,
+bounded event hint and canonical UUID delivery hint (if any) help correlate
+proxy and GitHub delivery timeouts. These hints are unverified, not admission
+receipts. The diagnostic counters and histogram have bounded labels:
+`live_actions_webhook_body_read_failures_total` and
+`live_actions_webhook_body_read_duration_seconds`. The duration histogram has
+only `outcome="success"` and `outcome="failure"`; the failure counter retains
+the bounded reason and event-hint breakdown. No request body, raw
+transport error, signature, arbitrary header or peer address is emitted.
+The existing HTTP limits, signature validation, response codes and timeout
+policies are unchanged.
+
 ### Optional external check API verification
 
 `EXTERNAL_CHECK_RECONCILIATION_ENABLED` defaults to `false`. Enabling it

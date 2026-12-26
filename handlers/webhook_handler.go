@@ -59,9 +59,12 @@ func ValidateGitHubWebhook(config *config.Config) gin.HandlerFunc {
 		const maxBodySize = 10 * 1024 * 1024
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBodySize)
 
+		readStarted := time.Now()
 		body, err := io.ReadAll(c.Request.Body)
+		readDuration := time.Since(readStarted)
 		if err != nil {
-			logger.Logger.Error("Error reading request body", zap.Error(err))
+			recordWebhookBodyReadFailure(c.Request, err, len(body), readDuration)
+
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
 				c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "Request body too large"})
@@ -72,6 +75,7 @@ func ValidateGitHubWebhook(config *config.Config) gin.HandlerFunc {
 			return
 		}
 
+		metrics.GetRegistry().WebhookBodyReadDurationSeconds.WithLabelValues("success").Observe(readDuration.Seconds())
 		c.Request.Body = io.NopCloser(bytes.NewReader(body))
 
 		mac := hmac.New(sha256.New, []byte(webhookSecret))
