@@ -1,0 +1,536 @@
+package handlers
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/gateixeira/live-actions/internal/database"
+	"github.com/gateixeira/live-actions/models"
+)
+
+const (
+	ciCompletionAge           = 5 * time.Minute
+	ciCompletionPendingCap    = 256
+	ciCompletionQueueCap      = 64
+	ciCompletionDedupCap      = 1024
+	ciCompletionAdapterBudget = 2 * time.Second
+	ciCompletionTimeLayout    = "2006-01-02T15:04:05.000Z"
+)
+
+var (
+	ciOwnerRE = regexp.MustCompile("^[A-Za-z0-9-]{1,39}$")
+	ciRepoRE  = regexp.MustCompile("^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$")
+	ciSHA     = regexp.MustCompile("^[a-f0-9]{40}$")
+	ciDigits  = regexp.MustCompile("^[1-9][0-9]{0,18}$")
+	ciClock   = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$`)
+)
+
+// CICompletionCandidate is the narrow private event contract; it contains no
+// raw event, arbitrary URL, branch/title, credentials or notification settings.
+// The receiver still independently verifies current portfolio membership.
+type CICompletionCandidate struct {
+	Tag          string `json:"tag"`
+	RepositoryID string `json:"repositoryId"`
+	Repository   string `json:"repository"`
+	RunID        string `json:"runId"`
+	Attempt      string `json:"attempt"`
+	WorkflowName string `json:"workflowName"`
+	Head         string `json:"head"`
+	Conclusion   string `json:"conclusion"`
+	CompletedAt  string `json:"completedAt"`
+	ReceivedAt   string `json:"receivedAt"`
+	ValidUntil   string `json:"validUntil"`
+	URL          string `json:"url"`
+}
+
+// CICompletionOrigin is exposed only to the injected trusted provenance check,
+// not to the receiver or the notification payload. The check must attest the
+// original live delivery (not merely a valid signature or an absent receipt).
+const CIReceiptHeader = "X-Live-Actions-CI-Receipt"
+
+// A response correlation is opaque, random and per HTTP attempt. It is not
+// authorization by itself; only the provider's recorded original response can
+// corroborate it. Never include it in browser/push payloads or logs.
+type ciHTTPAttempt struct {
+	hookID, nonce string
+	responseReady chan struct{}
+}
+
+func newCIHTTPAttempt(hookID string) *ciHTTPAttempt {
+	if !ciDigits.MatchString(hookID) {
+		return nil
+	}
+	id, err := strconv.ParseInt(hookID, 10, 64)
+	if err != nil || id <= 0 {
+		return nil
+	}
+	var bytes [32]byte
+	if _, err := rand.Read(bytes[:]); err != nil {
+		return nil
+	}
+	return &ciHTTPAttempt{hookID: hookID, nonce: base64.RawURLEncoding.EncodeToString(bytes[:]), responseReady: make(chan struct{})}
+}
+
+type CICompletionOrigin struct {
+	DeliveryID   string
+	HookID       string
+	ReceiptNonce string
+	Candidate    CICompletionCandidate
+}
+
+// CICompletionOptions is deliberately not wired to server config. Both the
+// independent live-delivery attestation and delivery sink are required. A
+// timeout, false/uncertain provenance or sink error drops the best-effort alert;
+// neither can alter a native event or its durable receipt. Adapters must obey
+// context cancellation; the single worker and finite buffers bound work even
+// if an adapter misbehaves. No provider or network implementation is built in.
+type CICompletionOptions struct {
+	Owner                  string
+	ActivatedAt            time.Time
+	RequireProviderReceipt bool
+	// CanaryRepositoryID confines a one-admission no-send attestation run.
+	// Empty means normal dynamic portfolio selection at the receiver.
+	CanaryRepositoryID string
+	ProveLiveDelivery  func(context.Context, CICompletionOrigin) bool
+	Deliver            func(context.Context, CICompletionCandidate) error
+}
+
+func validCIName(s string) bool {
+	if len(s) == 0 || len(s) > 256 || !utf8.ValidString(s) ||
+		utf8.RuneCountInString(s) > 128 || strings.TrimSpace(s) != s {
+		return false
+	}
+	for _, r := range s {
+		// Reject the JSON decoder's replacement for invalid UTF-16 as well.
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Cs, r) || r == unicode.ReplacementChar {
+			return false
+		}
+	}
+	return true
+}
+
+func validCIConclusion(s string) bool {
+	switch s {
+	case "action_required", "cancelled", "failure", "neutral", "success", "skipped", "stale", "timed_out", "startup_failure":
+		return true
+	default:
+		return false
+	}
+}
+
+func ciStamp(s string) (time.Time, bool) {
+	if !ciClock.MatchString(s) {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil || t.UnixMilli() < 0 {
+		return time.Time{}, false
+	}
+	canonical := t.UTC().Format(ciCompletionTimeLayout)
+	return t, canonical == s || strings.Replace(canonical, ".000Z", "Z", 1) == s
+}
+
+func ciDecimal(raw json.RawMessage) string {
+	// GitHub provider IDs are integers. Also accept canonical decimal strings
+	// for nested identity comparison; the native decoder must still accept
+	// the actual event before a committed candidate can exist.
+	var n json.Number
+	if len(raw) == 0 || json.Unmarshal(raw, &n) != nil {
+		return ""
+	}
+	s := n.String()
+	if !ciDigits.MatchString(s) {
+		return ""
+	}
+	if value, err := strconv.ParseInt(s, 10, 64); err != nil || value <= 0 {
+		return ""
+	}
+	return s
+}
+
+func ciString(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return ""
+	}
+	return s
+}
+
+// Inspect only the three relevant objects, rejecting ambiguous duplicate
+// (including case-folded) names at these boundaries. Extra provider fields
+// remain ignored; native ingestion continues to use its unchanged decoder.
+func ciObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	first, err := d.Token()
+	if err != nil || first != json.Delim('{') {
+		return nil, false
+	}
+	out := make(map[string]json.RawMessage)
+	seen := make(map[string]bool)
+	for d.More() {
+		token, err := d.Token()
+		key, ok := token.(string)
+		if err != nil || !ok || seen[strings.ToLower(key)] {
+			return nil, false
+		}
+		// Provider field names are ASCII. Go's native JSON struct decoder
+		// matches some Unicode SimpleFold aliases (e.g. long-s), which
+		// must not produce a different native identity from this projection.
+		for _, c := range key {
+			if c > unicode.MaxASCII {
+				return nil, false
+			}
+		}
+		seen[strings.ToLower(key)] = true
+		var value json.RawMessage
+		if d.Decode(&value) != nil {
+			return nil, false
+		}
+		out[key] = value
+	}
+	last, err := d.Token()
+	if err != nil || last != json.Delim('}') {
+		return nil, false
+	}
+	if _, err = d.Token(); err != io.EOF {
+		return nil, false
+	}
+	return out, true
+}
+
+// The narrow projection is evaluated both at admission and at the first
+// persisted processing attempt; it is not by itself authority to notify.
+func projectCICompletion(raw []byte, owner string, activated, received, now time.Time) (CICompletionCandidate, bool) {
+	var zero CICompletionCandidate
+	if len(raw) == 0 || !utf8.Valid(raw) || !ciOwnerRE.MatchString(owner) ||
+		activated.IsZero() || received.IsZero() || now.IsZero() {
+		return zero, false
+	}
+	root, ok := ciObject(raw)
+	if !ok || ciString(root["action"]) != "completed" {
+		return zero, false
+	}
+	repo, ok := ciObject(root["repository"])
+	if !ok {
+		return zero, false
+	}
+	run, ok := ciObject(root["workflow_run"])
+	if !ok {
+		return zero, false
+	}
+	repository := ciString(repo["full_name"])
+	if len(repository) > 200 || !ciRepoRE.MatchString(repository) || !strings.HasPrefix(repository, owner+"/") {
+		return zero, false
+	}
+	bare := strings.TrimPrefix(repository, owner+"/")
+	if bare == "." || bare == ".." || ciString(repo["name"]) != bare {
+		return zero, false
+	}
+	repositoryID, runID, attempt := ciDecimal(repo["id"]), ciDecimal(run["id"]), ciDecimal(run["run_attempt"])
+	if repositoryID == "" || runID == "" || attempt == "" {
+		return zero, false
+	}
+	if nested, present := run["repository"]; present {
+		r, ok := ciObject(nested)
+		if !ok || ciDecimal(r["id"]) != repositoryID || ciString(r["full_name"]) != repository {
+			return zero, false
+		}
+	}
+	workflowName, head, conclusion := ciString(run["name"]), ciString(run["head_sha"]), ciString(run["conclusion"])
+	if ciString(run["status"]) != "completed" || !validCIName(workflowName) || !ciSHA.MatchString(head) || !validCIConclusion(conclusion) {
+		return zero, false
+	}
+	completed, ok := ciStamp(ciString(run["updated_at"]))
+	if !ok {
+		return zero, false
+	}
+	received = received.UTC().Truncate(time.Millisecond)
+	now = now.UTC().Truncate(time.Millisecond)
+	activated = activated.UTC()
+	if completed.Before(activated) || received.Before(activated) || completed.After(received) || received.After(now) {
+		return zero, false
+	}
+	expiry := completed.Add(ciCompletionAge)
+	if !now.Before(expiry) || expiry.Year() > 9999 {
+		return zero, false
+	}
+	key, _ := json.Marshal([]string{repositoryID, runID, attempt})
+	sum := sha256.Sum256(append([]byte("EP-CI-COMPLETION-V1\n"), key...))
+	return CICompletionCandidate{Tag: hex.EncodeToString(sum[:]), RepositoryID: repositoryID, Repository: repository,
+		RunID: runID, Attempt: attempt, WorkflowName: workflowName, Head: head, Conclusion: conclusion,
+		CompletedAt: completed.UTC().Format(ciCompletionTimeLayout), ReceivedAt: received.Format(ciCompletionTimeLayout),
+		ValidUntil: expiry.UTC().Format(ciCompletionTimeLayout), URL: "https://github.com/" + repository + "/actions/runs/" + runID}, true
+}
+
+type ciAdmission struct {
+	origin      CICompletionOrigin
+	received    time.Time
+	expiry      time.Time
+	epoch       uint64
+	httpAttempt *ciHTTPAttempt
+	ready       bool
+}
+
+type ciCompletionDispatcher struct {
+	options        CICompletionOptions
+	now            func() time.Time
+	ctx            context.Context
+	cancel         context.CancelFunc
+	done           chan struct{}
+	mu             sync.Mutex
+	pending        map[string]*ciAdmission
+	claimed        map[string]time.Time
+	epoch          uint64
+	paused         bool
+	canaryConsumed bool
+	queue          chan *ciAdmission
+}
+
+func newCICompletionDispatcher(opts CICompletionOptions, now func() time.Time) (*ciCompletionDispatcher, error) {
+	if now == nil || !ciOwnerRE.MatchString(opts.Owner) || opts.ActivatedAt.IsZero() || opts.ActivatedAt.UnixMilli() < 0 ||
+		opts.ActivatedAt.After(now()) || opts.ProveLiveDelivery == nil || opts.Deliver == nil ||
+		(opts.CanaryRepositoryID != "" && (!opts.RequireProviderReceipt || !ciDigits.MatchString(opts.CanaryRepositoryID))) {
+		return nil, errors.New("incomplete CI completion source options")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	d := &ciCompletionDispatcher{options: opts, now: now, ctx: ctx, cancel: cancel, done: make(chan struct{}),
+		pending: make(map[string]*ciAdmission), claimed: make(map[string]time.Time), queue: make(chan *ciAdmission, ciCompletionQueueCap)}
+	go d.worker()
+	return d, nil
+}
+
+func (d *ciCompletionDispatcher) setRecoveryMode(paused bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.paused != paused {
+		d.paused = paused
+		d.epoch++
+		clear(d.pending)
+	}
+}
+
+func (d *ciCompletionDispatcher) stop() {
+	d.setRecoveryMode(true)
+	d.cancel()
+}
+
+type ciIngressGeneration struct {
+	epoch   uint64
+	allowed bool
+}
+
+func (d *ciCompletionDispatcher) ingressGeneration() ciIngressGeneration {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return ciIngressGeneration{epoch: d.epoch, allowed: !d.paused && d.ctx.Err() == nil}
+}
+
+// Prepare a provisional in-process marker BEFORE admission. If the periodic
+// worker sees the committed DB row before the result callback, it consumes
+// this provisional marker without notifying. A recovery-mode transition also
+// invalidates the captured ingress generation. Finishing must never resurrect
+// a marker already consumed by any first attempt. Fresh duplicate admissions
+// never replace an existing marker or revive an old/pending receipt.
+func (d *ciCompletionDispatcher) prepare(event *models.OrderedEvent, generation ciIngressGeneration, attempts ...*ciHTTPAttempt) *ciAdmission {
+	var request *ciHTTPAttempt
+	if len(attempts) == 1 {
+		request = attempts[0]
+	}
+	if d.options.RequireProviderReceipt && request == nil {
+		return nil
+	}
+	if !generation.allowed || event.EventType != "workflow_run" || event.Sequence.DeliveryID == "" {
+		return nil
+	}
+	now := d.now()
+	c, ok := projectCICompletion(event.RawPayload, d.options.Owner, d.options.ActivatedAt, event.Sequence.ReceivedAt, now)
+	if !ok {
+		return nil
+	}
+	expiry, _ := ciStamp(c.ValidUntil)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.paused || d.ctx.Err() != nil || d.epoch != generation.epoch {
+		return nil
+	}
+	for key, a := range d.pending {
+		if !now.Before(a.expiry) {
+			delete(d.pending, key)
+		}
+	}
+	id := event.Sequence.DeliveryID
+	if d.options.CanaryRepositoryID != "" && (d.canaryConsumed || c.RepositoryID != d.options.CanaryRepositoryID) {
+		return nil
+	}
+	if len(d.pending) >= ciCompletionPendingCap || d.pending[id] != nil {
+		return nil
+	}
+	a := &ciAdmission{origin: CICompletionOrigin{DeliveryID: id, Candidate: c}, received: event.Sequence.ReceivedAt, expiry: expiry, epoch: d.epoch, httpAttempt: request}
+	if request != nil {
+		a.origin.HookID = request.hookID
+		a.origin.ReceiptNonce = request.nonce
+	}
+	if d.options.CanaryRepositoryID != "" {
+		d.canaryConsumed = true
+	}
+	d.pending[id] = a
+	return a
+}
+
+func (d *ciCompletionDispatcher) finish(a *ciAdmission, outcome database.AdmissionOutcome, err error) {
+	if a == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	id := a.origin.DeliveryID
+	if d.pending[id] != a {
+		return
+	}
+	if err != nil || outcome != database.AdmissionNew || d.paused || d.ctx.Err() != nil || a.epoch != d.epoch {
+		delete(d.pending, id)
+		return
+	}
+	a.ready = true
+}
+
+// Always consume the first attempted marker, even on a later native rollback
+// or receipt-finalization failure. Old startup/retry/legacy/direct processing
+// has no eligible marker. Validate exact durable sequence and raw projection.
+func (d *ciCompletionDispatcher) claim(event *models.OrderedEvent) *ciAdmission {
+	if event.EventType != "workflow_run" || !event.Persisted {
+		return nil
+	}
+	d.mu.Lock()
+	a := d.pending[event.Sequence.DeliveryID]
+	delete(d.pending, event.Sequence.DeliveryID)
+	eligible := a != nil && a.ready && a.epoch == d.epoch && !d.paused && d.ctx.Err() == nil
+	d.mu.Unlock()
+	if !eligible || !event.Sequence.ReceivedAt.Equal(a.received) {
+		return nil
+	}
+	c, ok := projectCICompletion(event.RawPayload, d.options.Owner, d.options.ActivatedAt, event.Sequence.ReceivedAt, d.now())
+	if !ok || c != a.origin.Candidate {
+		return nil
+	}
+	return a
+}
+
+func (d *ciCompletionDispatcher) enqueue(a *ciAdmission) {
+	if a == nil {
+		return
+	}
+	now := d.now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.paused || d.ctx.Err() != nil || d.epoch != a.epoch || !now.Before(a.expiry) {
+		return
+	}
+	for key, expiry := range d.claimed {
+		if !now.Before(expiry) {
+			delete(d.claimed, key)
+		}
+	}
+	tag := a.origin.Candidate.Tag
+	if _, ok := d.claimed[tag]; ok || len(d.claimed) >= ciCompletionDedupCap {
+		return
+	}
+	// Do not evict another unexpired claim or retry this one on a full queue.
+	d.claimed[tag] = a.expiry
+	select {
+	case d.queue <- a:
+	default:
+	}
+}
+
+func (d *ciCompletionDispatcher) stillEligible(a *ciAdmission) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return !d.paused && a.epoch == d.epoch && d.ctx.Err() == nil && d.now().Before(a.expiry)
+}
+
+func (d *ciCompletionDispatcher) worker() {
+	defer close(d.done)
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case a := <-d.queue:
+			d.dispatch(a)
+		}
+	}
+}
+
+func (d *ciCompletionDispatcher) dispatch(a *ciAdmission) {
+	// An optional local adapter failure/panic cannot terminate native work.
+	defer func() { _ = recover() }()
+	if !d.stillEligible(a) {
+		return
+	}
+	if d.options.RequireProviderReceipt {
+		// Native DB/HTTP lifecycles do not wait on this optional worker. Only
+		// the actual response writer releases the correlation; wait briefly
+		// for provider delivery recording, then one bounded proof (no polling)
+		// and separate send budget. Unknown/lagged proofs drop rather than retry.
+		if a.httpAttempt == nil {
+			return
+		}
+		deadline := time.Now().Add(20 * time.Second)
+		if a.expiry.Before(deadline) {
+			deadline = a.expiry
+		}
+		ctx, cancel := context.WithDeadline(d.ctx, deadline)
+		defer cancel()
+		responseWait := time.NewTimer(2 * time.Second)
+		defer responseWait.Stop()
+		select {
+		case <-a.httpAttempt.responseReady:
+		case <-responseWait.C:
+			return
+		case <-ctx.Done():
+			return
+		}
+		delay := time.NewTimer(2 * time.Second)
+		defer delay.Stop()
+		select {
+		case <-delay.C:
+		case <-ctx.Done():
+			return
+		}
+		if !d.stillEligible(a) {
+			return
+		}
+		proofCtx, stopProof := context.WithTimeout(ctx, 4*time.Second)
+		proven := d.options.ProveLiveDelivery(proofCtx, a.origin) && proofCtx.Err() == nil
+		stopProof()
+		if !proven || ctx.Err() != nil || !d.stillEligible(a) {
+			return
+		}
+		_ = d.options.Deliver(ctx, a.origin.Candidate)
+		return
+	}
+	deadline := time.Now().Add(ciCompletionAdapterBudget)
+	if a.expiry.Before(deadline) {
+		deadline = a.expiry
+	}
+	ctx, cancel := context.WithDeadline(d.ctx, deadline)
+	defer cancel()
+	if ctx.Err() != nil || !d.options.ProveLiveDelivery(ctx, a.origin) || ctx.Err() != nil || !d.stillEligible(a) {
+		return
+	}
+	_ = d.options.Deliver(ctx, a.origin.Candidate)
+}

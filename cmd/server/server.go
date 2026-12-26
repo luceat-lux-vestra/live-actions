@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gateixeira/live-actions/handlers"
+	"github.com/gateixeira/live-actions/internal/ciattest"
 	"github.com/gateixeira/live-actions/internal/config"
 	"github.com/gateixeira/live-actions/internal/database"
 	"github.com/gateixeira/live-actions/internal/middleware"
@@ -118,7 +119,21 @@ func SetupAndRun(staticFS embed.FS) {
 			metricsService.RequestCountRefresh()
 		}
 	}
-	webhookHandler := handlers.NewWebhookHandlerWithCountRefresh(cfg, db, classifier, requestCountRefresh)
+	var webhookHandler *handlers.WebhookHandler
+	if privateCIConfig := os.Getenv("CI_COMPLETION_CONFIG_FILE"); privateCIConfig != "" {
+		options, ciErr := ciattest.LoadOptions(privateCIConfig, time.Now, func(ok bool) {
+			logger.Logger.Info("CI completion no-send provider attestation result", zap.Bool("proved", ok))
+		})
+		if ciErr == nil {
+			webhookHandler, ciErr = handlers.NewWebhookHandlerWithCICompletion(cfg, db, classifier, requestCountRefresh, options)
+		}
+		if ciErr != nil {
+			logger.Logger.Warn("CI completion prerequisites refused; native ingestion remains enabled")
+		}
+	}
+	if webhookHandler == nil {
+		webhookHandler = handlers.NewWebhookHandlerWithCountRefresh(cfg, db, classifier, requestCountRefresh)
+	}
 	apiHandler := handlers.NewAPIHandler(cfg, db)
 	metricsHandler := handlers.NewMetricsHandler()
 

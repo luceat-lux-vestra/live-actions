@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/gateixeira/live-actions/internal/config"
@@ -24,6 +25,7 @@ type WebhookHandler struct {
 	handlers         map[string]EventHandler
 	orderingService  *services.EventOrderingService
 	reviewClassifier *models.ReviewClassifier
+	ciCompletion     *ciCompletionDispatcher
 }
 
 func NewWebhookHandler(config *config.Config, db database.DatabaseInterface, classifier ...*models.ReviewClassifier) *WebhookHandler {
@@ -41,6 +43,35 @@ func NewWebhookHandlerWithCountRefresh(config *config.Config, db database.Databa
 	// Replay workers must not observe an incomplete handler registry.
 	wh.orderingService.Start()
 	return wh
+}
+
+// NewWebhookHandlerWithCICompletion constructs an explicitly opted-in,
+// trusted in-process source adapter before replay workers start. The server
+// continues to use the default-off constructor; no actual sender is wired.
+func NewWebhookHandlerWithCICompletion(config *config.Config, db database.DatabaseInterface, classifier *models.ReviewClassifier, refreshCounts func(), options CICompletionOptions) (*WebhookHandler, error) {
+	// The fixed receiver contract and canonical run links are github.com
+	// only. Do not project an Enterprise-host event into that identity.
+	if config == nil || config.Vars.GitHubHost != "github.com" {
+		return nil, errors.New("CI completion source requires github.com")
+	}
+
+	dispatcher, err := newCICompletionDispatcher(options, time.Now)
+	if err != nil {
+		return nil, err
+	}
+	wh := newWebhookHandler(config, db, classifier, refreshCounts)
+	wh.ciCompletion = dispatcher
+	wh.orderingService.Start()
+	return wh, nil
+}
+
+// SetCICompletionRecoveryMode pauses and invalidates queued/prepared optional
+// notifications during separately controlled recovery. It does not change
+// webhook admission, receipts, domain writes, or the existing SSE behavior.
+func (h *WebhookHandler) SetCICompletionRecoveryMode(paused bool) {
+	if h.ciCompletion != nil {
+		h.ciCompletion.setRecoveryMode(paused)
+	}
 }
 
 func newWebhookHandler(config *config.Config, db database.DatabaseInterface, classifier *models.ReviewClassifier, refreshCounts func()) *WebhookHandler {

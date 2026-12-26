@@ -147,7 +147,18 @@ func (s *EventOrderingService) Stop() {
 // AdmitEvent is called only while the caller owns the admission reservation.
 // The wake channel contains no payload; dropping a wake signal is harmless.
 func (s *EventOrderingService) AdmitEvent(ctx context.Context, event *models.OrderedEvent, fingerprint [sha256.Size]byte) (database.AdmissionOutcome, error) {
+	return s.AdmitEventWithObserver(ctx, event, fingerprint, nil)
+}
+
+// AdmitEventWithObserver informs an optional in-process, nonblocking
+// observer of this exact admission result before the immediate worker wake.
+// The periodic worker can already see a committed row; an observer must
+// safely drop eligibility if that first attempt won the race.
+func (s *EventOrderingService) AdmitEventWithObserver(ctx context.Context, event *models.OrderedEvent, fingerprint [sha256.Size]byte, observer func(database.AdmissionOutcome, error)) (database.AdmissionOutcome, error) {
 	outcome, err := s.db.AdmitWebhookEvent(ctx, event, fingerprint)
+	if observer != nil {
+		observer(outcome, err)
+	}
 	if err == nil && (outcome == database.AdmissionNew || outcome == database.AdmissionPending) {
 		select {
 		case s.wake <- struct{}{}:

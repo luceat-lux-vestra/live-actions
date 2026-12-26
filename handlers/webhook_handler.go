@@ -25,6 +25,8 @@ import (
 	"go.uber.org/zap"
 )
 
+type verifiedHTTPWebhookKey struct{}
+
 const (
 	GitHubSignatureHeader = "X-Hub-Signature-256"
 	GitHubEventHeader     = "X-GitHub-Event"
@@ -115,6 +117,7 @@ func ValidateGitHubWebhook(config *config.Config) gin.HandlerFunc {
 
 		// Store event type in context for the handler
 		c.Set("eventType", eventType)
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), verifiedHTTPWebhookKey{}, true))
 		c.Next()
 	}
 }
@@ -132,9 +135,10 @@ func ValidateGitHubWebhook(config *config.Config) gin.HandlerFunc {
 type IngestResult struct {
 	Status           int
 	Message          string
-	Persisted        bool // The accepted delivery was persisted synchronously.
-	AlreadyProcessed bool // Matching terminal duplicate, not an ignored event.
-	QueueFull        bool // Admission capacity exceeded.
+	Persisted        bool           // The accepted delivery was persisted synchronously.
+	AlreadyProcessed bool           // Matching terminal duplicate, not an ignored event.
+	QueueFull        bool           // Admission capacity exceeded.
+	ciAttempt        *ciHTTPAttempt // only exact newly admitted authenticated HTTP attempt
 }
 
 // Ingest performs the transport-agnostic part of accepting a webhook
@@ -144,6 +148,21 @@ type IngestResult struct {
 // relay is authenticated by token at connection time and does not need
 // per-frame verification).
 func (h *WebhookHandler) Ingest(ctx context.Context, eventType, deliveryID string, body []byte) IngestResult {
+	// Direct/relay callers keep ordinary ingest but do not have the private
+	// notification provenance established by the authenticated HTTP handler.
+	return h.ingest(ctx, eventType, deliveryID, body, false)
+}
+
+func (h *WebhookHandler) ingest(ctx context.Context, eventType, deliveryID string, body []byte, verifiedHTTP bool) IngestResult {
+	return h.ingestWithReceipt(ctx, eventType, deliveryID, body, verifiedHTTP, nil)
+}
+
+func (h *WebhookHandler) ingestWithReceipt(ctx context.Context, eventType, deliveryID string, body []byte, verifiedHTTP bool, attempt *ciHTTPAttempt) IngestResult {
+	var ciGeneration ciIngressGeneration
+	if verifiedHTTP && h.ciCompletion != nil && eventType == "workflow_run" {
+		ciGeneration = h.ciCompletion.ingressGeneration()
+	}
+
 	if eventType == "" {
 		return IngestResult{Status: http.StatusBadRequest, Message: "Missing event type"}
 	}
@@ -252,9 +271,19 @@ func (h *WebhookHandler) Ingest(ctx context.Context, eventType, deliveryID strin
 		StatusPriority: statusPriority,
 	}
 
+	var observer func(database.AdmissionOutcome, error)
+	var prepared *ciAdmission
+	if verifiedHTTP && h.ciCompletion != nil && ctx.Err() == nil {
+		if pending := h.ciCompletion.prepare(orderedEvent, ciGeneration, attempt); pending != nil {
+			prepared = pending
+			observer = func(outcome database.AdmissionOutcome, err error) { h.ciCompletion.finish(pending, outcome, err) }
+		}
+	}
+	// The optional projection must not consume the existing database
+	// transaction's five-second budget.
 	admissionCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	outcome, err := h.orderingService.AdmitEvent(admissionCtx, orderedEvent, sha256.Sum256(body))
+	outcome, err := h.orderingService.AdmitEventWithObserver(admissionCtx, orderedEvent, sha256.Sum256(body), observer)
 	if err != nil {
 		// Do not log database errors or payload bodies at admission.
 		reason := database.AdmissionFailureCategory(err)
@@ -266,7 +295,11 @@ func (h *WebhookHandler) Ingest(ctx context.Context, eventType, deliveryID strin
 	switch outcome {
 	case database.AdmissionNew, database.AdmissionPending:
 		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "accepted").Inc()
-		return IngestResult{Status: http.StatusAccepted, Message: "Event persisted for processing", Persisted: true}
+		result := IngestResult{Status: http.StatusAccepted, Message: "Event persisted for processing", Persisted: true}
+		if outcome == database.AdmissionNew && prepared != nil && prepared.httpAttempt != nil {
+			result.ciAttempt = prepared.httpAttempt
+		}
+		return result
 	case database.AdmissionProcessed:
 		metrics.GetRegistry().WebhookEventsTotal.WithLabelValues(eventType, "duplicate_processed").Inc()
 		return IngestResult{Status: http.StatusOK, Message: "Event already processed", AlreadyProcessed: true}
@@ -308,10 +341,24 @@ func (h *WebhookHandler) Handle() gin.HandlerFunc {
 
 		deliveryID := c.GetHeader(GitHubDeliveryHeader)
 
-		result := h.Ingest(c.Request.Context(), eventTypeStr, deliveryID, body)
+		verified, _ := c.Request.Context().Value(verifiedHTTPWebhookKey{}).(bool)
+		var attempt *ciHTTPAttempt
+		if verified && eventTypeStr == "workflow_run" && h.ciCompletion != nil && h.ciCompletion.options.RequireProviderReceipt {
+			hooks := c.Request.Header.Values("X-GitHub-Hook-ID")
+			if len(hooks) == 1 {
+				attempt = newCIHTTPAttempt(hooks[0])
+			}
+		}
+		result := h.ingestWithReceipt(c.Request.Context(), eventTypeStr, deliveryID, body, verified, attempt)
 		switch {
 		case result.Status == http.StatusAccepted && result.Persisted:
+			if result.ciAttempt != nil {
+				c.Header(CIReceiptHeader, result.ciAttempt.nonce)
+			}
 			c.JSON(result.Status, gin.H{"status": "persisted", "message": result.Message})
+			if result.ciAttempt != nil {
+				close(result.ciAttempt.responseReady)
+			}
 		case result.Status == http.StatusOK && result.AlreadyProcessed:
 			c.JSON(result.Status, gin.H{"status": "processed", "message": result.Message})
 		case result.Status == http.StatusOK:
@@ -336,6 +383,10 @@ func (h *WebhookHandler) processOrderedEventContext(ctx context.Context, event *
 		return err
 	}
 
+	var pendingNotification *ciAdmission
+	if h.ciCompletion != nil {
+		pendingNotification = h.ciCompletion.claim(event)
+	}
 	// All admitted deliveries replay from SQLite. The legacy Persisted
 	// distinction is retained for focused processing tests and old spills.
 	if event.Persisted && len(event.RawPayload) == 0 {
@@ -357,7 +408,13 @@ func (h *WebhookHandler) processOrderedEventContext(ctx context.Context, event *
 
 	jsonData := event.RawPayload
 
-	err := handler.HandleEventContext(ctx, jsonData, &event.Sequence)
+	var err error
+	var mutation database.RunMutationResult
+	if runHandler, ok := handler.(*WorkflowRunHandler); pendingNotification != nil && ok {
+		mutation, err = runHandler.handleEventWithMutation(ctx, jsonData, &event.Sequence, true)
+	} else {
+		err = handler.HandleEventContext(ctx, jsonData, &event.Sequence)
+	}
 	if err != nil {
 		logger.Logger.Error("Failed to handle event", zap.Error(err),
 			zap.String("event_type", event.EventType),
@@ -375,18 +432,25 @@ func (h *WebhookHandler) processOrderedEventContext(ctx context.Context, event *
 			h.recordReplayFailure(ctx, event, err)
 			return err
 		}
+		if pendingNotification != nil && mutation.Changed && mutation.NativeEffectCommitted && mutation.NewTerminalMutation {
+			h.ciCompletion.enqueue(pendingNotification)
+		}
 	}
 	return nil
 }
 
 // CloseAdmission refuses new HTTP and relay ingestion before HTTP shutdown.
 func (h *WebhookHandler) CloseAdmission() {
+	h.SetCICompletionRecoveryMode(true)
 	if h.orderingService != nil {
 		h.orderingService.CloseAdmission()
 	}
 }
 
 func (h *WebhookHandler) Shutdown() {
+	if h.ciCompletion != nil {
+		h.ciCompletion.stop()
+	}
 	if h.orderingService != nil {
 		h.orderingService.Stop()
 		logger.Logger.Info("WebhookHandler ordering service stopped")
