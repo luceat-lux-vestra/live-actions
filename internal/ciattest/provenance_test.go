@@ -334,3 +334,19 @@ func TestPrimaryExhaustionRespectsProviderReset(t *testing.T) {
 		t.Fatal(*n)
 	}
 }
+
+func TestRepositoryHookUnavailableDoesNotFallbackToOrganization(t *testing.T) {
+	o, h, a, d := fixture()
+	v, n := verifier(t, h, []map[string]any{a}, d, func(call int, r *http.Response) *http.Response {
+		// A hook belonging to any other scope cannot be proven by the narrow
+		// repository credential. No attempt to discover or read org hooks.
+		if call == 1 {
+			r.StatusCode = http.StatusNotFound
+		}
+		return r
+	})
+	check(t, v, o, false)
+	if *n != 1 {
+		t.Fatalf("unavailable repository hook performed additional reads: %d", *n)
+	}
+}

@@ -16,14 +16,15 @@ membership by exact numeric repository ID and full name.
   activation instant, configured HTTPS webhook endpoint and a dedicated
   GitHub webhook-read credential. No signing key, audience or socket is
   allowed. The adapter reserves at most one matching potential new admission,
-  independently checks original live delivery provenance, and reports only
-  whether proof succeeded. It does not send a notification or invoke a private
+  independently checks original live delivery provenance, and reports bounded
+  reservation/proof or inconclusive outcome observations. It does not send a notification or invoke a private
   receiver. A failed or non-new reservation can make the canary inconclusive;
   no automatic repeat, synthetic event or historical redelivery is performed.
 - **`enabled`:** only after operational approval and successful no-send proof,
   use the same authenticated provider proof, a separately provisioned Ed25519
   signing key, configured HTTPS audience and private local Unix-domain socket
-  to hand off a signed bounded candidate. A canary-repository setting is not
+  named `ep-ci.sock` to hand off a signed bounded candidate. The required
+  basename is validated both when loading options and when sending. A canary-repository setting is not
   allowed in this mode. Receiving, checking dynamic membership, deduplicating,
   and delivering a device notification are independent receiver responsibilities.
 
@@ -35,6 +36,13 @@ qualify the separately governed receiver, and explicitly authorize production
 deployment and activation before supplying any configuration. The provider
 credential needs repository Webhooks read access (including required Metadata
 read access) for the intended scope; no GitHub write scope is required here.
+This optional source supports repository-level GitHub hooks only, not
+organization hooks. A missing, mismatched or unsupported hook fails closed;
+there is no fallback to organization-wide API scope. Native webhook intake
+remains unchanged for deployments with other hook types. The private source
+implementation is supported on Linux (including Android) and macOS. On other
+platforms such as Windows, native server builds remain available but optional
+CI source configuration is refused before reading credentials.
 
 ## Admission and emission
 
@@ -105,6 +113,35 @@ depends on that alert. Recovery pause invalidates queued work, but cannot
 undo an already-started adapter attempt. Adapters must honor cancellation;
 a misbehaving blocked adapter stalls only the bounded optional worker, not
 the webhook handler. The default server has no worker or adapter.
+
+## Bounded operational evidence
+
+The optional source exposes the process-local Prometheus counter
+`live_actions_ci_completion_observations_total` with fixed `mode` (`attest`
+or `enabled`) and finite `outcome` labels only. `reserved` means a potential
+marker was admitted to the optional source, not proof or native success.
+A marker contributes at most one terminal outcome (e.g. `not_new_admission`,
+`provisional_race`, `invalidated_or_expired`, `no_new_terminal_mutation`,
+`native_error`, `receipt_error`, `queue_full`, `response_timeout`,
+`proof_refused`, `adapter_panic`, `handoff_error`, `attestation_proved`, or
+`handoff_acknowledged`); pre-reservation capacity and duplicate refusals are
+also counted. There are no per-repository, delivery, run, URL, raw error,
+credential or payload labels. `handoff_acknowledged` is an acknowledged
+receiver response, not successful membership evaluation or device delivery.
+
+For a no-send canary, compare counter observations from before activation:
+no `reserved` observation means the potential admission has not been seen;
+a reservation without a terminal observation is pending or inconclusive at
+the operator's deadline; `attestation_proved` establishes local provider proof
+only. Other terminal outcomes are inconclusive/refused, never success. Stop
+or recovery invalidates outstanding work; process crashes can lose in-memory
+observations. Counters are observational only: no new retries, provider
+polling, queue expansion or persistence of sensitive data. Before activating either mode, verify deployment-level restriction of the
+existing `/metrics` endpoint to authorized operators (for example, a local
+loopback-only scrape with public proxy access blocked). The application route
+itself does not provide access control. Keep the source off if this cannot be
+verified. Do not publish these operational diagnostics or infer actual device
+receipt from them.
 
 Local tests use synthetic event data, actual HMAC HTTP entry and SQLite
 receipt/transition behavior, injected offline provider responses and private

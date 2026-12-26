@@ -392,6 +392,9 @@ func (h *WebhookHandler) processOrderedEventContext(ctx context.Context, event *
 	if event.Persisted && len(event.RawPayload) == 0 {
 		logger.Logger.Warn("Persisted delivery has no replay payload", zap.String("delivery_id", event.Sequence.DeliveryID))
 		h.recordReplayFailure(ctx, event, errMissingReplayPayload)
+		if pendingNotification != nil {
+			h.ciCompletion.recordTerminal(pendingNotification, ciObsNativeError)
+		}
 		return errMissingReplayPayload
 	}
 
@@ -402,6 +405,9 @@ func (h *WebhookHandler) processOrderedEventContext(ctx context.Context, event *
 		err := fmt.Errorf("event type %s: %w", event.EventType, services.ErrPermanent)
 		if event.Persisted {
 			h.recordReplayFailure(ctx, event, err)
+		}
+		if pendingNotification != nil {
+			h.ciCompletion.recordTerminal(pendingNotification, ciObsNativeError)
 		}
 		return err
 	}
@@ -422,6 +428,9 @@ func (h *WebhookHandler) processOrderedEventContext(ctx context.Context, event *
 		if event.Persisted {
 			h.recordReplayFailure(ctx, event, err)
 		}
+		if pendingNotification != nil {
+			h.ciCompletion.recordTerminal(pendingNotification, ciObsNativeError)
+		}
 		return fmt.Errorf("failed to handle event: %w", err)
 	}
 
@@ -430,10 +439,17 @@ func (h *WebhookHandler) processOrderedEventContext(ctx context.Context, event *
 		defer cancel()
 		if err := h.db.MarkEventProcessed(receiptCtx, event.Sequence.DeliveryID); err != nil {
 			h.recordReplayFailure(ctx, event, err)
+			if pendingNotification != nil {
+				h.ciCompletion.recordTerminal(pendingNotification, ciObsReceiptError)
+			}
 			return err
 		}
-		if pendingNotification != nil && mutation.Changed && mutation.NativeEffectCommitted && mutation.NewTerminalMutation {
-			h.ciCompletion.enqueue(pendingNotification)
+		if pendingNotification != nil {
+			if mutation.Changed && mutation.NativeEffectCommitted && mutation.NewTerminalMutation {
+				h.ciCompletion.enqueue(pendingNotification)
+			} else {
+				h.ciCompletion.recordTerminal(pendingNotification, ciObsNoTerminal)
+			}
 		}
 	}
 	return nil

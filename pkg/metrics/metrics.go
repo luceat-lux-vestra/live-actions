@@ -27,6 +27,7 @@ type Registry struct {
 	WebhookAdmissionFailuresTotal  *prometheus.CounterVec
 	WebhookBodyReadFailuresTotal   *prometheus.CounterVec
 	WebhookBodyReadDurationSeconds *prometheus.HistogramVec
+	CICompletionObservationsTotal  *prometheus.CounterVec
 
 	// Ingest queue capacity is set once at startup; depth is supplied by the
 	// service via RegisterIngestQueueDepth.
@@ -89,6 +90,12 @@ func NewRegistry() *Registry {
 			Buckets: []float64{0.001, 0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10, 20, 30},
 		}, []string{"outcome"}),
 
+		// Optional CI source only: fixed mode/outcome labels, no event identities.
+		CICompletionObservationsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "live_actions_ci_completion_observations_total",
+			Help: "Optional CI source reservation and terminal outcome observations by bounded mode and reason",
+		}, []string{"mode", "outcome"}),
+
 		IngestQueueCapacity: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "live_actions_ingest_queue_capacity",
 			Help: "Maximum concurrent webhook admission reservations",
@@ -126,6 +133,7 @@ func NewRegistry() *Registry {
 		r.WebhookAdmissionFailuresTotal,
 		r.WebhookBodyReadFailuresTotal,
 		r.WebhookBodyReadDurationSeconds,
+		r.CICompletionObservationsTotal,
 		r.IngestQueueCapacity,
 		r.FlushBatchDurationSeconds,
 		r.FlushBatchEvents,

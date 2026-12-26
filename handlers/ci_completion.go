@@ -20,6 +20,7 @@ import (
 
 	"github.com/gateixeira/live-actions/internal/database"
 	"github.com/gateixeira/live-actions/models"
+	"github.com/gateixeira/live-actions/pkg/metrics"
 )
 
 const (
@@ -92,12 +93,14 @@ type CICompletionOrigin struct {
 	Candidate    CICompletionCandidate
 }
 
-// CICompletionOptions is deliberately not wired to server config. Both the
+// CICompletionOptions remains off unless the server loads explicit private
+// configuration or a trusted caller constructs the optional source. Both the
 // independent live-delivery attestation and delivery sink are required. A
 // timeout, false/uncertain provenance or sink error drops the best-effort alert;
 // neither can alter a native event or its durable receipt. Adapters must obey
 // context cancellation; the single worker and finite buffers bound work even
-// if an adapter misbehaves. No provider or network implementation is built in.
+// if an adapter misbehaves. Attest mode uses a no-send sink; enabled mode may
+// hand off an independently proven candidate to a private receiver.
 type CICompletionOptions struct {
 	Owner                  string
 	ActivatedAt            time.Time
@@ -276,6 +279,30 @@ func projectCICompletion(raw []byte, owner string, activated, received, now time
 		ValidUntil: expiry.UTC().Format(ciCompletionTimeLayout), URL: "https://github.com/" + repository + "/actions/runs/" + runID}, true
 }
 
+// These are a finite vocabulary of process-local operational observations,
+// never identifiers, raw errors, adapter output or webhook content.
+const (
+	ciObsReserved            = "reserved"
+	ciObsPendingCapacity     = "pending_capacity"
+	ciObsDuplicate           = "duplicate"
+	ciObsAdmissionFailed     = "admission_failed"
+	ciObsNotNew              = "not_new_admission"
+	ciObsProvisionalRace     = "provisional_race"
+	ciObsInvalidated         = "invalidated_or_expired"
+	ciObsIdentityMismatch    = "identity_mismatch"
+	ciObsNativeError         = "native_error"
+	ciObsReceiptError        = "receipt_error"
+	ciObsNoTerminal          = "no_new_terminal_mutation"
+	ciObsClaimCapacity       = "claim_capacity"
+	ciObsQueueFull           = "queue_full"
+	ciObsResponseTimeout     = "response_timeout"
+	ciObsProofRefused        = "proof_refused"
+	ciObsDeliveryError       = "handoff_error"
+	ciObsAdapterPanic        = "adapter_panic"
+	ciObsAttestationProved   = "attestation_proved"
+	ciObsHandoffAcknowledged = "handoff_acknowledged"
+)
+
 type ciAdmission struct {
 	origin      CICompletionOrigin
 	received    time.Time
@@ -283,6 +310,8 @@ type ciAdmission struct {
 	epoch       uint64
 	httpAttempt *ciHTTPAttempt
 	ready       bool
+	enqueued    bool // protected by dispatcher.mu; never retry this marker
+	terminal    sync.Once
 }
 
 type ciCompletionDispatcher struct {
@@ -297,6 +326,7 @@ type ciCompletionDispatcher struct {
 	epoch          uint64
 	paused         bool
 	canaryConsumed bool
+	canaryTerminal sync.Once // process-local one-admission status, no identity retention
 	queue          chan *ciAdmission
 }
 
@@ -313,12 +343,39 @@ func newCICompletionDispatcher(opts CICompletionOptions, now func() time.Time) (
 	return d, nil
 }
 
+func (d *ciCompletionDispatcher) observe(outcome string) {
+	mode := "enabled"
+	if d.options.CanaryRepositoryID != "" {
+		mode = "attest"
+	}
+	metrics.GetRegistry().CICompletionObservationsTotal.WithLabelValues(mode, outcome).Inc()
+}
+
+// An accepted potential marker contributes one reservation plus at most one
+// terminal observation, even if finish/claim/recovery race. No adapter callback
+// is invoked by the diagnostic path.
+func (d *ciCompletionDispatcher) recordTerminal(a *ciAdmission, outcome string) {
+	if a == nil {
+		return
+	}
+	a.terminal.Do(func() {
+		if d.options.CanaryRepositoryID != "" {
+			d.canaryTerminal.Do(func() { d.observe(outcome) })
+		} else {
+			d.observe(outcome)
+		}
+	})
+}
+
 func (d *ciCompletionDispatcher) setRecoveryMode(paused bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.paused != paused {
 		d.paused = paused
 		d.epoch++
+		for _, a := range d.pending {
+			d.recordTerminal(a, ciObsInvalidated)
+		}
 		clear(d.pending)
 	}
 }
@@ -326,6 +383,14 @@ func (d *ciCompletionDispatcher) setRecoveryMode(paused bool) {
 func (d *ciCompletionDispatcher) stop() {
 	d.setRecoveryMode(true)
 	d.cancel()
+	// A consumed canary that never reached provider proof is explicitly
+	// inconclusive on stop, even if its marker was already in the worker.
+	d.mu.Lock()
+	consumed := d.canaryConsumed
+	d.mu.Unlock()
+	if consumed {
+		d.canaryTerminal.Do(func() { d.observe(ciObsInvalidated) })
+	}
 }
 
 type ciIngressGeneration struct {
@@ -370,13 +435,19 @@ func (d *ciCompletionDispatcher) prepare(event *models.OrderedEvent, generation 
 	for key, a := range d.pending {
 		if !now.Before(a.expiry) {
 			delete(d.pending, key)
+			d.recordTerminal(a, ciObsInvalidated)
 		}
 	}
 	id := event.Sequence.DeliveryID
 	if d.options.CanaryRepositoryID != "" && (d.canaryConsumed || c.RepositoryID != d.options.CanaryRepositoryID) {
 		return nil
 	}
-	if len(d.pending) >= ciCompletionPendingCap || d.pending[id] != nil {
+	if len(d.pending) >= ciCompletionPendingCap {
+		d.observe(ciObsPendingCapacity)
+		return nil
+	}
+	if d.pending[id] != nil {
+		d.observe(ciObsDuplicate)
 		return nil
 	}
 	a := &ciAdmission{origin: CICompletionOrigin{DeliveryID: id, Candidate: c}, received: event.Sequence.ReceivedAt, expiry: expiry, epoch: d.epoch, httpAttempt: request}
@@ -388,6 +459,7 @@ func (d *ciCompletionDispatcher) prepare(event *models.OrderedEvent, generation 
 		d.canaryConsumed = true
 	}
 	d.pending[id] = a
+	d.observe(ciObsReserved)
 	return a
 }
 
@@ -403,6 +475,14 @@ func (d *ciCompletionDispatcher) finish(a *ciAdmission, outcome database.Admissi
 	}
 	if err != nil || outcome != database.AdmissionNew || d.paused || d.ctx.Err() != nil || a.epoch != d.epoch {
 		delete(d.pending, id)
+		switch {
+		case err != nil:
+			d.recordTerminal(a, ciObsAdmissionFailed)
+		case outcome != database.AdmissionNew:
+			d.recordTerminal(a, ciObsNotNew)
+		default:
+			d.recordTerminal(a, ciObsInvalidated)
+		}
 		return
 	}
 	a.ready = true
@@ -418,13 +498,32 @@ func (d *ciCompletionDispatcher) claim(event *models.OrderedEvent) *ciAdmission 
 	d.mu.Lock()
 	a := d.pending[event.Sequence.DeliveryID]
 	delete(d.pending, event.Sequence.DeliveryID)
+	provisional := a != nil && !a.ready
 	eligible := a != nil && a.ready && a.epoch == d.epoch && !d.paused && d.ctx.Err() == nil
 	d.mu.Unlock()
-	if !eligible || !event.Sequence.ReceivedAt.Equal(a.received) {
+	if a == nil {
 		return nil
 	}
-	c, ok := projectCICompletion(event.RawPayload, d.options.Owner, d.options.ActivatedAt, event.Sequence.ReceivedAt, d.now())
+	if !eligible {
+		if provisional {
+			d.recordTerminal(a, ciObsProvisionalRace)
+		} else {
+			d.recordTerminal(a, ciObsInvalidated)
+		}
+		return nil
+	}
+	if !event.Sequence.ReceivedAt.Equal(a.received) {
+		d.recordTerminal(a, ciObsIdentityMismatch)
+		return nil
+	}
+	now := d.now()
+	if !now.Before(a.expiry) {
+		d.recordTerminal(a, ciObsInvalidated)
+		return nil
+	}
+	c, ok := projectCICompletion(event.RawPayload, d.options.Owner, d.options.ActivatedAt, event.Sequence.ReceivedAt, now)
 	if !ok || c != a.origin.Candidate {
+		d.recordTerminal(a, ciObsIdentityMismatch)
 		return nil
 	}
 	return a
@@ -437,7 +536,11 @@ func (d *ciCompletionDispatcher) enqueue(a *ciAdmission) {
 	now := d.now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if a.enqueued {
+		return
+	} // same marker cannot change its actual queued outcome
 	if d.paused || d.ctx.Err() != nil || d.epoch != a.epoch || !now.Before(a.expiry) {
+		d.recordTerminal(a, ciObsInvalidated)
 		return
 	}
 	for key, expiry := range d.claimed {
@@ -446,14 +549,21 @@ func (d *ciCompletionDispatcher) enqueue(a *ciAdmission) {
 		}
 	}
 	tag := a.origin.Candidate.Tag
-	if _, ok := d.claimed[tag]; ok || len(d.claimed) >= ciCompletionDedupCap {
+	if _, ok := d.claimed[tag]; ok {
+		d.recordTerminal(a, ciObsDuplicate)
+		return
+	}
+	if len(d.claimed) >= ciCompletionDedupCap {
+		d.recordTerminal(a, ciObsClaimCapacity)
 		return
 	}
 	// Do not evict another unexpired claim or retry this one on a full queue.
 	d.claimed[tag] = a.expiry
+	a.enqueued = true
 	select {
 	case d.queue <- a:
 	default:
+		d.recordTerminal(a, ciObsQueueFull)
 	}
 }
 
@@ -465,6 +575,17 @@ func (d *ciCompletionDispatcher) stillEligible(a *ciAdmission) bool {
 
 func (d *ciCompletionDispatcher) worker() {
 	defer close(d.done)
+	// On stop, observe remaining finite queued claims, never attempting them.
+	defer func() {
+		for {
+			select {
+			case a := <-d.queue:
+				d.recordTerminal(a, ciObsInvalidated)
+			default:
+				return
+			}
+		}
+	}()
 	for {
 		select {
 		case <-d.ctx.Done():
@@ -477,8 +598,13 @@ func (d *ciCompletionDispatcher) worker() {
 
 func (d *ciCompletionDispatcher) dispatch(a *ciAdmission) {
 	// An optional local adapter failure/panic cannot terminate native work.
-	defer func() { _ = recover() }()
+	defer func() {
+		if recover() != nil {
+			d.recordTerminal(a, ciObsAdapterPanic)
+		}
+	}()
 	if !d.stillEligible(a) {
+		d.recordTerminal(a, ciObsInvalidated)
 		return
 	}
 	if d.options.RequireProviderReceipt {
@@ -487,6 +613,7 @@ func (d *ciCompletionDispatcher) dispatch(a *ciAdmission) {
 		// for provider delivery recording, then one bounded proof (no polling)
 		// and separate send budget. Unknown/lagged proofs drop rather than retry.
 		if a.httpAttempt == nil {
+			d.recordTerminal(a, ciObsIdentityMismatch)
 			return
 		}
 		deadline := time.Now().Add(20 * time.Second)
@@ -500,8 +627,10 @@ func (d *ciCompletionDispatcher) dispatch(a *ciAdmission) {
 		select {
 		case <-a.httpAttempt.responseReady:
 		case <-responseWait.C:
+			d.recordTerminal(a, ciObsResponseTimeout)
 			return
 		case <-ctx.Done():
+			d.recordTerminal(a, ciObsInvalidated)
 			return
 		}
 		delay := time.NewTimer(2 * time.Second)
@@ -509,18 +638,25 @@ func (d *ciCompletionDispatcher) dispatch(a *ciAdmission) {
 		select {
 		case <-delay.C:
 		case <-ctx.Done():
+			d.recordTerminal(a, ciObsInvalidated)
 			return
 		}
 		if !d.stillEligible(a) {
+			d.recordTerminal(a, ciObsInvalidated)
 			return
 		}
 		proofCtx, stopProof := context.WithTimeout(ctx, 4*time.Second)
 		proven := d.options.ProveLiveDelivery(proofCtx, a.origin) && proofCtx.Err() == nil
 		stopProof()
-		if !proven || ctx.Err() != nil || !d.stillEligible(a) {
+		if !proven {
+			d.recordTerminal(a, ciObsProofRefused)
 			return
 		}
-		_ = d.options.Deliver(ctx, a.origin.Candidate)
+		if ctx.Err() != nil || !d.stillEligible(a) {
+			d.recordTerminal(a, ciObsInvalidated)
+			return
+		}
+		d.deliver(ctx, a)
 		return
 	}
 	deadline := time.Now().Add(ciCompletionAdapterBudget)
@@ -529,8 +665,31 @@ func (d *ciCompletionDispatcher) dispatch(a *ciAdmission) {
 	}
 	ctx, cancel := context.WithDeadline(d.ctx, deadline)
 	defer cancel()
-	if ctx.Err() != nil || !d.options.ProveLiveDelivery(ctx, a.origin) || ctx.Err() != nil || !d.stillEligible(a) {
+	if ctx.Err() != nil {
+		d.recordTerminal(a, ciObsInvalidated)
 		return
 	}
-	_ = d.options.Deliver(ctx, a.origin.Candidate)
+	if !d.options.ProveLiveDelivery(ctx, a.origin) {
+		d.recordTerminal(a, ciObsProofRefused)
+		return
+	}
+	if ctx.Err() != nil || !d.stillEligible(a) {
+		d.recordTerminal(a, ciObsInvalidated)
+		return
+	}
+	d.deliver(ctx, a)
+}
+
+func (d *ciCompletionDispatcher) deliver(ctx context.Context, a *ciAdmission) {
+	if err := d.options.Deliver(ctx, a.origin.Candidate); err != nil {
+		d.recordTerminal(a, ciObsDeliveryError)
+		return
+	}
+	if d.options.CanaryRepositoryID != "" {
+		d.recordTerminal(a, ciObsAttestationProved)
+	} else {
+		// Acknowledged handoff is not delivery to a subscriber, nor proof of
+		// receiver membership/acceptance. The receiver owns those outcomes.
+		d.recordTerminal(a, ciObsHandoffAcknowledged)
+	}
 }

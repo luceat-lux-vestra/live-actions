@@ -108,9 +108,12 @@ func TestProviderReceiptMissingOrAmbiguousHookAndRecoveryNoSignal(t *testing.T) 
 }
 func TestProviderCanaryOneTargetAndRefusedProofNeverDelivers(t *testing.T) {
 	f := providerFixture(t, "9223372036854775807", false)
+	reservedBefore := ciObservationValue(t, "attest", "reserved")
+	refusedBefore := ciObservationValue(t, "attest", "proof_refused")
 	e := ciTestEvent(88, 1, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "completed", "completed", "failure", f.at)
 	ack := f.sendReceipt(t, e, "1234")
 	require.NotEmpty(t, ack.Header().Get(CIReceiptHeader))
+	require.Equal(t, reservedBefore+1, ciObservationValue(t, "attest", "reserved"))
 	f.apply(t, e.delivery)
 	select {
 	case <-f.proofs:
@@ -122,6 +125,10 @@ func TestProviderCanaryOneTargetAndRefusedProofNeverDelivers(t *testing.T) {
 		t.Fatal("refused proof delivered")
 	case <-time.After(20 * time.Millisecond):
 	}
+	require.Eventually(t, func() bool {
+		v, e := readCIObservation("attest", "proof_refused")
+		return e == nil && v == refusedBefore+1
+	}, time.Second, time.Millisecond)
 	next := ciTestEvent(89, 1, "aaaaaaaa-bbbb-cccc-dddd-ffffffffffff", "completed", "completed", "success", f.at)
 	ack = f.sendReceipt(t, next, "1234")
 	require.Equal(t, http.StatusAccepted, ack.Code)
@@ -135,4 +142,42 @@ func TestProviderDefaultOffDoesNotReturnReceiptHeader(t *testing.T) {
 	ack := f.sendReceipt(t, e, "1234")
 	require.Equal(t, http.StatusAccepted, ack.Code)
 	require.Empty(t, ack.Header().Get(CIReceiptHeader))
+}
+
+func TestProviderCanaryActualReceiptProofObservationIsNotDeviceDelivery(t *testing.T) {
+	f := providerFixture(t, "9223372036854775807", true)
+	proved := ciObservationValue(t, "attest", "attestation_proved")
+	acknowledged := ciObservationValue(t, "attest", "handoff_acknowledged")
+	reserved := ciObservationValue(t, "attest", "reserved")
+	e := ciTestEvent(91, 1, "aaaaaaaa-bbbb-cccc-dddd-111111111111", "completed", "completed", "success", f.at)
+	ack := f.sendReceipt(t, e, "1234")
+	require.NotEmpty(t, ack.Header().Get(CIReceiptHeader))
+	require.Equal(t, reserved+1, ciObservationValue(t, "attest", "reserved"))
+	f.apply(t, e.delivery)
+	f.receipt(t, e.delivery, "processed", 1)
+	// Fixture sink is in-memory; the actual configured attest sink is no-op.
+	select {
+	case o := <-f.proofs:
+		require.Equal(t, e.delivery, o.DeliveryID)
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing canary proof")
+	}
+	select {
+	case c := <-f.calls:
+		require.Equal(t, "91", c.RunID)
+	case <-time.After(time.Second):
+		t.Fatal("missing in-memory completion")
+	}
+	require.Eventually(t, func() bool {
+		v, e := readCIObservation("attest", "attestation_proved")
+		return e == nil && v == proved+1
+	}, time.Second, time.Millisecond)
+	require.Equal(t, acknowledged, ciObservationValue(t, "attest", "handoff_acknowledged"))
+	next := ciTestEvent(92, 1, "aaaaaaaa-bbbb-cccc-dddd-222222222222", "completed", "completed", "success", f.at)
+	ack = f.sendReceipt(t, next, "1234")
+	require.Empty(t, ack.Header().Get(CIReceiptHeader))
+	f.apply(t, next.delivery)
+	f.receipt(t, next.delivery, "processed", 1)
+	f.noNotify(t)
+	require.Equal(t, reserved+1, ciObservationValue(t, "attest", "reserved"))
 }

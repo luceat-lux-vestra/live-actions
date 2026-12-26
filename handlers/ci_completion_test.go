@@ -356,10 +356,12 @@ func TestCICompletionSuppressDirectLegacyRecoveryEnrichmentAndReconciliation(t *
 	changed, err := f.db.AddOrUpdateRun(context.Background(), old, old.UpdatedAt)
 	require.NoError(t, err)
 	require.True(t, changed)
+	noTerminalBefore := ciObservationValue(t, "enabled", "no_new_terminal_mutation")
 	enrich := ciTestEvent(108, 1, "live-enrich", "completed", "completed", "success", f.at)
 	f.send(t, enrich, http.StatusAccepted)
 	f.apply(t, enrich.delivery)
 	f.receipt(t, enrich.delivery, "processed", 1)
+	require.Equal(t, noTerminalBefore+1, ciObservationValue(t, "enabled", "no_new_terminal_mutation"))
 	f.noNotify(t)
 	require.NoError(t, f.r.QueryRow("SELECT run_attempt FROM workflow_runs WHERE id=108").Scan(&n))
 	require.Equal(t, 1, n)
@@ -394,6 +396,8 @@ func TestCICompletionSuppressDirectLegacyRecoveryEnrichmentAndReconciliation(t *
 
 func TestCICompletionRollbackReceiptFailureAndStartupDuplicateNoAlert(t *testing.T) {
 	f := newCIFixture(t)
+	nativeErrorBefore := ciObservationValue(t, "enabled", "native_error")
+	receiptErrorBefore := ciObservationValue(t, "enabled", "receipt_error")
 	// Synthetic first native mutation fails. The same persisted delivery
 	// later succeeds but its single in-memory first-attempt marker was consumed.
 	event := ciTestEvent(201, 1, "live-native-rollback", "completed", "completed", "success", f.at)
@@ -403,6 +407,7 @@ func TestCICompletionRollbackReceiptFailureAndStartupDuplicateNoAlert(t *testing
 	require.NoError(t, err)
 	require.Error(t, f.h.processOrderedEventContext(context.Background(), stored))
 	f.receipt(t, event.delivery, "pending", 0)
+	require.Equal(t, nativeErrorBefore+1, ciObservationValue(t, "enabled", "native_error"))
 	f.noNotify(t)
 	_, err = f.w.Exec("DROP TRIGGER fail_native")
 	require.NoError(t, err)
@@ -418,6 +423,7 @@ func TestCICompletionRollbackReceiptFailureAndStartupDuplicateNoAlert(t *testing
 	require.NoError(t, err)
 	require.Error(t, f.h.processOrderedEventContext(context.Background(), stored))
 	f.receipt(t, event.delivery, "pending", 1)
+	require.Equal(t, receiptErrorBefore+1, ciObservationValue(t, "enabled", "receipt_error"))
 	f.noNotify(t)
 	_, err = f.w.Exec("DROP TRIGGER fail_terminal")
 	require.NoError(t, err)
@@ -454,6 +460,8 @@ func TestCICompletionRollbackReceiptFailureAndStartupDuplicateNoAlert(t *testing
 
 func TestCICompletionNonblockingBoundedDispatcherAndProvisionalRace(t *testing.T) {
 	at := time.Now().UTC().Truncate(time.Second)
+	queueFullBefore := ciObservationValue(t, "enabled", "queue_full")
+	provisionalBefore := ciObservationValue(t, "enabled", "provisional_race")
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
@@ -489,6 +497,7 @@ func TestCICompletionNonblockingBoundedDispatcherAndProvisionalRace(t *testing.T
 	a := d.prepare(raced, d.ingressGeneration())
 	require.NotNil(t, a)
 	require.Nil(t, d.claim(raced))
+	require.Equal(t, provisionalBefore+1, ciObservationValue(t, "enabled", "provisional_race"))
 	d.finish(a, database.AdmissionNew, nil)
 	require.Nil(t, d.claim(raced))
 	ready := func(id int64) *ciAdmission {
@@ -515,6 +524,7 @@ func TestCICompletionNonblockingBoundedDispatcherAndProvisionalRace(t *testing.T
 		d.enqueue(a)
 	}
 	require.Len(t, d.queue, ciCompletionQueueCap)
+	require.Equal(t, queueFullBefore+20, ciObservationValue(t, "enabled", "queue_full"), "full queue records each distinct lost marker once")
 	d.setRecoveryMode(true)
 	d.setRecoveryMode(false)
 	close(release)

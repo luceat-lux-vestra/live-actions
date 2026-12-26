@@ -75,7 +75,7 @@ func LoadOptions(configFile string, now func() time.Time, canaryResult func(bool
 		opts.CanaryRepositoryID = cfg.CanaryRepositoryID
 		opts.Deliver = func(context.Context, handlers.CICompletionCandidate) error { return nil }
 	case "enabled":
-		if cfg.CanaryRepositoryID != "" || !privateParent(cfg.SocketPath) {
+		if cfg.CanaryRepositoryID != "" || !privateSocketPath(cfg.SocketPath) {
 			return zero, senderDenied
 		}
 		a, e := url.Parse(cfg.Audience)

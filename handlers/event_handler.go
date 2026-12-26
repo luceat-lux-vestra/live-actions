@@ -46,8 +46,9 @@ func NewWebhookHandlerWithCountRefresh(config *config.Config, db database.Databa
 }
 
 // NewWebhookHandlerWithCICompletion constructs an explicitly opted-in,
-// trusted in-process source adapter before replay workers start. The server
-// continues to use the default-off constructor; no actual sender is wired.
+// trusted in-process source adapter before replay workers start. The normal
+// server uses the default-off constructor unless explicit private configuration
+// supplies a qualified attest (no-send) or enabled sender adapter.
 func NewWebhookHandlerWithCICompletion(config *config.Config, db database.DatabaseInterface, classifier *models.ReviewClassifier, refreshCounts func(), options CICompletionOptions) (*WebhookHandler, error) {
 	// The fixed receiver contract and canonical run links are github.com
 	// only. Do not project an Enterprise-host event into that identity.
