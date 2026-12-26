@@ -18,6 +18,15 @@ type JobMutationResult struct {
 	PreviousStatus models.JobStatus
 }
 
+// RunMutationResult distinguishes an actual committed lifecycle transition
+// from an attempt-only enrichment, an ignored transition, and an untracked
+// programmatic write. Notification callers must require both proof fields.
+type RunMutationResult struct {
+	Changed               bool
+	NativeEffectCommitted bool
+	NewTerminalMutation   bool
+}
+
 // DatabaseInterface defines the contract for database operations
 type DatabaseInterface interface {
 	// StopExternalQueries cancels and joins cache-owned queries before closing the pools.

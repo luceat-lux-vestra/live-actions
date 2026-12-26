@@ -212,23 +212,30 @@ func (db *DBWrapper) AddOrUpdateRun(ctx context.Context, workflowRun models.Work
 }
 
 func (db *DBWrapper) AddOrUpdateRunForDelivery(ctx context.Context, workflowRun models.WorkflowRun, eventTimestamp time.Time, deliveryID string) (bool, error) {
+	result, err := db.MutateWorkflowRunForDelivery(ctx, workflowRun, eventTimestamp, deliveryID)
+	return result.Changed, err
+}
+
+// MutateWorkflowRunForDelivery reports proof only for an actual committed
+// tracked native transition. The old bool API remains source-compatible.
+func (db *DBWrapper) MutateWorkflowRunForDelivery(ctx context.Context, workflowRun models.WorkflowRun, eventTimestamp time.Time, deliveryID string) (RunMutationResult, error) {
 	incomingPrio, ok := models.RunStatusPriority(workflowRun.Status)
 	if !ok || workflowRun.RunAttempt < 0 {
-		return false, nil
+		return RunMutationResult{}, nil
 	}
 
 	tx, err := db.writeDB.BeginTx(ctx, nil)
 	if err != nil {
-		return false, fmt.Errorf("failed to start transaction: %w", err)
+		return RunMutationResult{}, fmt.Errorf("failed to start transaction: %w", err)
 	}
 
 	defer func() { _ = tx.Rollback() }()
 	tracked, committed, err := nativeMutationReceipt(ctx, tx, deliveryID, "workflow_run", fmt.Sprintf("run_%d", workflowRun.ID))
 	if err != nil {
-		return false, err
+		return RunMutationResult{}, err
 	}
 	if committed {
-		return false, nil
+		return RunMutationResult{}, nil
 	}
 
 	var existingStatus, existingConclusion string
@@ -238,15 +245,16 @@ func (db *DBWrapper) AddOrUpdateRunForDelivery(ctx context.Context, workflowRun 
 		Scan(&existingStatus, &existingConclusion, &existingAttempt, &existingUpdated, &existingCreated)
 	if err != nil && err != sql.ErrNoRows {
 		_ = tx.Rollback()
-		return false, fmt.Errorf("failed to load existing run status: %w", err)
+		return RunMutationResult{}, fmt.Errorf("failed to load existing run status: %w", err)
 	}
 
+	newTerminal := err == sql.ErrNoRows && workflowRun.RunAttempt > 0 && workflowRun.Status == models.JobStatusCompleted
 	if err == nil {
 		existing := models.JobStatus(existingStatus)
 		existingPrio, existingKnown := models.RunStatusPriority(existing)
 		if workflowRun.RunAttempt < existingAttempt {
 			_ = tx.Rollback()
-			return false, nil
+			return RunMutationResult{}, nil
 		}
 		// Only matching terminal evidence at the same native update instant
 		// can establish attempt 1 on a migrated terminal row. Never rewrite
@@ -258,9 +266,10 @@ func (db *DBWrapper) AddOrUpdateRunForDelivery(ctx context.Context, workflowRun 
 			workflowRun.UpdatedAt.Equal(recordedUpdate) {
 			if _, err := tx.ExecContext(ctx, "UPDATE workflow_runs SET run_attempt = 1 WHERE id = ?", workflowRun.ID); err != nil {
 				_ = tx.Rollback()
-				return false, err
+				return RunMutationResult{}, err
 			}
-			return true, commitNativeMutation(ctx, tx, deliveryID, tracked)
+			err := commitNativeMutation(ctx, tx, deliveryID, tracked)
+			return RunMutationResult{Changed: true, NativeEffectCommitted: tracked && err == nil}, err
 		}
 		newAttempt := existingAttempt > 0 && workflowRun.RunAttempt > existingAttempt
 		if existingAttempt == 0 && workflowRun.RunAttempt > 0 {
@@ -273,14 +282,20 @@ func (db *DBWrapper) AddOrUpdateRunForDelivery(ctx context.Context, workflowRun 
 			}
 			if !observed.IsZero() && (workflowRun.UpdatedAt.IsZero() || workflowRun.UpdatedAt.Before(observed)) {
 				_ = tx.Rollback()
-				return false, nil
+				return RunMutationResult{}, nil
 			}
 			newAttempt = workflowRun.RunAttempt > 1 && !observed.IsZero() && workflowRun.UpdatedAt.After(observed)
 		}
 		if !newAttempt && (models.IsTerminalRunStatus(existing) || (existingKnown && incomingPrio < existingPrio)) {
 			_ = tx.Rollback()
-			return false, nil
+			return RunMutationResult{}, nil
 		}
+		// A legacy unknown attempt cannot prove a newly completed attempt.
+		// A known new attempt, or transition from a known nonterminal state
+		// within a known attempt, can. Reconciliation follows a separate API.
+		newTerminal = workflowRun.Status == models.JobStatusCompleted && workflowRun.RunAttempt > 0 &&
+			existingAttempt > 0 && existingKnown && (newAttempt || !models.IsTerminalRunStatus(existing))
+
 	}
 
 	_, err = tx.ExecContext(ctx,
@@ -305,14 +320,14 @@ func (db *DBWrapper) AddOrUpdateRunForDelivery(ctx context.Context, workflowRun 
 
 	if err != nil {
 		_ = tx.Rollback()
-		return false, fmt.Errorf("failed to execute upsert: %w", err)
+		return RunMutationResult{}, fmt.Errorf("failed to execute upsert: %w", err)
 	}
 
 	if err = commitNativeMutation(ctx, tx, deliveryID, tracked); err != nil {
-		return false, fmt.Errorf("failed to commit transaction: %w", err)
+		return RunMutationResult{}, fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
-	return true, nil
+	return RunMutationResult{Changed: true, NativeEffectCommitted: tracked, NewTerminalMutation: newTerminal}, nil
 }
 
 // runJobStatusMatch is the shared attempt-aware predicate for job-level
