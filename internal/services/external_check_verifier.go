@@ -13,6 +13,8 @@ import (
 
 	"github.com/gateixeira/live-actions/internal/database"
 	"github.com/gateixeira/live-actions/models"
+	"github.com/gateixeira/live-actions/pkg/logger"
+	"go.uber.org/zap"
 )
 
 // externalCheckFailure carries an operator-safe category and lookup stage.
@@ -171,7 +173,22 @@ func (r *RunReconciler) verifyExternalCheckSnapshot(ctx context.Context, candida
 			scope, assessErr := models.AssessExternalCheckPRScope(repository.ID, check.HeadSHA, prs, complete)
 			if assessErr == nil {
 				verification.PRScope, verification.PullRequests, verification.PRListComplete = scope, prs, complete
+			} else {
+				scopeErr = &externalCheckFailure{kind: "invalid_pull_request_association", stage: "pull_requests"}
 			}
+		}
+		if scopeErr != nil {
+			// Preserve the valid check snapshot, but do not lose the operator-safe
+			// permission/transport diagnostic for the unknown association.
+			kind, stage, status := externalCheckFailureKind(scopeErr)
+			if stage == "" {
+				stage = "pull_requests"
+			}
+			fields := []zap.Field{zap.Int64("repository_id", repository.ID), zap.Int64("check_run_id", check.ID), zap.String("reason", kind), zap.String("stage", stage)}
+			if status != 0 {
+				fields = append(fields, zap.Int("http_status", status))
+			}
+			logger.Logger.Warn("External check PR scope unavailable", fields...)
 		}
 		// Keep the earlier check snapshot time as a conservative freshness bound.
 	}
@@ -231,9 +248,10 @@ func (r *RunReconciler) fetchCheckPRPage(ctx context.Context, client *http.Clien
 		return nil, false, &externalCheckFailure{kind: "lookup_failed", stage: "pull_requests", cause: err}
 	}
 	var response []struct {
-		Number int64  `json:"number"`
-		State  string `json:"state"`
-		Base   struct {
+		Number   int64           `json:"number"`
+		State    string          `json:"state"`
+		MergedAt json.RawMessage `json:"merged_at"`
+		Base     struct {
 			Repo struct {
 				ID int64 `json:"id"`
 			} `json:"repo"`
@@ -247,7 +265,15 @@ func (r *RunReconciler) fetchCheckPRPage(ctx context.Context, client *http.Clien
 	}
 	prs := make([]models.ExternalCheckPullRequest, 0, len(response))
 	for _, pr := range response {
-		prs = append(prs, models.ExternalCheckPullRequest{Number: pr.Number, RepositoryID: pr.Base.Repo.ID, State: pr.State, HeadSHA: pr.Head.SHA})
+		var mergedAt *time.Time
+		// A closed PR response with an omitted merged_at is not equivalent
+		// to an explicit null (not merged). Preserve field presence in the
+		// snapshot so later reads cannot turn ambiguous scope into obsolete.
+		known := len(pr.MergedAt) != 0
+		if known && json.Unmarshal(pr.MergedAt, &mergedAt) != nil {
+			return nil, false, &externalCheckFailure{kind: "invalid_pull_request_merge_state", stage: "pull_requests"}
+		}
+		prs = append(prs, models.ExternalCheckPullRequest{Number: pr.Number, RepositoryID: pr.Base.Repo.ID, State: pr.State, HeadSHA: pr.Head.SHA, MergedAt: mergedAt, MergeStateKnown: known})
 	}
 	return prs, !hasPagination && len(response) < models.MaxExternalCheckPullRequests, nil
 }

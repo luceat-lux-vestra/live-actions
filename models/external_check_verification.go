@@ -91,10 +91,12 @@ func (v ExternalCheckVerification) Validate() error {
 // A bounded API result establishes PR association at the snapshot time only.
 // The check identity is counted once even if associated with multiple PRs.
 type ExternalCheckPullRequest struct {
-	Number       int64  `json:"number"`
-	RepositoryID int64  `json:"repository_id"`
-	State        string `json:"state"`
-	HeadSHA      string `json:"head_sha"`
+	Number          int64      `json:"number"`
+	RepositoryID    int64      `json:"repository_id"`
+	State           string     `json:"state"`
+	HeadSHA         string     `json:"head_sha"`
+	MergedAt        *time.Time `json:"merged_at,omitempty"`
+	MergeStateKnown bool       `json:"merge_state_known,omitempty"`
 }
 
 const MaxExternalCheckPullRequests = 10
@@ -105,23 +107,35 @@ func AssessExternalCheckPRScope(repositoryID int64, headSHA string, prs []Extern
 	}
 	seen := make(map[int64]bool)
 	current := false
+	merged := 0
+	unknownClosed := false
 	for _, pr := range prs {
 		_, err := hex.DecodeString(pr.HeadSHA)
 		if pr.Number <= 0 || seen[pr.Number] || pr.RepositoryID != repositoryID ||
-			(pr.State != "open" && pr.State != "closed") || len(pr.HeadSHA) != 40 || err != nil {
+			(pr.State != "open" && pr.State != "closed") || len(pr.HeadSHA) != 40 || err != nil ||
+			!ValidExternalCheckVerificationTimestamp(pr.MergedAt) || (pr.MergedAt != nil && (pr.State != "closed" || !pr.MergeStateKnown)) {
 			return "unknown", fmt.Errorf("invalid pull request association")
 		}
 		seen[pr.Number] = true
+		if pr.MergedAt != nil {
+			merged++
+		}
+		unknownClosed = unknownClosed || (pr.State == "closed" && !pr.MergeStateKnown)
 		current = current || (pr.State == "open" && strings.EqualFold(pr.HeadSHA, headSHA))
 	}
 	if current {
 		return "current_open_head", nil
 	}
-	if !complete {
+	if !complete || unknownClosed {
 		return "unknown", nil
 	}
-	if len(prs) == 0 {
+	// GitHub associates a default-branch commit with the merged PR that
+	// introduced it. This is not evidence that the check belonged to that PR.
+	if len(prs) == 0 || merged == len(prs) {
 		return "unassociated", nil
+	}
+	if merged > 0 {
+		return "unknown", nil
 	}
 	return "obsolete", nil
 }

@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -56,7 +57,7 @@ func TestExternalCurrentPartitionReconcilesWithoutRewritingObservations(t *testi
 				v.PullRequests = []models.ExternalCheckPullRequest{{Number: 1, RepositoryID: 12, State: "open", HeadSHA: v.HeadSHA}}
 			default:
 				v.PRScope = "obsolete"
-				v.PullRequests = []models.ExternalCheckPullRequest{{Number: id, RepositoryID: 12, State: "closed", HeadSHA: v.HeadSHA}}
+				v.PullRequests = []models.ExternalCheckPullRequest{{Number: id, RepositoryID: 12, State: "closed", HeadSHA: v.HeadSHA, MergeStateKnown: true}}
 			}
 		}
 		wrote, err := db.StoreExternalCheckVerification(ctx, c, v)
@@ -159,7 +160,7 @@ func TestExternalScheduledCandidateCadenceAndPriority(t *testing.T) {
 			v.Status, v.Conclusion, v.CompletedAt = "in_progress", "", nil
 			v.PRListComplete = true
 			v.PRScope = "obsolete"
-			p := models.ExternalCheckPullRequest{Number: v.CheckRunID, RepositoryID: 12, HeadSHA: v.HeadSHA, State: "closed"}
+			p := models.ExternalCheckPullRequest{Number: v.CheckRunID, RepositoryID: 12, HeadSHA: v.HeadSHA, State: "closed", MergeStateKnown: true}
 			if v.CheckRunID == 3 {
 				v.PRScope = "current_open_head"
 				p.State = "open"
@@ -190,4 +191,54 @@ func TestExternalScheduledCandidateCadenceAndPriority(t *testing.T) {
 	require.Equal(t, []int64{3, 4}, get(policy))
 	policy.PreferActive = false
 	require.Equal(t, []int64{4, 3}, get(policy))
+}
+
+func TestLegacyObsoleteWithoutMergePresenceIsUnverifiedOnRead(t *testing.T) {
+	db := newTestDB(t).(*DBWrapper)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	_, err := db.StoreCheckRunObservation(ctx, verificationFixture(101), "old-check", now.Add(-time.Hour))
+	require.NoError(t, err)
+	upper, err := db.ExternalCheckVerificationUpperID(ctx)
+	require.NoError(t, err)
+	cs, err := db.ListExternalCheckVerificationCandidates(ctx, now, now, 0, upper, 10, true)
+	require.NoError(t, err)
+	require.Len(t, cs, 1)
+	v := resultForCandidate(cs[0], now)
+	v.Status, v.Conclusion, v.CompletedAt = "in_progress", "", nil
+	v.PRScope, v.PRListComplete = "obsolete", true
+	v.PullRequests = []models.ExternalCheckPullRequest{{Number: 1, RepositoryID: 12, State: "closed", HeadSHA: v.HeadSHA, MergeStateKnown: true}}
+	wrote, err := db.StoreExternalCheckVerification(ctx, cs[0], v)
+	require.NoError(t, err)
+	require.True(t, wrote)
+	read, err := db.GetExternalCheckVerification(ctx, 12, 101)
+	require.NoError(t, err)
+	require.Equal(t, "obsolete", read.PRScope)
+	summary, err := db.queryExternalCheckSummary(ctx, 12, 88, true, now.Add(-24*time.Hour), now, 30*time.Minute)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, summary.Current.Obsolete)
+
+	// Simulate an immutable older snapshot from before merge-state presence
+	// was tracked. The new store rejects its unsupported obsolete claim.
+	v.PullRequests[0].MergeStateKnown = false
+	_, err = db.StoreExternalCheckVerification(ctx, cs[0], v)
+	require.Error(t, err)
+	legacy, err := json.Marshal(v)
+	require.NoError(t, err)
+	_, err = db.writeDB.Exec("UPDATE external_check_verifications SET snapshot=? WHERE repository_id=12 AND check_run_id=101", string(legacy))
+	require.NoError(t, err)
+	read, err = db.GetExternalCheckVerification(ctx, 12, 101)
+	require.NoError(t, err)
+	require.Equal(t, "unknown", read.PRScope)
+	require.False(t, read.PullRequests[0].MergeStateKnown)
+	for _, asOf := range []time.Time{now, now.Add(31 * time.Minute)} {
+		summary, err = db.queryExternalCheckSummary(ctx, 12, 88, true, asOf.Add(-24*time.Hour), asOf, 30*time.Minute)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, summary.Current.Unverified)
+		require.Zero(t, summary.Current.Obsolete)
+		require.Zero(t, summary.Current.LastObsolete)
+	}
+	var unchanged string
+	require.NoError(t, db.readDB.QueryRow("SELECT snapshot FROM external_check_verifications WHERE repository_id=12 AND check_run_id=101").Scan(&unchanged))
+	require.Equal(t, string(legacy), unchanged)
 }

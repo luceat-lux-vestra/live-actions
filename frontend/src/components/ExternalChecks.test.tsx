@@ -59,6 +59,7 @@ describe('ExternalChecks', () => {
     render(<ExternalChecks ready refreshSignal={0} connected />)
     const current = screen.getByRole('region', { name: 'Verified current PR checks' })
     await within(current).findByText('API running')
+    expect(within(current).getByText(/partial counts, limited to ten HTTP dispatches per sweep/)).toBeInTheDocument()
     expect(within(current).getByText('10')).toBeInTheDocument()
     expect(within(current).getByText('9')).toBeInTheDocument()
     const history = screen.getByRole('region', { name: 'Check overview' })

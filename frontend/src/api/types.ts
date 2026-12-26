@@ -210,7 +210,7 @@ export interface ExternalCheckVerification {
   completed_at: string | null
   pr_scope?: "current_open_head" | "obsolete" | "unassociated" | "unknown"
   pr_list_complete?: boolean
-  pull_requests?: { number: number; repository_id: number; state: "open" | "closed"; head_sha: string }[]
+  pull_requests?: { number: number; repository_id: number; state: "open" | "closed"; head_sha: string; merged_at?: string; merge_state_known?: boolean }[]
 }
 
 export interface ExternalCheckVerificationResponse {

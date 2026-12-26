@@ -138,6 +138,12 @@ func (db *DBWrapper) queryExternalCheckSummary(ctx context.Context, repositoryID
         ), current_states AS MATERIALIZED (
             SELECT c.repository_id, c.check_run_id, v.verified_at_ms, CASE
                 WHEN v.repository_id IS NULL THEN 'unverified'
+                WHEN json_extract(v.snapshot,'$.pr_scope')='obsolete' AND (
+                    COALESCE(json_array_length(v.snapshot,'$.pull_requests'),0)=0 OR EXISTS (
+                        SELECT 1 FROM json_each(v.snapshot,'$.pull_requests') pr
+                        WHERE json_extract(pr.value,'$.state')='closed'
+                            AND COALESCE(json_extract(pr.value,'$.merge_state_known'),0)<>1
+                    )) THEN 'unverified'
                 WHEN v.verified_at_ms <= ? THEN CASE
                     WHEN json_extract(v.snapshot,'$.status')='completed' THEN 'last_terminal'
                     WHEN json_extract(v.snapshot,'$.pr_scope')='obsolete' THEN 'last_obsolete'

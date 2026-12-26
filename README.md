@@ -195,8 +195,8 @@ stored stable ID; the check lookup then uses the validated current name.
 Failed or inaccessible lookups do not invent a result. Non-rate-limited failures use a
 bounded (1,024 entries), process-local one-hour cooldown for the unchanged
 observation revision; restarting the service clears it. Diagnostic logs
-identify the lookup stage, safe reason and HTTP status without raw transport
-messages. Each ordinary sweep reserves at least five of the ten transport
+identify the lookup stage, safe reason and HTTP status when available without raw transport
+messages, including non-rate-limited PR-scope denials that preserve a valid check snapshot. Each ordinary sweep reserves at least five of the ten transport
 dispatches for the historical cursor, using a separate bounded priority lane for recently received
 or previously current/open-head checks; the priority lane sees newer arrivals
 even while historical pagination is in progress. Fresh current snapshots are
@@ -215,11 +215,17 @@ history can use the otherwise idle full cap). Of budget-exhaustion outcomes,
 only actual full-cap exhaustion cools the revision and allows subsequent
 identities to progress. The first bounded commit-associated PR page (at most
 ten entries) supplies base repository ID, PR number, open/closed state and
-current head SHA. Only a positive current open head match is eligible for
+current head SHA, and merge-state evidence when available. Only a positive current open head match is eligible for
 running/pending; closed/superseded requires a complete nonempty associated page
 and a separate complete negative open-head page (the commit-association API can
 omit open PRs for default-branch commits). No pagination is followed. Missing,
 malformed, inaccessible or incomplete negative evidence stays unverified.
+A merged PR association alone does not identify a check as PR work: only
+merged associations are treated as unassociated, and mixed merged and obsolete
+associations remain unknown unless a current open head is proved. A closed PR
+with omitted merge-state evidence is also unknown; only explicit null means
+not merged. Legacy obsolete snapshots missing that evidence are unverified on
+read without changing the retained snapshot.
 Unknown PR scope also cools down for one hour per revision. An intervening
 webhook observation invalidates the prior verification, even at the same
 receipt millisecond.
@@ -247,7 +253,8 @@ old contribute to current categories; expired terminal/obsolete snapshots are
 retained and labeled separately. API-completed checks and checks whose only associated PRs are
 closed/superseded do not count toward running or pending. An unassociated,
 ambiguous, expired or not yet scanned identity is unverified. Counts are
-partial (checks never observed locally are not included) and pending is never
+partial (checks never observed locally are not included; the fixed ten HTTP
+dispatches per sweep may cover only a few identities) and pending is never
 running. Disabled/failed summaries show unavailable, rather than a misleading
 zero. The older observed cards, retained history and native metrics are
 unchanged; API snapshots do not synthesize webhook receipts, CI-end events,

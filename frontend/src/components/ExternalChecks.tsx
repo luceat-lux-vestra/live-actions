@@ -195,7 +195,7 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
       </form>
       <section aria-label="Verified current PR checks" className="space-y-2">
         <h2 className="text-sm font-semibold text-gray-200">Current open-PR checks (GitHub API)</h2>
-        <p className="text-xs text-gray-400">Reconciles retained nonterminal check identities with fresh GitHub API snapshots. Running and pending require a verified open PR at its current head; pending is not running. API state is not a review provider heartbeat, and checks never observed locally are outside this count.</p>
+        <p className="text-xs text-gray-400">Reconciles retained nonterminal check identities with fresh GitHub API snapshots. Running and pending require a verified open PR at its current head; pending is not running. These are partial counts, limited to ten HTTP dispatches per sweep (often only a few checks). API state is not a review provider heartbeat, and checks never observed locally are outside this count.</p>
         {currentSummary?.data?.current && !currentSummary.error ? <>
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">
             {([
