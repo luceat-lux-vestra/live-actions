@@ -36,6 +36,7 @@ type externalCheckReconciler struct {
 	priorityDeferred *externalDeferredCheck
 	historyDeferred  *externalDeferredCheck
 	lastSweepWide    bool
+	tinyHistoryNext  bool
 }
 
 // At most one exact immutable revision per lane can await a full-cap
@@ -168,6 +169,7 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 		e.cursor, e.upperID, e.terminalCursor = 0, 0, 0
 		e.priorityDeferred, e.historyDeferred = nil, nil
 		e.lastSweepWide = false
+		e.tinyHistoryNext = false
 		return
 	}
 	if e.upperID == 0 {
@@ -214,6 +216,25 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 		}
 	}
 	e.lastSweepWide = false
+	if fullBudget == 2 && e.tinyHistoryNext {
+		// Two dispatches cannot be split into two usable cold identity
+		// lookups. Give history a full ordinary turn; if it has no work,
+		// allow priority to use the otherwise idle budget.
+		e.tinyHistoryNext = false
+		if e.historyDeferred != nil && r.serveExternalWide(ctx, e, state, e.historyDeferred) {
+			return
+		}
+		if r.runExternalHistory(ctx, e, state) || shared.remaining != fullBudget {
+			return
+		}
+		if e.priorityDeferred == nil {
+			r.runExternalPriority(ctx, e, state)
+		}
+		return
+	}
+	if fullBudget == 2 {
+		e.tinyHistoryNext = true
+	}
 	if e.priorityDeferred == nil && r.runExternalPriority(ctx, e, state) {
 		return
 	}
@@ -276,6 +297,12 @@ func (r *RunReconciler) serveExternalWide(ctx context.Context, e *externalCheckR
 func (r *RunReconciler) runExternalPriority(ctx context.Context, e *externalCheckReconciler, s externalSweepScope) bool {
 	now, upper, policy, client, shared, fullBudget, cache := s.now, s.upper, s.policy, s.client, s.shared, s.fullBudget, s.cache
 	priorityLimit := max(1, fullBudget/2)
+	if fullBudget == 2 {
+		// The alternating ordinary history turn reserves the entire next
+		// two-request allowance; a one-request priority cap cannot verify
+		// even a terminal check with an uncached repository identity.
+		priorityLimit = fullBudget
+	}
 	// The priority lane sees the current upper bound, independent of the
 	// frozen historical cursor. Its nested cap reserves approximately half the actual
 	// dispatches for fair historical progress, including redirects.

@@ -312,3 +312,74 @@ func TestExternalHistoricalDeferredOverFullBudgetDoesNotPinLaterChecks(t *testin
 	require.NoError(t, err)
 	require.Equal(t, "current_open_head", v.PRScope)
 }
+
+// Exact low-core quota edge: only two requests per 15-minute turn, with a
+// new eligible observation each sweep. Cold terminal identities cost two
+// (repository + check); neither working lane can use a split one-request cap.
+func TestExternalTwoRequestTurnsPreserveHistoricalAndFreshProgress(t *testing.T) {
+	logger.InitLogger("error")
+	w, rd, err := database.InitDB(filepath.Join(t.TempDir(), "tiny-budget.db"))
+	require.NoError(t, err)
+	db := database.NewDBWrapper(w, rd)
+	t.Cleanup(func() { db.StopExternalQueries(); _ = rd.Close(); _ = w.Close() })
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	logical := now
+	seed := func(id int64, at time.Time) {
+		event := externalCheckStateFixture().Observation.Event
+		event.CheckRun.ID = id
+		event.CheckRun.Name = "review"
+		event.CheckRun.HeadSHA = fmt.Sprintf("%040x", id)
+		event.CheckRun.StartedAt = &at
+		wrote, err := db.StoreCheckRunObservation(ctx, event, fmt.Sprintf("tiny-%d", id), at)
+		require.NoError(t, err)
+		require.True(t, wrote)
+	}
+	old := now.Add(-3 * time.Hour)
+	seed(1, old)
+	seed(2, old.Add(time.Minute))
+	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	require.NoError(t, r.EnableExternalCheckVerification(db))
+	r.externalClock = func() time.Time { return logical }
+	reset := now.Add(time.Hour)
+	r.observeExternalCoreRate(coreHeaders(5000, 1008, reset), now)
+	calls := 0
+	turnRemaining, turnStart := int64(1008), 0
+	var checked []int64
+	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		require.Equal(t, "GET", req.Method)
+		body := `{"id":9,"full_name":"owner/repo"}`
+		if req.URL.Path != "/repos/owner/repo" {
+			id, err := strconv.ParseInt(strings.TrimPrefix(req.URL.Path, "/repos/owner/repo/check-runs/"), 10, 64)
+			require.NoError(t, err)
+			checked = append(checked, id)
+			body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/%d","id":%d,"app":{"id":12},"head_sha":"%040x","status":"completed","conclusion":"success","completed_at":%q}`, id, id, id, logical.Format(time.RFC3339Nano))
+		}
+		return &http.Response{StatusCode: 200, Header: coreHeaders(5000, turnRemaining-int64(calls-turnStart), reset), Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	for turn := 0; turn < 4; turn++ {
+		logical = now.Add(time.Duration(turn) * 15 * time.Minute)
+		seed(int64(101+turn), logical.Add(-time.Second))
+		before := calls
+		// Other core consumers can use an unused share; keep the provider's
+		// observed two-request per-turn allowance deterministic in the old
+		// negative comparator too, without increasing remaining quota.
+		turnRemaining, turnStart = 1008-int64(2*turn), before
+		r.observeExternalCoreRate(coreHeaders(5000, turnRemaining, reset), logical)
+		require.Equal(t, 2, r.externalDispatchAllowance(logical), "exact two-request quota on every ordinary turn")
+		r.sweepExternalChecks(ctx)
+		require.LessOrEqual(t, calls-before, 2)
+	}
+	require.Equal(t, []int64{101, 1, 103, 2}, checked, "each lane must get a full cold lookup opportunity")
+	require.Equal(t, 8, calls)
+	for _, id := range checked {
+		v, err := db.GetExternalCheckVerification(ctx, 9, id)
+		require.NoError(t, err)
+		require.Equal(t, "completed", v.Status)
+	}
+	require.Equal(t, int64(1000), r.externalCoreRate.remaining, "reserve is never spent")
+	require.Nil(t, r.external.priorityDeferred)
+	require.Nil(t, r.external.historyDeferred)
+}
