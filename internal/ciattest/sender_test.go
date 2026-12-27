@@ -21,7 +21,7 @@ func TestCanonicalSignatureAndFreshness(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := fixtureCandidate(now)
-	frame, e := signedFrame(c, "https://ep.example.test", now.Add(-time.Minute), now, key, false)
+	frame, e := signedFrame(c, "https://ep.example.test", now.Add(-time.Minute), now, key, handlers.CIClockStrict)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -36,7 +36,7 @@ func TestCanonicalSignatureAndFreshness(t *testing.T) {
 	if !strings.Contains(string(canonicalEnvelope(body)), "Build <&> \u2028\u2029") || !strings.Contains(string(canonicalEnvelope(body)), `literal\\u2028`) {
 		t.Fatal("canonical string parity lost")
 	}
-	if _, e = signedFrame(c, "https://ep.example.test", now.Add(-time.Minute), now.Add(10*time.Minute), key, false); e == nil {
+	if _, e = signedFrame(c, "https://ep.example.test", now.Add(-time.Minute), now.Add(10*time.Minute), key, handlers.CIClockStrict); e == nil {
 		t.Fatal("expired signed")
 	}
 }
@@ -47,7 +47,7 @@ func TestCanonicalSignatureAndFreshness(t *testing.T) {
 func TestNodeReceiverCanonicalSignatureParity(t *testing.T) {
 	now := time.Date(2026, 12, 26, 10, 15, 0, 0, time.UTC)
 	key := ed25519.NewKeyFromSeed(make([]byte, 32))
-	frame, e := signedFrame(fixtureCandidate(now), "https://ep.example.test", now.Add(-time.Minute), now, key, false)
+	frame, e := signedFrame(fixtureCandidate(now), "https://ep.example.test", now.Add(-time.Minute), now, key, handlers.CIClockStrict)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -71,7 +71,7 @@ func TestNativeSignedFrameClockSkewDoesNotExtendExpiry(t *testing.T) {
 			c.ReceivedAt = received.Format("2006-01-02T15:04:05.000Z")
 			c.ValidUntil = received.Add(5 * time.Minute).Format("2006-01-02T15:04:05.000Z")
 			issued := received.Add(time.Millisecond)
-			frame, err := signedFrame(c, "https://ep.example.test", now.Add(-time.Minute), issued, key, true)
+			frame, err := signedFrame(c, "https://ep.example.test", now.Add(-time.Minute), issued, key, handlers.CIClockNativeReceipt)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -83,14 +83,14 @@ func TestNativeSignedFrameClockSkewDoesNotExtendExpiry(t *testing.T) {
 			if err != nil || !ed25519.Verify(key.Public().(ed25519.PublicKey), canonicalEnvelope(body), sig) {
 				t.Fatal("invalid native signature")
 			}
-			if _, err = signedFrame(c, "https://ep.example.test", now.Add(-time.Minute), issued, key, false); err == nil {
+			if _, err = signedFrame(c, "https://ep.example.test", now.Add(-time.Minute), issued, key, handlers.CIClockStrict); err == nil {
 				t.Fatal("legacy strict path tolerated future provider timestamp")
 			}
-			if _, err = signedFrame(c, "https://ep.example.test", now.Add(-time.Minute), received.Add(5*time.Minute), key, true); err == nil {
+			if _, err = signedFrame(c, "https://ep.example.test", now.Add(-time.Minute), received.Add(5*time.Minute), key, handlers.CIClockNativeReceipt); err == nil {
 				t.Fatal("expired native frame signed")
 			}
 			c.ValidUntil = now.Add(5 * time.Minute).Format("2006-01-02T15:04:05.000Z")
-			if _, err = signedFrame(c, "https://ep.example.test", now.Add(-time.Minute), issued, key, true); err == nil {
+			if _, err = signedFrame(c, "https://ep.example.test", now.Add(-time.Minute), issued, key, handlers.CIClockNativeReceipt); err == nil {
 				t.Fatal("native future timestamp extended expiry")
 			}
 		})
@@ -100,13 +100,13 @@ func TestNativeSignedFrameClockSkewDoesNotExtendExpiry(t *testing.T) {
 	c.CompletedAt = now.Format("2006-01-02T15:04:05.000Z")
 	c.ReceivedAt = received.Format("2006-01-02T15:04:05.000Z")
 	c.ValidUntil = received.Add(5 * time.Minute).Format("2006-01-02T15:04:05.000Z")
-	if _, err := signedFrame(c, "https://ep.example.test", now.Add(-time.Minute), now, key, true); err == nil {
+	if _, err := signedFrame(c, "https://ep.example.test", now.Add(-time.Minute), now, key, handlers.CIClockNativeReceipt); err == nil {
 		t.Fatal("over-bound provider timestamp signed")
 	}
 }
 
-// Fixed synthetic cross-language future-provider envelope. Never use the
-// all-zero fixture seed for a deployed signing key.
+// TestNativeClockSkewReceiverEnvelopeFixture emits a fixed synthetic future-provider
+// envelope. Never use the all-zero fixture seed for a deployed signing key.
 func TestNativeClockSkewReceiverEnvelopeFixture(t *testing.T) {
 	completed := time.Date(2026, 12, 27, 7, 46, 48, 0, time.UTC)
 	received := completed.Add(-64 * time.Millisecond)
@@ -115,7 +115,7 @@ func TestNativeClockSkewReceiverEnvelopeFixture(t *testing.T) {
 	c.ReceivedAt = received.Format("2006-01-02T15:04:05.000Z")
 	c.ValidUntil = received.Add(5 * time.Minute).Format("2006-01-02T15:04:05.000Z")
 	key := ed25519.NewKeyFromSeed(make([]byte, 32))
-	frame, err := signedFrame(c, "https://ep.example.test", completed.Add(-time.Minute), received.Add(time.Millisecond), key, true)
+	frame, err := signedFrame(c, "https://ep.example.test", completed.Add(-time.Minute), received.Add(time.Millisecond), key, handlers.CIClockNativeReceipt)
 	if err != nil {
 		t.Fatal(err)
 	}

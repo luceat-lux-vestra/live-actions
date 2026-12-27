@@ -8,6 +8,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/x509"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -144,42 +145,9 @@ func testNativeHMACFinalReceiptAndSignedPrivateHandoff(t *testing.T, providerOff
 	const repoID = "9223372036854775807"
 	completed := time.Now().UTC().Truncate(time.Millisecond).Add(providerOffset)
 	payload := fmt.Sprintf(`{"action":"completed","repository":{"name":"fixture","id":%s,"full_name":"owner/fixture","url":"https://api.github.com/repos/owner/fixture"},"workflow_run":{"id":%s,"name":"Build CI","status":"completed","run_attempt":2,"head_sha":"0123456789012345678901234567890123456789","html_url":"https://example.invalid/not-trusted","display_title":"ignored","created_at":%q,"run_started_at":%q,"updated_at":%q,"conclusion":"success","repository":{"id":%s,"full_name":"owner/fixture"}}}`, repoID, runID, now.Add(-time.Minute).Format(time.RFC3339), now.Add(-time.Second).Format(time.RFC3339), completed.Format("2006-01-02T15:04:05.000Z"), repoID)
-	received := make(chan struct {
-		body envelope
-		err  error
-	}, 1)
+	var received <-chan nativeHandoffResult
 	if wantHandoff {
-		require.NoError(t, listener.SetDeadline(time.Now().Add(5*time.Second)))
-		go func() {
-			var result struct {
-				body envelope
-				err  error
-			}
-			defer func() { received <- result }()
-			c, err := listener.AcceptUnix()
-			if err != nil {
-				result.err = err
-				return
-			}
-			defer c.Close()
-			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-			raw, err := io.ReadAll(c)
-			if err != nil {
-				result.err = err
-				return
-			}
-			if err = json.Unmarshal(raw, &result.body); err != nil {
-				result.err = err
-				return
-			}
-			var outcome string
-			var committed int
-			if err = r.QueryRow("SELECT outcome,native_effect_committed FROM webhook_admission_receipts WHERE delivery_id=?", guid).Scan(&outcome, &committed); err != nil || outcome != "processed" || committed != 1 {
-				result.err = fmt.Errorf("handoff before exact finalized native receipt")
-				return
-			}
-			_, result.err = io.WriteString(c, "{\"ok\":true,\"result\":{\"status\":\"claimed\"}}\n")
-		}()
+		received = listenNativeHandoff(t, listener, r, guid)
 	}
 	req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(payload))
 	mac := hmac.New(sha256.New, []byte(runtimeConfig.Vars.WebhookSecret))
@@ -193,22 +161,66 @@ func testNativeHMACFinalReceiptAndSignedPrivateHandoff(t *testing.T, providerOff
 	require.Empty(t, ack.Result().Header.Get(handlers.CIReceiptHeader))
 	if !wantHandoff {
 		// Over-bound provider clock must not alter ordinary native ingestion.
-		require.Eventually(t, func() bool {
-			var outcome string
-			var committed int
-			return r.QueryRow("SELECT outcome,native_effect_committed FROM webhook_admission_receipts WHERE delivery_id=?", guid).Scan(&outcome, &committed) == nil && outcome == "processed" && committed == 1
-		}, 3*time.Second, 10*time.Millisecond)
-		require.NoError(t, listener.SetDeadline(time.Now().Add(100*time.Millisecond)))
-		c, err := listener.AcceptUnix()
-		if c != nil {
-			_ = c.Close()
-			t.Fatal("over-bound native event handed off")
-		}
-		var timeout net.Error
-		require.ErrorAs(t, err, &timeout)
-		require.True(t, timeout.Timeout())
+		require.Eventually(t, func() bool { return nativeReceiptCommitted(r, guid) }, 3*time.Second, 10*time.Millisecond)
+		requireNoNativeSocketConnection(t, listener, 100*time.Millisecond, "over-bound native event handed off")
 		return
 	}
+	requireNativeHandoff(t, received, pub, repoID, runID, completed, providerOffset)
+	// The receiver acknowledgement is a temporary local mock only, not
+	// evidence of subscriber delivery or actual Project membership.
+	requireNoNativeSocketConnection(t, listener, 40*time.Millisecond, "unexpected retry")
+}
+
+type nativeHandoffResult struct {
+	body envelope
+	err  error
+}
+
+func nativeReceiptCommitted(r *sql.DB, guid string) bool {
+	var outcome string
+	var committed int
+	return r.QueryRow("SELECT outcome,native_effect_committed FROM webhook_admission_receipts WHERE delivery_id=?", guid).Scan(&outcome, &committed) == nil && outcome == "processed" && committed == 1
+}
+
+func listenNativeHandoff(t *testing.T, listener *net.UnixListener, r *sql.DB, guid string) <-chan nativeHandoffResult {
+	t.Helper()
+	received := make(chan nativeHandoffResult, 1)
+	require.NoError(t, listener.SetDeadline(time.Now().Add(5*time.Second)))
+	go func() { received <- receiveFinalizedNativeHandoff(listener, r, guid) }()
+	return received
+}
+
+func receiveFinalizedNativeHandoff(listener *net.UnixListener, r *sql.DB, guid string) nativeHandoffResult {
+	var result nativeHandoffResult
+	c, err := listener.AcceptUnix()
+	if err != nil {
+		result.err = err
+		return result
+	}
+	defer c.Close()
+	if err = c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		result.err = err
+		return result
+	}
+	raw, err := io.ReadAll(c)
+	if err != nil {
+		result.err = err
+		return result
+	}
+	if err = json.Unmarshal(raw, &result.body); err != nil {
+		result.err = err
+		return result
+	}
+	if !nativeReceiptCommitted(r, guid) {
+		result.err = fmt.Errorf("handoff before exact finalized native receipt")
+		return result
+	}
+	_, result.err = io.WriteString(c, "{\"ok\":true,\"result\":{\"status\":\"claimed\"}}\n")
+	return result
+}
+
+func requireNativeHandoff(t *testing.T, received <-chan nativeHandoffResult, pub ed25519.PublicKey, repoID, runID string, completed time.Time, providerOffset time.Duration) {
+	t.Helper()
 	select {
 	case got := <-received:
 		require.NoError(t, got.err)
@@ -232,13 +244,15 @@ func testNativeHMACFinalReceiptAndSignedPrivateHandoff(t *testing.T, providerOff
 	case <-time.After(6 * time.Second):
 		t.Fatal("native signed socket candidate missing")
 	}
-	// The receiver acknowledgement is a temporary local mock only, not
-	// evidence of subscriber delivery or actual Project membership.
-	require.NoError(t, listener.SetDeadline(time.Now().Add(40*time.Millisecond)))
+}
+
+func requireNoNativeSocketConnection(t *testing.T, listener *net.UnixListener, wait time.Duration, message string) {
+	t.Helper()
+	require.NoError(t, listener.SetDeadline(time.Now().Add(wait)))
 	c, err := listener.AcceptUnix()
 	if c != nil {
 		_ = c.Close()
-		t.Fatal("unexpected retry")
+		t.Fatal(message)
 	}
 	var timeout net.Error
 	require.ErrorAs(t, err, &timeout)

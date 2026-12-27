@@ -78,7 +78,7 @@ func canonicalEnvelope(e envelope) []byte {
 	b.WriteString("}}")
 	return []byte(b.String())
 }
-func signedFrame(c handlers.CICompletionCandidate, audience string, activated, timeNow time.Time, key ed25519.PrivateKey, nativeClock bool) ([]byte, error) {
+func signedFrame(c handlers.CICompletionCandidate, audience string, activated, timeNow time.Time, key ed25519.PrivateKey, policy handlers.CICompletionClockPolicy) ([]byte, error) {
 	if len(key) != ed25519.PrivateKeySize || !utf8.ValidString(c.WorkflowName) || timeNow.Before(activated) {
 		return nil, senderDenied
 	}
@@ -88,7 +88,7 @@ func signedFrame(c handlers.CICompletionCandidate, audience string, activated, t
 	if e1 != nil || e2 != nil || e3 != nil {
 		return nil, senderDenied
 	}
-	wantExpiry, ok := handlers.CICompletionExpiry(completed, received, activated, timeNow, nativeClock)
+	wantExpiry, ok := handlers.CICompletionExpiry(completed, received, activated, timeNow, policy)
 	if !ok || !expiry.Equal(wantExpiry) {
 		return nil, senderDenied
 	}

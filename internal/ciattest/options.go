@@ -114,7 +114,7 @@ func LoadOptions(configFile string, now func() time.Time, canaryResult func(bool
 			return zero, senderDenied
 		}
 		opts.Deliver = func(ctx context.Context, c handlers.CICompletionCandidate) error {
-			frame, e := signedFrame(c, cfg.Audience, activated, now(), key, opts.NativeReceiptOnly)
+			frame, e := signedFrame(c, cfg.Audience, activated, now(), key, opts.ClockPolicy())
 			if e != nil {
 				return e
 			}

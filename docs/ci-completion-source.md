@@ -93,6 +93,11 @@ CI source configuration is refused before reading credentials.
    to its 202 response and verifies the provider recording before handoff.
 7. A single asynchronous finite process-local queue dispatches only typed
    candidates. Native no-send records local terminal validation with no sink.
+   Native-enabled requires a receiver supporting the same bounded native clock
+   policy; deploy that backward-compatible receiver **before** enabling the
+   matching source revision. Older strict receivers can refuse a bounded-lead
+   frame; never rewrite timestamps or retry an already admitted completion to
+   recover an optional alert. Roll back the source before reverting the receiver.
    Native-enabled has a bounded 20-second handoff (also capped by event expiry),
    without delivery-history lookup. In provider-attested mode the adapter
    instead checks the exact active hook, original non-redelivery 202 completion
@@ -147,7 +152,10 @@ A marker contributes at most one terminal outcome (e.g. `not_new_admission`,
 `native_error`, `receipt_error`, `queue_full`, `response_timeout`,
 `proof_refused`, `adapter_panic`, `handoff_error`, `attestation_proved`,
 `native_receipt_validated`, or `handoff_acknowledged`); pre-reservation capacity and duplicate refusals are
-also counted. Native-mode `malformed_delivery` and `ambiguous_headers` are
+also counted. Native-mode `provider_clock_lead_exceeded` is a pre-reservation suppression
+observation for otherwise eligible, authenticated, canonically identified
+completions with provider clock lead above the bound. It is not a unique run
+count, successful admission or delivery receipt. Native-mode `malformed_delivery` and `ambiguous_headers` are
 fixed pre-reservation refusal categories for HMAC-authenticated, fresh, strictly
 projected eligible completions; they are not reservation, proof, or terminal
 outcomes of a reserved canary. There are no per-repository, delivery, run, URL, raw error,
