@@ -20,7 +20,9 @@ type externalSweepCache struct {
 	attempts, stored, repoHits, batchHits, prHits int
 	repos                                         map[externalRepoKey]models.CheckRepository
 	groupMembers                                  map[externalHeadKey]map[int64]struct{}
-	batches                                       map[externalHeadKey]map[int64]externalCheckResponse
+	batches                                       map[externalHeadKey]externalCheckBatch
+	knownRevisions                                map[externalRevisionKey]uint64
+	knownThrough                                  uint64
 	batchTried                                    map[externalHeadKey]bool
 	prPages                                       map[externalPRKey]externalPRPage
 }
@@ -36,11 +38,24 @@ type externalPRKey struct {
 	repoID   int64
 	endpoint string
 }
+
+// A receipt timestamp is stored at millisecond precision. Timestamp equality
+// cannot establish that a cached API page was fetched after this exact revision.
+// A bounded, in-memory ordinal records which candidates were visible before each
+// request; the existing persistence CAS still protects later revisions.
+type externalRevisionKey struct {
+	repoID, checkID, revision int64
+}
+type externalCheckBatch struct {
+	entries      map[int64]externalCheckResponse
+	knownThrough uint64
+}
 type externalPRPage struct {
-	prs      []models.ExternalCheckPullRequest
-	complete bool
-	at       time.Time
-	err      error
+	prs          []models.ExternalCheckPullRequest
+	complete     bool
+	at           time.Time
+	err          error
+	knownThrough uint64
 }
 type externalCheckResponse struct {
 	models.CheckRun
@@ -50,12 +65,23 @@ type externalCheckResponse struct {
 
 func newExternalSweepCache() *externalSweepCache {
 	return &externalSweepCache{
-		repos:        make(map[externalRepoKey]models.CheckRepository),
-		groupMembers: make(map[externalHeadKey]map[int64]struct{}),
-		batches:      make(map[externalHeadKey]map[int64]externalCheckResponse),
-		batchTried:   make(map[externalHeadKey]bool),
-		prPages:      make(map[externalPRKey]externalPRPage),
+		repos:          make(map[externalRepoKey]models.CheckRepository),
+		groupMembers:   make(map[externalHeadKey]map[int64]struct{}),
+		batches:        make(map[externalHeadKey]externalCheckBatch),
+		knownRevisions: make(map[externalRevisionKey]uint64),
+		batchTried:     make(map[externalHeadKey]bool),
+		prPages:        make(map[externalPRKey]externalPRPage),
 	}
+}
+func (c *externalSweepCache) noteRevision(key externalRevisionKey) {
+	if _, ok := c.knownRevisions[key]; !ok {
+		c.knownThrough++
+		c.knownRevisions[key] = c.knownThrough
+	}
+}
+func (c *externalSweepCache) knownBefore(key externalRevisionKey, through uint64) bool {
+	ordinal, ok := c.knownRevisions[key]
+	return ok && ordinal <= through
 }
 func (c *externalSweepCache) register(r *RunReconciler, candidates []database.ExternalCheckVerificationCandidate) {
 	c.groupMembers = make(map[externalHeadKey]map[int64]struct{})
@@ -71,6 +97,7 @@ func (c *externalSweepCache) register(r *RunReconciler, candidates []database.Ex
 			continue
 		}
 		event := candidate.State.Observation.Event
+		c.noteRevision(externalRevisionKey{event.Repository.ID, event.CheckRun.ID, candidate.Revision})
 		key := externalHeadKey{externalRepoKey{event.Repository.ID, strings.ToLower(path)}, strings.ToLower(event.CheckRun.HeadSHA)}
 		if c.groupMembers[key] == nil {
 			c.groupMembers[key] = make(map[int64]struct{})
@@ -102,7 +129,7 @@ func (c *externalSweepCache) repository(ctx context.Context, r *RunReconciler, c
 	return repository, nil
 }
 
-func (c *externalSweepCache) check(ctx context.Context, r *RunReconciler, client *http.Client, observedPath, canonicalPath string, repoID int64, observed models.CheckRun) (externalCheckResponse, error) {
+func (c *externalSweepCache) check(ctx context.Context, r *RunReconciler, client *http.Client, observedPath, canonicalPath string, repoID int64, observed models.CheckRun, revision externalRevisionKey) (externalCheckResponse, error) {
 	observedKey := externalHeadKey{externalRepoKey{repoID, strings.ToLower(observedPath)}, strings.ToLower(observed.HeadSHA)}
 	key := externalHeadKey{externalRepoKey{repoID, strings.ToLower(canonicalPath)}, strings.ToLower(observed.HeadSHA)}
 	if len(c.groupMembers[observedKey]) >= 2 && !c.batchTried[key] {
@@ -110,7 +137,8 @@ func (c *externalSweepCache) check(ctx context.Context, r *RunReconciler, client
 			return externalCheckResponse{}, err
 		}
 	}
-	if response, ok := c.batches[key][observed.ID]; ok {
+	batch := c.batches[key]
+	if response, ok := batch.entries[observed.ID]; ok && c.knownBefore(revision, batch.knownThrough) {
 		endpoint := r.apiBase + canonicalPath + "/check-runs/" + strconv.FormatInt(observed.ID, 10)
 		if checkResponseMatches(response, observed, endpoint) == nil && validBatchCheck(response, repoID) {
 			c.batchHits++
@@ -135,6 +163,7 @@ func (c *externalSweepCache) check(ctx context.Context, r *RunReconciler, client
 // entries preserve the individual exact-check fallback.
 func (c *externalSweepCache) loadBatch(ctx context.Context, r *RunReconciler, client *http.Client, canonicalPath string, key externalHeadKey, headSHA string) error {
 	c.batchTried[key] = true
+	knownThrough := c.knownThrough
 	// One bounded page only. filter=all avoids latest-app/name selection.
 	body, err := r.fetchReconciliationWithClient(ctx, client, r.apiBase+canonicalPath+"/commits/"+headSHA+"/check-runs?filter=all&per_page=100")
 	if err != nil {
@@ -158,25 +187,26 @@ func (c *externalSweepCache) loadBatch(ctx context.Context, r *RunReconciler, cl
 			for id := range duplicate {
 				delete(found, id)
 			}
-			c.batches[key] = found
+			c.batches[key] = externalCheckBatch{entries: found, knownThrough: knownThrough}
 		}
 	}
 
 	return nil
 }
 
-func (c *externalSweepCache) pullRequests(ctx context.Context, r *RunReconciler, client *http.Client, repoID int64, endpoint string) ([]models.ExternalCheckPullRequest, bool, time.Time, error) {
-	key := externalPRKey{repoID, endpoint}
-	if page, ok := c.prPages[key]; ok {
+func (c *externalSweepCache) pullRequests(ctx context.Context, r *RunReconciler, client *http.Client, revision externalRevisionKey, endpoint string) ([]models.ExternalCheckPullRequest, bool, time.Time, error) {
+	key := externalPRKey{revision.repoID, endpoint}
+	if page, ok := c.prPages[key]; ok && c.knownBefore(revision, page.knownThrough) {
 		c.prHits++
 		return page.prs, page.complete, page.at, page.err
 	}
+	knownThrough := c.knownThrough
 	prs, complete, err := r.fetchCheckPRPage(ctx, client, endpoint)
 	at := r.externalTime().UTC()
 	if err == nil || (ctx.Err() == nil && !isExternalSweepBudgetError(err) && !r.externalTime().Before(r.retryAt)) {
-		// One failed common PR page is unknown for that whole exact sweep;
-		// do not repeat the same denied/malformed endpoint for every head.
-		c.prPages[key] = externalPRPage{prs, complete, at, err}
+		// A failed common page is unknown for exact revisions already known
+		// before its request. A newly selected revision needs new evidence.
+		c.prPages[key] = externalPRPage{prs, complete, at, err, knownThrough}
 	}
 	return prs, complete, at, err
 }

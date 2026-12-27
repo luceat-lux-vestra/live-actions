@@ -109,13 +109,17 @@ func (r *RunReconciler) verifyExternalCheckSnapshot(ctx context.Context, candida
 	if len(sweepCaches) == 1 && sweepCaches[0] != nil {
 		cache = sweepCaches[0]
 	}
+	// The candidate may be a deferred/terminal one outside the registered
+	// lane. It is known now, never retroactively before an existing cache page.
+	revision := externalRevisionKey{event.Repository.ID, event.CheckRun.ID, candidate.Revision}
+	cache.noteRevision(revision)
 	repository, err := cache.repository(ctx, r, client, repoPath, event.Repository.ID)
 	if err != nil {
 		return result, err
 	}
 	canonicalRepoPath, _ := externalCheckRepositoryNamePath(repository.FullName)
 	endpoint := r.apiBase + canonicalRepoPath + "/check-runs/" + strconv.FormatInt(event.CheckRun.ID, 10)
-	response, err := cache.check(ctx, r, client, repoPath, canonicalRepoPath, repository.ID, event.CheckRun)
+	response, err := cache.check(ctx, r, client, repoPath, canonicalRepoPath, repository.ID, event.CheckRun, revision)
 	if err != nil {
 		return result, err
 	}
@@ -189,9 +193,10 @@ func (r *RunReconciler) enrichExternalCheckPRScope(ctx context.Context, client *
 // positive current membership only, never absence or exclusive obsolescence.
 func (r *RunReconciler) lookupCheckPullRequestsCached(ctx context.Context, client *http.Client, repoPath string, v models.ExternalCheckVerification, cache *externalSweepCache) ([]models.ExternalCheckPullRequest, bool, time.Time, error) {
 	limit := strconv.Itoa(models.MaxExternalCheckPullRequests)
+	revision := externalRevisionKey{v.RepositoryID, v.CheckRunID, v.ObservationRevision}
 	openEndpoint := r.apiBase + repoPath + "/pulls?state=open&per_page=" + limit
 	if cache.preferOpenFirst(v.RepositoryID, openEndpoint) {
-		open, complete, at, err := cache.pullRequests(ctx, r, client, v.RepositoryID, openEndpoint)
+		open, complete, at, err := cache.pullRequests(ctx, r, client, revision, openEndpoint)
 		if err != nil && (ctx.Err() != nil || isExternalSweepBudgetError(err) || r.externalTime().Before(r.retryAt)) {
 			return nil, false, at, err
 		}
@@ -203,7 +208,7 @@ func (r *RunReconciler) lookupCheckPullRequestsCached(ctx context.Context, clien
 		// A missing, incomplete, denied or malformed open list does not
 		// prove absence. The individual association may still prove current.
 	}
-	associated, complete, at, err := cache.pullRequests(ctx, r, client, v.RepositoryID, r.apiBase+repoPath+"/commits/"+v.HeadSHA+"/pulls?per_page="+limit)
+	associated, complete, at, err := cache.pullRequests(ctx, r, client, revision, r.apiBase+repoPath+"/commits/"+v.HeadSHA+"/pulls?per_page="+limit)
 	if err != nil {
 		return nil, false, at, err
 	}
@@ -218,7 +223,7 @@ func (r *RunReconciler) lookupCheckPullRequestsCached(ctx context.Context, clien
 	// The commit-associated endpoint can omit open PRs for a commit already
 	// on the default branch (GitHub REST commits documentation). A negative
 	// association page is not sufficient to infer obsolete/current absence.
-	open, openComplete, openAt, err := cache.pullRequests(ctx, r, client, v.RepositoryID, openEndpoint)
+	open, openComplete, openAt, err := cache.pullRequests(ctx, r, client, revision, openEndpoint)
 	if !openAt.IsZero() && openAt.Before(at) {
 		at = openAt
 	}

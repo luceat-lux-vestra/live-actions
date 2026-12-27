@@ -557,3 +557,122 @@ func TestExternalScaleLowQuotaPriorityStillProgresses(t *testing.T) {
 		})
 	}
 }
+
+// A new delivery can become durable after a cached API page was read while
+// retaining the exact same stored receipt millisecond. The historical lane
+// deliberately requeries after priority writes, so it can see the new revision
+// even though the first-observation scan bound is frozen.
+func TestExternalScaleCacheCannotVerifyNewRevisionWithPriorSameMillisecondPage(t *testing.T) {
+	for _, variant := range []string{"associated-page", "common-open-page"} {
+		t.Run(variant, func(t *testing.T) {
+			logger.InitLogger("error")
+			w, rd, err := database.InitDB(filepath.Join(t.TempDir(), "revision.db"))
+			require.NoError(t, err)
+			db := database.NewDBWrapper(w, rd)
+			t.Cleanup(func() { db.StopExternalQueries(); _ = rd.Close(); _ = w.Close() })
+			ctx := context.Background()
+			now := time.Now().UTC().Truncate(time.Millisecond)
+			started := now.Add(-time.Minute)
+			event := externalCheckStateFixture().Observation.Event
+			event.CheckRun.StartedAt = &started
+			event.CheckRun.Name = "review"
+			for _, id := range []int64{41, 42} {
+				event.CheckRun.ID = id
+				wrote, err := db.StoreCheckRunObservation(ctx, event, fmt.Sprintf("original-%d", id), now)
+				require.NoError(t, err)
+				require.True(t, wrote)
+			}
+			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+			require.NoError(t, err)
+			require.NoError(t, r.EnableExternalCheckVerification(db))
+			r.externalClock = func() time.Time { return now }
+			calls := map[string]int{}
+			changed := false
+			entry := func(id int64, status string) string {
+				return fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/%d","id":%d,"app":{"id":12},"head_sha":%q,"status":%q}`, id, id, externalCheckTestHead, status)
+			}
+			open := fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":%q}}]`, externalCheckTestHead)
+			closed := fmt.Sprintf(`[{"number":1,"state":"closed","merged_at":null,"base":{"repo":{"id":9}},"head":{"sha":%q}}]`, externalCheckTestHead)
+			mutate := func() {
+				require.False(t, changed)
+				event.CheckRun.ID = 41
+				wrote, err := db.StoreCheckRunObservation(ctx, event, "delayed-same-millisecond", now.Add(100*time.Microsecond))
+				require.NoError(t, err)
+				require.True(t, wrote)
+				changed = true
+			}
+			batchPath := "/repos/owner/repo/commits/" + externalCheckTestHead + "/check-runs"
+			assocPath := "/repos/owner/repo/commits/" + externalCheckTestHead + "/pulls"
+			openPath := "/repos/owner/repo/pulls"
+			individualPath := "/repos/owner/repo/check-runs/41"
+			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+				require.Equal(t, "GET", req.Method)
+				p := req.URL.Path
+				calls[p]++
+				var body string
+				switch p {
+				case "/repos/owner/repo":
+					body = `{"id":9,"full_name":"owner/repo"}`
+				case batchPath:
+					require.False(t, changed)
+					body = `{"check_runs":[` + entry(41, "in_progress") + "," + entry(42, "in_progress") + "]}"
+				case assocPath:
+					if changed {
+						body = closed
+					} else if variant == "associated-page" {
+						body = open
+						mutate()
+					} else {
+						body = "[]"
+					}
+				case openPath:
+					if changed {
+						body = "[]"
+					} else {
+						require.Equal(t, "common-open-page", variant)
+						body = open
+						mutate()
+					}
+				case individualPath:
+					require.True(t, changed, "fresh new-revision read must follow the earlier cached page")
+					body = entry(41, "queued")
+				default:
+					t.Fatalf("unexpected request %s", p)
+				}
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			r.sweepExternalChecks(ctx)
+			require.True(t, changed)
+			observations, err := db.ListCheckRunObservations(ctx, 9, 41, 0, 10)
+			require.NoError(t, err)
+			require.Len(t, observations, 2)
+			require.Equal(t, observations[0].ReceivedAt, observations[1].ReceivedAt)
+			require.Greater(t, observations[1].ID, observations[0].ID)
+			v, err := db.GetExternalCheckVerification(ctx, 9, 41)
+			require.NoError(t, err)
+			require.Equal(t, observations[1].ID, v.ObservationRevision)
+			if v.Status != "queued" {
+				t.Errorf("new revision reused earlier batch status: %s", v.Status)
+			}
+			if v.PRScope != "obsolete" {
+				t.Errorf("new revision reused earlier open PR evidence: %s", v.PRScope)
+			}
+			require.Equal(t, now, v.VerifiedAt, "stored clock equality must not mask page ordering")
+			require.Equal(t, 1, calls[batchPath])
+			require.Equal(t, 1, calls[individualPath])
+			require.Equal(t, 2, calls[assocPath])
+			wantOpen := 1
+			if variant == "common-open-page" {
+				wantOpen = 2
+			}
+			require.Equal(t, wantOpen, calls[openPath])
+			require.Equal(t, 1, calls["/repos/owner/repo"], "stable repository identity reuse is preserved")
+			require.Equal(t, "in_progress", observations[1].Event.CheckRun.Status, "raw observation remains unchanged")
+			total := 0
+			for _, n := range calls {
+				total += n
+			}
+			require.LessOrEqual(t, total, externalCheckRequestBudget)
+		})
+	}
+}
