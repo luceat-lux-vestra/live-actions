@@ -22,12 +22,17 @@ func nativeGUID(n int) string {
 
 func nativeReceiptFixture(t *testing.T, canary string, expected map[string]string) *ciFixture {
 	t.Helper()
+	return nativeReceiptFixtureWithActivation(t, canary, expected, time.Minute)
+}
+
+func nativeReceiptFixtureWithActivation(t *testing.T, canary string, expected map[string]string, activationAge time.Duration) *ciFixture {
+	t.Helper()
 	router, cfg := setupWebhookTest()
 	w, r, err := database.InitDB(filepath.Join(t.TempDir(), "native-ci.db"))
 	require.NoError(t, err)
 	db := database.NewDBWrapper(w, r)
 	f := &ciFixture{router: router, cfg: cfg, db: db, w: w, r: r, calls: make(chan CICompletionCandidate, 16), proofs: make(chan CICompletionOrigin, 16), at: time.Now().UTC().Truncate(time.Second)}
-	opts := CICompletionOptions{Owner: "owner", ActivatedAt: f.at.Add(-time.Minute), NativeReceiptOnly: true, CanaryRepositoryID: canary}
+	opts := CICompletionOptions{Owner: "owner", ActivatedAt: f.at.Add(-activationAge), NativeReceiptOnly: true, CanaryRepositoryID: canary}
 	if canary == "" {
 		opts.Deliver = func(ctx context.Context, c CICompletionCandidate) error {
 			// A rejected candidate still represents an attempted handoff.
@@ -218,7 +223,17 @@ func TestNativeReceiptSuppressionRetainsOrdinaryIntake(t *testing.T) {
 }
 
 func TestNativeExcessClockLeadObservationDoesNotReserveOrNotify(t *testing.T) {
-	f := nativeReceiptFixture(t, "", map[string]string{})
+	f := nativeReceiptFixtureWithActivation(t, "", map[string]string{}, 10*time.Minute)
+	// Keep the expired fixture inside activation so it is refused by expiry,
+	// rather than by an earlier activation check.
+	expiredCompletion := f.at.Add(-6 * time.Minute)
+	activated := f.h.ciCompletion.options.ActivatedAt
+	require.True(t, ciClockInActivationWindow(expiredCompletion, f.at, activated, f.at))
+	require.False(t, f.at.Before(expiredCompletion.Add(ciCompletionAge)))
+	expired := ciTestEvent(93, 1, nativeGUID(93), "completed", "completed", "success", expiredCompletion)
+	candidate, projection := ciCompletionProjection([]byte(expired.payload), "owner", activated, f.at, f.at, CIClockNativeReceipt)
+	require.Equal(t, ciProjectionRejected, projection)
+	require.Equal(t, CICompletionCandidate{RepositoryID: nativeTestRepoID}, candidate)
 	lead := "provider_clock_lead_exceeded"
 	reserved := ciObservationValue(t, "native_enabled", "reserved")
 	future := f.at.Add(time.Minute)
@@ -230,7 +245,7 @@ func TestNativeExcessClockLeadObservationDoesNotReserveOrNotify(t *testing.T) {
 		{"valid completion exceeds lead", ciTestEvent(90, 1, nativeGUID(90), "completed", "completed", "success", future), 1},
 		{"nonterminal", ciTestEvent(91, 1, nativeGUID(91), "in_progress", "in_progress", "", future), 0},
 		{"malformed delivery", ciTestEvent(92, 1, "not-canonical-guid", "completed", "completed", "success", future), 0},
-		{"expired", ciTestEvent(93, 1, nativeGUID(93), "completed", "completed", "success", f.at.Add(-6*time.Minute)), 0},
+		{"expired", expired, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := ciObservationValue(t, "native_enabled", lead)
