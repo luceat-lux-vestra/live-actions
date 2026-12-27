@@ -35,23 +35,26 @@ type runReconciliationStore interface {
 // RunReconciler repairs missing terminal workflow events without changing
 // webhook-only installations or treating elapsed time as a conclusion.
 type RunReconciler struct {
-	external   *externalCheckReconciler
-	jobStore   jobReconciliationStore
-	jobCursor  int64
-	jobUpperID int64
-	jobFirst   bool
-	jobMissing map[int64]missingJobLookup
-	store      runReconciliationStore
-	client     *http.Client
-	host       string
-	apiBase    string
-	token      string
-	interval   time.Duration
-	minAge     time.Duration
-	notify     func(models.WorkflowUpdateEvent)
-	cursor     int64
-	upperID    int64
-	retryAt    time.Time
+	external             *externalCheckReconciler
+	externalCoreRate     externalCoreRate
+	externalDispatchWait func(context.Context, time.Duration) error
+	externalClock        func() time.Time
+	jobStore             jobReconciliationStore
+	jobCursor            int64
+	jobUpperID           int64
+	jobFirst             bool
+	jobMissing           map[int64]missingJobLookup
+	store                runReconciliationStore
+	client               *http.Client
+	host                 string
+	apiBase              string
+	token                string
+	interval             time.Duration
+	minAge               time.Duration
+	notify               func(models.WorkflowUpdateEvent)
+	cursor               int64
+	upperID              int64
+	retryAt              time.Time
 }
 
 // NewRunReconciler constructs a reconciler after validating the GitHub host,
@@ -273,6 +276,9 @@ func (r *RunReconciler) fetchReconciliationResponse(ctx context.Context, client 
 		return nil, false, err
 	}
 	defer resp.Body.Close()
+	if r.external != nil {
+		r.observeExternalCoreRate(resp.Header, r.externalTime())
+	}
 
 	if resp.StatusCode != http.StatusOK {
 		if isReconciliationRateLimited(resp) {

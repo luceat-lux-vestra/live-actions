@@ -193,27 +193,30 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
           setRepositoryId('0'); setAppId('0'); setStatus(''); setStatusInput(''); setIncludeNative(false); setSelectedVerification(null); setCursors(['0'])
         }}>Clear filters</button>
       </form>
-      <section aria-label="Verified current PR checks" className="space-y-2">
-        <h2 className="text-sm font-semibold text-gray-200">Current open-PR checks (GitHub API)</h2>
-        <p className="text-xs text-gray-400">Reconciles retained nonterminal check identities with fresh GitHub API snapshots. Running and pending require a verified open PR at its current head; pending is not running. These are partial counts, limited to ten HTTP dispatches per sweep (often only a few checks). API state is not a review provider heartbeat, and checks never observed locally are outside this count.</p>
+      <section aria-label="Verified GitHub API checks" className="space-y-2">
+        <h2 className="text-sm font-semibold text-gray-200">Reconciled checks (GitHub API)</h2>
+        <p className="text-xs text-gray-400">Reconciles retained nonterminal check identities with fresh GitHub API snapshots. Open-PR running and pending require verified current-head membership; separate scope-unproven counts confirm API status only. Pending is not running. Coverage is partial: a bounded quota-aware sweep uses up to 40 sequential HTTP dispatches, or up to ten when rate-limit evidence is unavailable; a shared quota reserve can reduce this further. API state is not a review provider heartbeat, and checks never observed locally are outside this count.</p>
         {currentSummary?.data?.current && !currentSummary.error ? <>
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">
             {([
-              ['API running', 'running', 'text-emerald-400'],
-              ['API pending', 'pending', 'text-amber-400'],
+              ['API running (open PR)', 'running', 'text-emerald-400'],
+              ['API pending (open PR)', 'pending', 'text-amber-400'],
+              ['API running (scope unproven)', 'running_scope_unproven', 'text-emerald-400'],
+              ['API pending (scope unproven)', 'pending_scope_unproven', 'text-amber-400'],
               ['API completed', 'api_completed', 'text-gray-100'],
               ['Closed / superseded', 'obsolete', 'text-gray-300'],
               ['Expired terminal evidence', 'last_confirmed_terminal', 'text-gray-400'],
+              ['Expired nonterminal evidence', 'last_confirmed_nonterminal', 'text-gray-400'],
               ['Expired obsolete evidence', 'last_confirmed_obsolete', 'text-gray-400'],
               ['Unverified', 'unverified', 'text-orange-400'],
             ] as const).map(([label, field, color]) => (
               <div key={field} className="rounded-xl border border-gray-800 bg-gray-900 p-4">
                 <p className="text-xs uppercase tracking-wide text-gray-400">{label}</p>
-                <p className={`mt-1 text-2xl font-semibold tabular-nums ${color}`}>{currentSummary.data!.current![field]}</p>
+                <p className={`mt-1 text-2xl font-semibold tabular-nums ${color}`}>{currentSummary.data!.current![field] ?? "—"}</p>
               </div>
             ))}
           </div>
-          <p className="text-xs text-gray-400">As of {new Date(currentSummary.data.current.as_of).toLocaleString()}; evidence expires after {Math.round(currentSummary.data.current.freshness_seconds / 60)} minutes. Unverified includes missing, denied, ambiguous and expired evidence. Expired terminal or obsolete evidence reports only the last confirmation, not current absence of activity. A zero running count means none verified, not that no reviews are running. API completed repairs the current view only, not webhook history.</p>
+          <p className="text-xs text-gray-400">As of {new Date(currentSummary.data.current.as_of).toLocaleString()}; evidence expires after {Math.round(currentSummary.data.current.freshness_seconds / 60)} minutes. Unverified means missing or invalid exact-revision evidence, including legacy obsolete records without proven merge state. Scope unproven confirms status only, not open-PR membership. Expired evidence reports only the last confirmation, not current presence or absence of activity. A zero running count means none verified, not that no reviews are running. API completed repairs the current view only, not webhook history.</p>
         </> : <p className="text-xs text-amber-400">{currentSummary?.error ? 'Could not refresh the API-reconciled counts. Current status is unknown.' : currentSummary?.data ? 'API reconciliation is disabled or unavailable. Verified running and pending counts are unknown.' : 'Verified current counts unavailable.'}</p>}
       </section>
       <section aria-label="Check overview" className="space-y-2">

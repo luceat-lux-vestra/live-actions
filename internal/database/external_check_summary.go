@@ -44,15 +44,18 @@ type ExternalCheckSummary struct {
 // identities using fresh API evidence. It is not coverage of unseen checks or
 // proof that a review provider process is still executing.
 type ExternalCurrentCheckSummary struct {
-	Running          int64     `json:"running"`
-	Pending          int64     `json:"pending"`
-	APICompleted     int64     `json:"api_completed"`
-	LastTerminal     int64     `json:"last_confirmed_terminal"`
-	LastObsolete     int64     `json:"last_confirmed_obsolete"`
-	Obsolete         int64     `json:"obsolete"`
-	Unverified       int64     `json:"unverified"`
-	FreshnessSeconds int64     `json:"freshness_seconds"`
-	AsOf             time.Time `json:"as_of"`
+	Running              int64     `json:"running"`
+	Pending              int64     `json:"pending"`
+	RunningScopeUnproven int64     `json:"running_scope_unproven"`
+	PendingScopeUnproven int64     `json:"pending_scope_unproven"`
+	APICompleted         int64     `json:"api_completed"`
+	LastTerminal         int64     `json:"last_confirmed_terminal"`
+	LastNonterminal      int64     `json:"last_confirmed_nonterminal"`
+	LastObsolete         int64     `json:"last_confirmed_obsolete"`
+	Obsolete             int64     `json:"obsolete"`
+	Unverified           int64     `json:"unverified"`
+	FreshnessSeconds     int64     `json:"freshness_seconds"`
+	AsOf                 time.Time `json:"as_of"`
 }
 
 // SummarizeExternalChecks uses the same representative and uncertainty rules
@@ -147,6 +150,7 @@ func (db *DBWrapper) queryExternalCheckSummary(ctx context.Context, repositoryID
                 WHEN v.verified_at_ms <= ? THEN CASE
                     WHEN json_extract(v.snapshot,'$.status')='completed' THEN 'last_terminal'
                     WHEN json_extract(v.snapshot,'$.pr_scope')='obsolete' THEN 'last_obsolete'
+                    WHEN json_extract(v.snapshot,'$.status') IN ('in_progress','queued','waiting','requested','pending') THEN 'last_nonterminal'
                     ELSE 'unverified' END
                 WHEN json_extract(v.snapshot,'$.status')='completed' THEN 'api_completed'
                 WHEN json_extract(v.snapshot,'$.pr_scope')='obsolete' THEN 'obsolete'
@@ -154,6 +158,8 @@ func (db *DBWrapper) queryExternalCheckSummary(ctx context.Context, repositoryID
                      AND json_extract(v.snapshot,'$.status')='in_progress' THEN 'running'
                 WHEN json_extract(v.snapshot,'$.pr_scope')='current_open_head'
                      AND json_extract(v.snapshot,'$.status') IN ('queued','waiting','requested','pending') THEN 'pending'
+                WHEN json_extract(v.snapshot,'$.status')='in_progress' THEN 'running_scope_unproven'
+                WHEN json_extract(v.snapshot,'$.status') IN ('queued','waiting','requested','pending') THEN 'pending_scope_unproven'
                 ELSE 'unverified'
             END AS current_category
             FROM classified c
@@ -170,9 +176,12 @@ func (db *DBWrapper) queryExternalCheckSummary(ctx context.Context, repositoryID
 			COALESCE(SUM(category = 'completed'), 0),
             (SELECT COALESCE(SUM(current_category='running'),0) FROM current_states),
             (SELECT COALESCE(SUM(current_category='pending'),0) FROM current_states),
+            (SELECT COALESCE(SUM(current_category='running_scope_unproven'),0) FROM current_states),
+            (SELECT COALESCE(SUM(current_category='pending_scope_unproven'),0) FROM current_states),
             (SELECT COALESCE(SUM(current_category='api_completed'),0) FROM current_states),
             (SELECT COALESCE(SUM(current_category='obsolete'),0) FROM current_states),
             (SELECT COALESCE(SUM(current_category='last_terminal'),0) FROM current_states),
+            (SELECT COALESCE(SUM(current_category='last_nonterminal'),0) FROM current_states),
             (SELECT COALESCE(SUM(current_category='last_obsolete'),0) FROM current_states),
             (SELECT COALESCE(SUM(current_category='unverified'),0) FROM current_states),
 			(SELECT json_group_array(json_object(
@@ -199,7 +208,7 @@ func (db *DBWrapper) queryExternalCheckSummary(ctx context.Context, repositoryID
 					received_at_ms DESC, repository_id, check_run_id LIMIT ?) active)
 		FROM classified`, repositoryID, repositoryID, excludeNative, appID, appID,
 		cutoff.UnixMilli(), cutoff.UTC().Format(nativeTimeLayout), cutoff.UnixMilli(), verificationNow.Add(-verificationAge).UnixMilli(), verificationNow.UnixMilli(), verificationAge > 0, externalActivePreviewLimit).Scan(
-		&summary.Running, &summary.Pending, &summary.Stale, &summary.Unknown, &summary.Completed, &current.Running, &current.Pending, &current.APICompleted, &current.Obsolete, &current.LastTerminal, &current.LastObsolete, &current.Unverified, &activeJSON)
+		&summary.Running, &summary.Pending, &summary.Stale, &summary.Unknown, &summary.Completed, &current.Running, &current.Pending, &current.RunningScopeUnproven, &current.PendingScopeUnproven, &current.APICompleted, &current.Obsolete, &current.LastTerminal, &current.LastNonterminal, &current.LastObsolete, &current.Unverified, &activeJSON)
 	if err != nil {
 		return ExternalCheckSummary{}, fmt.Errorf("summarize external checks: %w", err)
 	}

@@ -54,13 +54,16 @@ describe('ExternalChecks', () => {
   it('shows a separate reconciled current partition without changing observed history', async () => {
     getExternalCheckSummary.mockResolvedValue({
       running: 7, pending: 5, stale: 8, unknown: 0, completed: 5563, active: [],
-      current: { running: 1, pending: 0, api_completed: 10, obsolete: 9, last_confirmed_terminal: 2, last_confirmed_obsolete: 3, unverified: 1, freshness_seconds: 1800, as_of: new Date().toISOString() },
+      current: { running: 1, pending: 0, running_scope_unproven: 3, pending_scope_unproven: 4, api_completed: 10, obsolete: 9, last_confirmed_terminal: 2, last_confirmed_nonterminal: 6, last_confirmed_obsolete: 3, unverified: 1, freshness_seconds: 1800, as_of: new Date().toISOString() },
     })
     render(<ExternalChecks ready refreshSignal={0} connected />)
-    const current = screen.getByRole('region', { name: 'Verified current PR checks' })
-    await within(current).findByText('API running')
-    expect(within(current).getByText(/partial counts, limited to ten HTTP dispatches per sweep/)).toBeInTheDocument()
+    const current = screen.getByRole('region', { name: 'Verified GitHub API checks' })
+    await within(current).findByText('API running (open PR)')
+    expect(within(current).getByText(/partial: a bounded quota-aware sweep uses up to 40/)).toBeInTheDocument()
     expect(within(current).getByText('10')).toBeInTheDocument()
+    expect(within(current).getByText('API running (scope unproven)')).toBeInTheDocument()
+    expect(within(current).getByText('API pending (scope unproven)')).toBeInTheDocument()
+    expect(within(current).getByText('Expired nonterminal evidence')).toBeInTheDocument()
     expect(within(current).getByText('9')).toBeInTheDocument()
     const history = screen.getByRole('region', { name: 'Check overview' })
     expect(within(history).getByText('7')).toBeInTheDocument()

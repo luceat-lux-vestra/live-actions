@@ -202,7 +202,7 @@ func TestExternalPriorityBudgetExhaustionPreservesHistoricalReserve(t *testing.T
 		return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
 	r.sweepExternalChecks(ctx)
-	require.Equal(t, externalCheckPriorityBudget+2, calls, "priority cap consumed exactly five, historical had room")
+	require.Equal(t, externalCheckPriorityBudget+1, calls, "priority cap consumed exactly five, historical had room")
 	verified, err := db.GetExternalCheckVerification(ctx, 9, 1)
 	require.NoError(t, err)
 	require.Equal(t, "completed", verified.Status)

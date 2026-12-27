@@ -75,6 +75,8 @@ func TestExternalHistoricalPartialGetsFullBudgetUnderContinuousArrivals(t *testi
 				return redirect()
 			}
 			body = fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":"%s"}}]`, sha)
+		case req.URL.Path == "/repos/owner/repo/pulls":
+			body = "[]"
 		default:
 			t.Fatalf("unexpected mock path %s", req.URL.Path)
 		}

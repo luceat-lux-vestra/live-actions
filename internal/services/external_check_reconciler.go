@@ -29,6 +29,7 @@ type externalCheckReconciliationStore interface {
 type externalCheckReconciler struct {
 	store            externalCheckReconciliationStore
 	cursor, upperID  int64
+	terminalCursor   int64
 	failedUntil      map[int64]time.Time
 	refreshView      func()
 	preferActive     bool
@@ -154,7 +155,7 @@ func saturatedDouble(d time.Duration) time.Duration {
 
 func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 	e := r.external
-	now := time.Now()
+	now := r.externalTime()
 	if e == nil || ctx.Err() != nil || now.Before(r.retryAt) {
 		return
 	}
@@ -164,7 +165,7 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 		return
 	}
 	if upper == 0 {
-		e.cursor, e.upperID = 0, 0
+		e.cursor, e.upperID, e.terminalCursor = 0, 0, 0
 		e.priorityDeferred, e.historyDeferred = nil, nil
 		e.lastSweepWide = false
 		return
@@ -173,8 +174,9 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 		e.upperID = upper
 	}
 	policy := database.ExternalCheckVerificationSchedule{
-		TerminalBefore: now.Add(-max(r.interval, config.ExternalCheckTerminalRecheck)),
-		ObsoleteBefore: now.Add(-max(r.interval, config.ExternalCheckObsoleteRecheck)),
+		TerminalBefore:      now.Add(-max(r.interval, config.ExternalCheckTerminalRecheck)),
+		ObsoleteBefore:      now.Add(-max(r.interval, config.ExternalCheckObsoleteRecheck)),
+		SkipTerminalRefresh: true,
 	}
 	client := *r.client
 	transport := client.Transport
@@ -188,7 +190,24 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 			transport = http.DefaultTransport
 		}
 	}
-	shared := &cappedExternalCheckTransport{next: transport, remaining: externalCheckRequestBudget}
+	fullBudget := r.externalDispatchAllowance(now)
+	if fullBudget < 2 {
+		logger.Logger.Info("External check verification sweep deferred", zap.Int("dispatch_budget", fullBudget), zap.String("reason", "quota_reserve"))
+		return
+	}
+	ctx, cancel := r.externalSweepContext(ctx, fullBudget)
+	defer cancel()
+	cache := newExternalSweepCache()
+
+	wire := &externalSweepTransport{next: transport, r: r, cap: fullBudget}
+	shared := &cappedExternalCheckTransport{next: wire, remaining: fullBudget}
+	defer func() {
+		logger.Logger.Info("External check verification sweep completed", zap.Int("dispatch_budget", fullBudget), zap.Int("dispatches", wire.dispatched),
+			zap.Int("candidate_attempts", cache.attempts), zap.Int("snapshots_written", cache.stored), zap.Int("repository_cache_hits", cache.repoHits),
+			zap.Int("batch_check_hits", cache.batchHits), zap.Int("pull_request_cache_hits", cache.prHits),
+			zap.Bool("wall_deadline", errors.Is(context.Cause(ctx), errExternalCheckSweepDeadline)), zap.Bool("shared_backoff", r.externalTime().Before(r.retryAt)))
+	}()
+	priorityLimit := max(1, fullBudget/2)
 	// Any exhausted partial slice, regardless of lane, gets a bounded
 	// exact-revision full-cap opportunity. A wide sweep deliberately ends
 	// after one identity: residual requests cannot create a chain of wide
@@ -207,12 +226,12 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 		}
 		e.lastSweepWide = true
 		client.Transport = shared
-		advance, stop := r.processExternalCheckCandidate(ctx, deferred[0], &client, shared.remaining, d.priority)
-		if stop {
-			return true
-		}
+		advance, stop := r.processExternalCheckCandidate(ctx, deferred[0], &client, shared.remaining, fullBudget, d.priority, cache)
 		if advance {
 			e.clearDeferred(d)
+		}
+		if stop {
+			return true
 		}
 		return true
 	}
@@ -224,20 +243,26 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 	e.lastSweepWide = false
 	if e.priorityDeferred == nil {
 		// The priority lane sees the current upper bound, independent of the
-		// frozen historical cursor. Its nested cap reserves at least five actual
+		// frozen historical cursor. Its nested cap reserves approximately half the actual
 		// dispatches for fair historical progress, including redirects.
 		priorityPolicy := policy
-		priorityPolicy.PrioritySince = now.Add(-saturatedDouble(r.interval))
+		priorityHorizon := saturatedDouble(r.interval)
+		if fullBudget > externalCheckRequestBudget {
+			priorityHorizon = saturatedDouble(priorityHorizon)
+		}
+		priorityPolicy.PrioritySince = now.Add(-priorityHorizon)
 		priorityPolicy.PreferActive = e.preferActive
 		e.preferActive = !e.preferActive
-		priority, err := e.store.ListExternalCheckScheduledCandidates(ctx, now, now.Add(-r.interval), 0, upper, externalCheckRequestBudget, r.host == "github.com", priorityPolicy)
+		priority, err := e.store.ListExternalCheckScheduledCandidates(ctx, now, now.Add(-r.interval), 0, upper, fullBudget, r.host == "github.com", priorityPolicy)
 		if err != nil {
 			logger.Logger.Warn("Failed to select priority external verification candidates", zap.Error(err))
 		}
-		priorityBudget := &cappedExternalCheckTransport{next: shared, remaining: externalCheckPriorityBudget}
+		cache.register(r, priority)
+		priority = groupExternalPriorityCandidates(priority)
+		priorityBudget := &cappedExternalCheckTransport{next: shared, remaining: priorityLimit}
 		client.Transport = priorityBudget
 		for _, c := range priority {
-			if ctx.Err() != nil || time.Now().Before(r.retryAt) {
+			if ctx.Err() != nil || r.externalTime().Before(r.retryAt) {
 				return
 			}
 			// Start only when the lane has room for the four logical reads.
@@ -248,7 +273,7 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 			if priorityBudget.remaining < 4 {
 				break
 			}
-			_, stop := r.processExternalCheckCandidate(ctx, c, &client, priorityBudget.remaining, true)
+			_, stop := r.processExternalCheckCandidate(ctx, c, &client, priorityBudget.remaining, fullBudget, true, cache)
 			if stop {
 				return
 			}
@@ -258,7 +283,7 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 		// The alternating ordinary turn gives new/current checks priority.
 		// If that opportunity used zero API requests, don't waste an idle
 		// interval: the historical slot can safely receive the full cap now.
-		if shared.remaining == externalCheckRequestBudget && e.priorityDeferred == nil {
+		if shared.remaining == fullBudget && e.priorityDeferred == nil {
 			if serveWide(e.historyDeferred) {
 				return
 			}
@@ -269,17 +294,18 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 	}
 	// Requery after priority writes; same revision already refreshed is no
 	// longer eligible. Priority-failed revisions are cooled, not replayed.
-	if ctx.Err() != nil || time.Now().Before(r.retryAt) {
+	if ctx.Err() != nil || r.externalTime().Before(r.retryAt) {
 		return
 	}
-	candidates, err := e.store.ListExternalCheckScheduledCandidates(ctx, now, now.Add(-r.interval), e.cursor, e.upperID, externalCheckRequestBudget, r.host == "github.com", policy)
+	candidates, err := e.store.ListExternalCheckScheduledCandidates(ctx, now, now.Add(-r.interval), e.cursor, e.upperID, fullBudget, r.host == "github.com", policy)
 	if err != nil {
 		logger.Logger.Warn("Failed to select historical external verification candidates", zap.Error(err))
 		return
 	}
+	cache.register(r, candidates)
 	client.Transport = shared
 	for _, c := range candidates {
-		if ctx.Err() != nil || time.Now().Before(r.retryAt) || shared.remaining < 2 {
+		if ctx.Err() != nil || r.externalTime().Before(r.retryAt) || shared.remaining < 2 {
 			return
 		}
 		if e.isDeferred(c.Revision) {
@@ -289,7 +315,7 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 			e.cursor = c.State.FirstObservationID
 			continue
 		}
-		advance, stop := r.processExternalCheckCandidate(ctx, c, &client, shared.remaining, false)
+		advance, stop := r.processExternalCheckCandidate(ctx, c, &client, shared.remaining, fullBudget, false, cache)
 		if advance {
 			e.cursor = c.State.FirstObservationID
 		}
@@ -297,41 +323,79 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 			return
 		}
 	}
-	if len(candidates) < externalCheckRequestBudget || e.cursor >= e.upperID {
+	if len(candidates) < fullBudget || e.cursor >= e.upperID {
 		e.cursor, e.upperID = 0, 0
+	}
+	// Old exact-revision terminal evidence is retained and may be refreshed,
+	// but never consumes the priority or historical working queues. At most
+	// one such recheck is attempted from otherwise unused capacity, with its
+	// own cursor. During sustained load last-confirmed terminal evidence can
+	// stay old; the UI explicitly does not treat it as current.
+	if shared.remaining < 4 || ctx.Err() != nil || r.externalTime().Before(r.retryAt) {
+		return
+	}
+	if e.terminalCursor >= upper {
+		e.terminalCursor = 0
+	}
+	terminalPolicy := policy
+	terminalPolicy.SkipTerminalRefresh = false
+	terminalPolicy.OnlyTerminalRefresh = true
+	terminal, err := e.store.ListExternalCheckScheduledCandidates(ctx, now, now.Add(-r.interval), e.terminalCursor, upper, 1, r.host == "github.com", terminalPolicy)
+	if err != nil {
+		logger.Logger.Warn("Failed to select terminal maintenance candidate", zap.Error(err))
+		return
+	}
+	if len(terminal) == 0 {
+		e.terminalCursor = 0
+		return
+	}
+	// Do not assign a priority/history wide slot from optional maintenance.
+	// A terminal recheck that cannot complete in the spare slice remains
+	// last-known evidence and is cooled, not synthesized.
+	advance, _ := r.processExternalCheckCandidate(ctx, terminal[0], &client, shared.remaining, shared.remaining, false, cache)
+	if advance {
+		e.terminalCursor = terminal[0].State.FirstObservationID
 	}
 }
 
 // Process one bounded immutable observation revision. A whole/priority slice
 // exhausted by redirects must not permanently pin the historical cursor;
 // defer it as unverified without advancing a small tail that can fit next sweep.
-func (r *RunReconciler) processExternalCheckCandidate(ctx context.Context, c database.ExternalCheckVerificationCandidate, client *http.Client, startRemaining int, priority bool) (advance, stop bool) {
+func (r *RunReconciler) processExternalCheckCandidate(ctx context.Context, c database.ExternalCheckVerificationCandidate, client *http.Client, startRemaining, fullBudget int, priority bool, cache *externalSweepCache) (advance, stop bool) {
 	e := r.external
-	if until, ok := e.failedUntil[c.Revision]; ok && time.Now().Before(until) {
+	if until, ok := e.failedUntil[c.Revision]; ok && r.externalTime().Before(until) {
 		return true, false
 	}
 	delete(e.failedUntil, c.Revision)
-	verified, err := r.verifyExternalCheckSnapshot(ctx, c, client, true)
-	if ctx.Err() != nil || time.Now().Before(r.retryAt) {
+	cache.attempts++
+	verified, err := r.verifyExternalCheckSnapshot(ctx, c, client, true, cache)
+	wallExhausted := errors.Is(context.Cause(ctx), errExternalCheckSweepDeadline)
+	if (ctx.Err() != nil && !wallExhausted) || r.externalTime().Before(r.retryAt) {
+		return false, true
+	}
+	if wallExhausted {
+		err = errExternalCheckBudget
+	}
+	if errors.Is(err, errExternalCheckRateReserve) {
 		return false, true
 	}
 	if errors.Is(err, errExternalCheckBudget) {
-		if startRemaining < externalCheckRequestBudget {
+		if startRemaining < fullBudget {
 			// The identity did not get the entire transport budget. Do not
 			// classify or globally cool it; the owning lane has a reserved
 			// full-width turn with exact revision revalidation.
 			if e.deferFullBudget(c, priority) {
 				logger.Logger.Warn("External verification deferred to a full transport slice", zap.Int64("check_run_id", c.State.Observation.Event.CheckRun.ID))
-				return true, false
+				return true, wallExhausted
 			}
-			return false, false
+			return false, wallExhausted
 		}
-		e.rememberFailure(c.Revision, time.Now().Add(max(r.interval, time.Minute)))
+		e.rememberFailure(c.Revision, r.externalTime().Add(max(r.interval, time.Minute)))
 		logger.Logger.Warn("External verification deferred by request budget", zap.Int64("check_run_id", c.State.Observation.Event.CheckRun.ID))
-		return true, false
+		return true, wallExhausted
 	}
 	if err != nil {
-		e.rememberFailure(c.Revision, time.Now().Add(time.Hour))
+		e.rememberFailure(c.Revision, r.externalTime().Add(time.Hour))
 		kind, stage, status := externalCheckFailureKind(err)
 		fields := []zap.Field{zap.Int64("repository_id", c.State.Observation.Event.Repository.ID), zap.Int64("check_run_id", c.State.Observation.Event.CheckRun.ID), zap.String("reason", kind), zap.String("stage", stage)}
 		if status != 0 {
@@ -341,13 +405,42 @@ func (r *RunReconciler) processExternalCheckCandidate(ctx context.Context, c dat
 		return true, false
 	}
 	if verified.PRScope == "unknown" {
-		e.rememberFailure(c.Revision, time.Now().Add(time.Hour))
+		e.rememberFailure(c.Revision, r.externalTime().Add(time.Hour))
 	}
 	wrote, err := e.store.StoreExternalCheckVerification(ctx, c, verified)
 	if err != nil {
 		logger.Logger.Warn("Failed to store separate external check verification", zap.Int64("check_run_id", verified.CheckRunID), zap.Error(err))
-	} else if wrote && e.refreshView != nil {
-		e.refreshView()
+	} else if wrote {
+		cache.stored++
+		if e.refreshView != nil {
+			e.refreshView()
+		}
 	}
 	return true, false
+}
+
+// Selection is round-robin by repository at the database boundary; dispatch
+// at most three of that repository's selected candidates together so its
+// common repository/open-PR reads amortize without one repository taking the
+// entire priority page ahead of others.
+func groupExternalPriorityCandidates(candidates []database.ExternalCheckVerificationCandidate) []database.ExternalCheckVerificationCandidate {
+	const batch = 3
+	order := make([]int64, 0, len(candidates))
+	groups := make(map[int64][]database.ExternalCheckVerificationCandidate)
+	for _, c := range candidates {
+		id := c.State.Observation.Event.Repository.ID
+		if _, ok := groups[id]; !ok {
+			order = append(order, id)
+		}
+		groups[id] = append(groups[id], c)
+	}
+	result := make([]database.ExternalCheckVerificationCandidate, 0, len(candidates))
+	for len(result) < len(candidates) {
+		for _, id := range order {
+			n := min(batch, len(groups[id]))
+			result = append(result, groups[id][:n]...)
+			groups[id] = groups[id][n:]
+		}
+	}
+	return result
 }

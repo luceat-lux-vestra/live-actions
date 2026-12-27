@@ -37,14 +37,15 @@ func (db *DBWrapper) ListExternalCheckVerificationCandidates(ctx context.Context
 // rechecks from live candidates and allows a bounded recent/current priority
 // lane without advancing the historical first-observation cursor.
 type ExternalCheckVerificationSchedule struct {
-	TerminalBefore, ObsoleteBefore time.Time
-	PrioritySince                  time.Time
-	PreferActive                   bool
+	TerminalBefore, ObsoleteBefore           time.Time
+	PrioritySince                            time.Time
+	PreferActive                             bool
+	SkipTerminalRefresh, OnlyTerminalRefresh bool
 }
 
 func (db *DBWrapper) ListExternalCheckScheduledCandidates(ctx context.Context, cutoff, reverifyBefore time.Time, afterID, throughID int64, limit int, excludeNative bool, policy ExternalCheckVerificationSchedule) ([]ExternalCheckVerificationCandidate, error) {
 
-	if afterID < 0 || throughID < afterID || limit < 1 || limit > 100 || policy.TerminalBefore.IsZero() || policy.ObsoleteBefore.IsZero() {
+	if (policy.SkipTerminalRefresh && policy.OnlyTerminalRefresh) || afterID < 0 || throughID < afterID || limit < 1 || limit > 100 || policy.TerminalBefore.IsZero() || policy.ObsoleteBefore.IsZero() {
 		return nil, fmt.Errorf("invalid verification candidate bounds")
 	}
 	priority := !policy.PrioritySince.IsZero()
@@ -62,8 +63,17 @@ func (db *DBWrapper) ListExternalCheckScheduledCandidates(ctx context.Context, c
 	// (verification table), not from the entire retained observation history.
 	// The existing exact-revision join below still validates active evidence.
 	innerOrder := "first.id ASC"
+	innerLimit, outerLimit := "LIMIT ?", ""
+	finalSource := "eligible"
+	rankCTE := ""
 	if priority {
 		innerOrder = order
+		innerLimit, outerLimit = "", "LIMIT ?"
+		// Round robin across repositories before taking a bounded priority
+		// page. Within each repository retain existing fresh/prior-active order.
+		rankCTE = ", ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY repository_id ORDER BY " + order + ") AS repo_rank FROM eligible)"
+		finalSource = "ranked"
+		order = "repo_rank ASC, " + order
 	}
 	var prioritySeeds string
 	var args []any
@@ -84,7 +94,7 @@ func (db *DBWrapper) ListExternalCheckScheduledCandidates(ctx context.Context, c
 		) seeds ON seeds.first_id=first.id`
 		args = append(args, policy.PrioritySince.UnixMilli())
 	}
-	args = append(args, afterID, throughID, excludeNative, cutoff.UnixMilli(), policy.TerminalBefore.UnixMilli(), policy.ObsoleteBefore.UnixMilli(), reverifyBefore.UnixMilli(), limit)
+	args = append(args, afterID, throughID, excludeNative, cutoff.UnixMilli(), policy.SkipTerminalRefresh, policy.OnlyTerminalRefresh, policy.TerminalBefore.UnixMilli(), policy.ObsoleteBefore.UnixMilli(), reverifyBefore.UnixMilli(), limit)
 	rows, err := db.readDB.QueryContext(ctx, `
 		WITH evidence AS NOT MATERIALIZED (
 			SELECT `+checkEvidenceColumns+` FROM check_run_observations
@@ -122,17 +132,19 @@ func (db *DBWrapper) ListExternalCheckScheduledCandidates(ctx context.Context, c
 					AND COALESCE(json_extract(chosen.snapshot, '$.check_run.app.owner.login'), '') = 'github'))
 				AND (SELECT MAX(received_at_ms) FROM evidence other
 					WHERE other.repository_id = first.repository_id AND other.check_run_id = first.check_run_id) <= ?
+                AND (NOT ? OR verified.repository_id IS NULL OR json_extract(verified.snapshot,'$.status')<>'completed')
+                AND (NOT ? OR json_extract(verified.snapshot,'$.status')='completed')
                 AND (verified.repository_id IS NULL OR verified.verified_at_ms < CASE
                     WHEN json_extract(verified.snapshot,'$.status')='completed' THEN ?
                     WHEN json_extract(verified.snapshot,'$.pr_scope') IN ('obsolete','unknown','unassociated') THEN ?
                     ELSE ? END)
 				AND (`+checkUncertaintyQuery+`) = 0
-            ORDER BY `+innerOrder+` LIMIT ?
-        )
+            ORDER BY `+innerOrder+" "+innerLimit+`
+        )`+rankCTE+`
         SELECT chosen.id, chosen.delivery_id, chosen.received_at_ms, chosen.snapshot,
 			chosen.last_received,
 			0, chosen.first_id, chosen.revision
-		FROM eligible chosen ORDER BY `+order, args...)
+		FROM `+finalSource+` chosen ORDER BY `+order+" "+outerLimit, args...)
 	if err != nil {
 		return nil, err
 	}

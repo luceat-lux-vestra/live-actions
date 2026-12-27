@@ -30,7 +30,7 @@ func (s *externalCheckTestStore) ExternalCheckVerificationUpperID(context.Contex
 }
 func (s *externalCheckTestStore) ListExternalCheckScheduledCandidates(_ context.Context, _, _ time.Time, after, upper int64, limit int, _ bool, policy database.ExternalCheckVerificationSchedule) ([]database.ExternalCheckVerificationCandidate, error) {
 	var result []database.ExternalCheckVerificationCandidate
-	if !policy.PrioritySince.IsZero() {
+	if !policy.PrioritySince.IsZero() || policy.OnlyTerminalRefresh {
 		return result, nil
 	}
 	for _, c := range s.candidates {
@@ -104,11 +104,11 @@ func TestExternalCheckSweepBoundsRedirectsAndResumesPartiallyCheckedIdentity(t *
 		t.Fatal(err)
 	}
 	r.sweepExternalChecks(context.Background())
-	if calls != externalCheckRequestBudget || len(store.verified) != 3 || r.external.cursor != 9 {
+	if calls != 9 || len(store.verified) != 5 || r.external.cursor != 15 {
 		t.Fatalf("first sweep calls=%d verified=%d cursor=%d", calls, len(store.verified), r.external.cursor)
 	}
 	r.sweepExternalChecks(context.Background())
-	if calls != 19 || len(store.verified) != 6 || r.external.cursor != 0 || r.external.upperID != 0 {
+	if calls != 12 || len(store.verified) != 6 || r.external.cursor != 0 || r.external.upperID != 0 {
 		t.Fatalf("second sweep calls=%d verified=%d cursor=%d upper=%d", calls, len(store.verified), r.external.cursor, r.external.upperID)
 	}
 	for i, verified := range store.verified {

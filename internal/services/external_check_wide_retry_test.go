@@ -107,7 +107,7 @@ func TestExternalPriorityDeferredIdentityGetsFullHistoricalSlice(t *testing.T) {
 					return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
 				})
 				r.sweepExternalChecks(ctx)
-				require.Equal(t, 10, calls)
+				require.Equal(t, 6, calls, "historical uses cached validated repository after priority cap")
 				require.NotNil(t, r.external.priorityDeferred)
 				require.Equal(t, c.Revision, r.external.priorityDeferred.revision)
 				require.NotContains(t, r.external.failedUntil, c.Revision, "priority-only exhaustion is not a global failure")
