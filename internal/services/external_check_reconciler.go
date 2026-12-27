@@ -216,25 +216,41 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 		}
 	}
 	e.lastSweepWide = false
-	if fullBudget == 2 && e.tinyHistoryNext {
-		// Two dispatches cannot be split into two usable cold identity
-		// lookups. Give history a full ordinary turn; if it has no work,
-		// allow priority to use the otherwise idle budget.
-		e.tinyHistoryNext = false
-		if e.historyDeferred != nil && r.serveExternalWide(ctx, e, state, e.historyDeferred) {
-			return
-		}
-		if r.runExternalHistory(ctx, e, state) || shared.remaining != fullBudget {
-			return
-		}
-		if e.priorityDeferred == nil {
-			r.runExternalPriority(ctx, e, state)
-		}
+	if fullBudget == 2 {
+		r.runExternalTwoRequestTurn(ctx, e, state)
 		return
 	}
-	if fullBudget == 2 {
+	r.runExternalOrdinaryTurn(ctx, e, state)
+}
+
+// runExternalTwoRequestTurn alternates whole ordinary allowances only at
+// the two-dispatch edge. Existing exact deferred turns are served beforehand.
+func (r *RunReconciler) runExternalTwoRequestTurn(ctx context.Context, e *externalCheckReconciler, state externalSweepScope) {
+	if !e.tinyHistoryNext {
 		e.tinyHistoryNext = true
+		r.runExternalOrdinaryTurn(ctx, e, state)
+		return
 	}
+	shared, fullBudget := state.shared, state.fullBudget
+	// Two dispatches cannot be split into two usable cold identity
+	// lookups. Give history a full ordinary turn; if it has no work,
+	// allow priority to use the otherwise idle budget.
+	e.tinyHistoryNext = false
+	if e.historyDeferred != nil && r.serveExternalWide(ctx, e, state, e.historyDeferred) {
+		return
+	}
+	if r.runExternalHistory(ctx, e, state) || shared.remaining != fullBudget {
+		return
+	}
+	if e.priorityDeferred == nil {
+		r.runExternalPriority(ctx, e, state)
+	}
+}
+
+// runExternalOrdinaryTurn retains the shared priority/history/maintenance
+// sequence, including the idle full-width historical deferral opportunity.
+func (r *RunReconciler) runExternalOrdinaryTurn(ctx context.Context, e *externalCheckReconciler, state externalSweepScope) {
+	shared, fullBudget := state.shared, state.fullBudget
 	if e.priorityDeferred == nil && r.runExternalPriority(ctx, e, state) {
 		return
 	}
