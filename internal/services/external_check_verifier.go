@@ -130,40 +130,9 @@ func (r *RunReconciler) verifyExternalCheckSnapshot(ctx context.Context, candida
 		Status: check.Status, Conclusion: check.Conclusion, StartedAt: check.StartedAt, CompletedAt: check.CompletedAt,
 	}
 	if includePRScope && verification.Status != "completed" {
-		// A missing or denied PR lookup is never proof of current activity.
-		prs, complete, scopeAt, scopeErr := r.lookupCheckPullRequestsCached(ctx, client, canonicalRepoPath, verification, cache)
-		if !scopeAt.IsZero() && scopeAt.Before(verification.VerifiedAt) {
-			verification.VerifiedAt = scopeAt
+		if err := r.enrichExternalCheckPRScope(ctx, client, canonicalRepoPath, &verification, cache); err != nil {
+			return result, err
 		}
-		if ctx.Err() != nil {
-			return result, ctx.Err()
-		}
-		if isExternalSweepBudgetError(scopeErr) || r.externalTime().Before(r.retryAt) {
-			return result, scopeErr
-		}
-		verification.PRScope = "unknown"
-		if scopeErr == nil {
-			scope, assessErr := models.AssessExternalCheckPRScope(repository.ID, check.HeadSHA, prs, complete)
-			if assessErr == nil {
-				verification.PRScope, verification.PullRequests, verification.PRListComplete = scope, prs, complete
-			} else {
-				scopeErr = &externalCheckFailure{kind: "invalid_pull_request_association", stage: "pull_requests"}
-			}
-		}
-		if scopeErr != nil {
-			// Preserve the valid check snapshot, but do not lose the operator-safe
-			// permission/transport diagnostic for the unknown association.
-			kind, stage, status := externalCheckFailureKind(scopeErr)
-			if stage == "" {
-				stage = "pull_requests"
-			}
-			fields := []zap.Field{zap.Int64("repository_id", repository.ID), zap.Int64("check_run_id", check.ID), zap.String("reason", kind), zap.String("stage", stage)}
-			if status != 0 {
-				fields = append(fields, zap.Int("http_status", status))
-			}
-			logger.Logger.Warn("External check PR scope unavailable", fields...)
-		}
-		// Keep the earlier check snapshot time as a conservative freshness bound.
 	}
 	if err := verification.Validate(); err != nil {
 		return result, &externalCheckFailure{kind: "invalid_verification_snapshot", stage: "check"}
@@ -171,13 +140,53 @@ func (r *RunReconciler) verifyExternalCheckSnapshot(ctx context.Context, candida
 	return verification, nil
 }
 
-// Pull request association is a bounded, same-origin read, independent of the
+// enrichExternalCheckPRScope adds separate current-PR evidence to an already
+// exact API check snapshot. Failure leaves scope unknown, not false absence.
+func (r *RunReconciler) enrichExternalCheckPRScope(ctx context.Context, client *http.Client, repoPath string, verification *models.ExternalCheckVerification, cache *externalSweepCache) error {
+	// A missing or denied PR lookup is never proof of current activity.
+	prs, complete, scopeAt, scopeErr := r.lookupCheckPullRequestsCached(ctx, client, repoPath, *verification, cache)
+	if !scopeAt.IsZero() && scopeAt.Before(verification.VerifiedAt) {
+		verification.VerifiedAt = scopeAt
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if isExternalSweepBudgetError(scopeErr) {
+		return scopeErr
+	}
+	if r.externalTime().Before(r.retryAt) {
+		return &externalCheckFailure{kind: "shared_backoff_active", cause: scopeErr}
+	}
+	verification.PRScope = "unknown"
+	if scopeErr == nil {
+		scope, assessErr := models.AssessExternalCheckPRScope(verification.RepositoryID, verification.HeadSHA, prs, complete)
+		if assessErr == nil {
+			verification.PRScope, verification.PullRequests, verification.PRListComplete = scope, prs, complete
+		} else {
+			scopeErr = &externalCheckFailure{kind: "invalid_pull_request_association", stage: "pull_requests"}
+		}
+	}
+	if scopeErr != nil {
+		// Preserve the valid check snapshot, but do not lose the operator-safe
+		// permission/transport diagnostic for the unknown association.
+		kind, stage, status := externalCheckFailureKind(scopeErr)
+		if stage == "" {
+			stage = "pull_requests"
+		}
+		fields := []zap.Field{zap.Int64("repository_id", verification.RepositoryID), zap.Int64("check_run_id", verification.CheckRunID), zap.String("reason", kind), zap.String("stage", stage)}
+		if status != 0 {
+			fields = append(fields, zap.Int("http_status", status))
+		}
+		logger.Logger.Warn("External check PR scope unavailable", fields...)
+	}
+	// Keep the earlier check snapshot time as a conservative freshness bound.
+
+	return nil
+}
+
+// lookupCheckPullRequestsCached performs a bounded, same-origin read, independent of the
 // check-run payload's often-empty pull_requests list. A full first page proves
 // positive current membership only, never absence or exclusive obsolescence.
-func (r *RunReconciler) lookupCheckPullRequests(ctx context.Context, client *http.Client, repoPath string, v models.ExternalCheckVerification) ([]models.ExternalCheckPullRequest, bool, error) {
-	prs, complete, _, err := r.lookupCheckPullRequestsCached(ctx, client, repoPath, v, newExternalSweepCache())
-	return prs, complete, err
-}
 func (r *RunReconciler) lookupCheckPullRequestsCached(ctx context.Context, client *http.Client, repoPath string, v models.ExternalCheckVerification, cache *externalSweepCache) ([]models.ExternalCheckPullRequest, bool, time.Time, error) {
 	limit := strconv.Itoa(models.MaxExternalCheckPullRequests)
 	openEndpoint := r.apiBase + repoPath + "/pulls?state=open&per_page=" + limit
@@ -187,21 +196,8 @@ func (r *RunReconciler) lookupCheckPullRequestsCached(ctx context.Context, clien
 			return nil, false, at, err
 		}
 		if err == nil {
-			if _, assessErr := models.AssessExternalCheckPRScope(v.RepositoryID, v.HeadSHA, open, complete); assessErr == nil {
-				allOpen := true
-				for _, pr := range open {
-					if pr.State != "open" {
-						allOpen = false
-						break
-					}
-				}
-				if allOpen {
-					for _, pr := range open {
-						if strings.EqualFold(pr.HeadSHA, v.HeadSHA) {
-							return []models.ExternalCheckPullRequest{pr}, false, at, nil
-						}
-					}
-				}
+			if pr, ok, assessErr := findCurrentOpenPR(v, open, complete); assessErr == nil && ok {
+				return []models.ExternalCheckPullRequest{pr}, false, at, nil
 			}
 		}
 		// A missing, incomplete, denied or malformed open list does not
@@ -229,24 +225,37 @@ func (r *RunReconciler) lookupCheckPullRequestsCached(ctx context.Context, clien
 	if err != nil {
 		return nil, false, at, err
 	}
-	if _, err := models.AssessExternalCheckPRScope(v.RepositoryID, v.HeadSHA, open, openComplete); err != nil {
+	pr, current, err := findCurrentOpenPR(v, open, openComplete)
+	if err != nil {
 		return nil, false, at, err
 	}
-	for _, pr := range open {
-		if pr.State != "open" {
-			return nil, false, at, &externalCheckFailure{kind: "invalid_open_pull_request_response", stage: "pull_requests"}
-		}
-	}
-	for _, pr := range open {
-		if strings.EqualFold(pr.HeadSHA, v.HeadSHA) {
-			// Positive proof is sufficient regardless of pagination. Retain
-			// the exact current head evidence without inventing association.
-			return []models.ExternalCheckPullRequest{pr}, false, at, nil
-		}
+	if current {
+		// Positive proof is sufficient regardless of pagination.
+		return []models.ExternalCheckPullRequest{pr}, false, at, nil
 	}
 	// Obsolete can be inferred only with a complete negative open-head scan
 	// and a complete nonempty associated PR page. No pagination is followed.
 	return associated, complete && openComplete, at, nil
+}
+
+// findCurrentOpenPR validates an open-only API page before matching an exact
+// head. A missing match is never a negative association proof by itself.
+func findCurrentOpenPR(v models.ExternalCheckVerification, open []models.ExternalCheckPullRequest, complete bool) (models.ExternalCheckPullRequest, bool, error) {
+	var result models.ExternalCheckPullRequest
+	if _, err := models.AssessExternalCheckPRScope(v.RepositoryID, v.HeadSHA, open, complete); err != nil {
+		return result, false, err
+	}
+	for _, pr := range open {
+		if pr.State != "open" {
+			return result, false, &externalCheckFailure{kind: "invalid_open_pull_request_response", stage: "pull_requests"}
+		}
+	}
+	for _, pr := range open {
+		if strings.EqualFold(pr.HeadSHA, v.HeadSHA) {
+			return pr, true, nil
+		}
+	}
+	return result, false, nil
 }
 
 func (r *RunReconciler) fetchCheckPRPage(ctx context.Context, client *http.Client, endpoint string) ([]models.ExternalCheckPullRequest, bool, error) {

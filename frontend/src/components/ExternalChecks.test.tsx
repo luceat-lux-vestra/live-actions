@@ -61,8 +61,11 @@ describe('ExternalChecks', () => {
     await within(current).findByText('API running (open PR)')
     expect(within(current).getByText(/partial: a bounded quota-aware sweep uses up to 40/)).toBeInTheDocument()
     expect(within(current).getByText('10')).toBeInTheDocument()
-    expect(within(current).getByText('API running (scope unproven)')).toBeInTheDocument()
-    expect(within(current).getByText('API pending (scope unproven)')).toBeInTheDocument()
+    const unprovenRunning = within(current).getByText('API running (scope unproven)').parentElement
+    const unprovenPending = within(current).getByText('API pending (scope unproven)').parentElement
+    if (!unprovenRunning || !unprovenPending) throw new Error('Missing API scope cards')
+    expect(within(unprovenRunning).getByText('3')).toBeInTheDocument()
+    expect(within(unprovenPending).getByText('4')).toBeInTheDocument()
     expect(within(current).getByText('Expired nonterminal evidence')).toBeInTheDocument()
     expect(within(current).getByText('9')).toBeInTheDocument()
     const history = screen.getByRole('region', { name: 'Check overview' })

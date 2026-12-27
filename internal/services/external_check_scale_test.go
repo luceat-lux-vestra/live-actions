@@ -106,7 +106,7 @@ func testExternalScaleBurst(t *testing.T, layout string) {
 			uniqueChecks[id] = true
 			base := fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo%d/check-runs/%d","id":%d,"app":{"id":%d},"head_sha":"%040x"`, repoID, id, id, 1000+id%5, id)
 			if id%7 == 0 {
-				body = base + fmt.Sprintf(`,"status":"completed","conclusion":"success","completed_at":"%s"}`, old.Add(time.Minute).Format(time.RFC3339Nano))
+				body = base + fmt.Sprintf(`,"status":"completed","conclusion":"success","completed_at":%q}`, old.Add(time.Minute).Format(time.RFC3339Nano))
 			} else {
 				body = base + `,"status":"in_progress"}`
 			}
@@ -135,12 +135,16 @@ func testExternalScaleBurst(t *testing.T, layout string) {
 	total := 0
 	bestFresh, bestCurrentFresh := 0, 0
 	firstCompleteSweep := 0
+	sweepsWithDispatch := 0
 	for sweep := 1; sweep <= 4; sweep++ {
 		logical = now.Add(time.Duration(sweep-1) * 15 * time.Minute)
 		before := dispatched
 		repos = map[int64]int{}
 		r.sweepExternalChecks(ctx)
 		require.LessOrEqual(t, dispatched-before, externalCheckMaxDispatch)
+		if dispatched > before {
+			sweepsWithDispatch++
+		}
 		for _, count := range repos {
 			require.Equal(t, 1, count, "repository lookup cache must be per sweep")
 		}
@@ -185,7 +189,7 @@ func testExternalScaleBurst(t *testing.T, layout string) {
 	require.Equal(t, 24, bestCurrentFresh, "all eligible open heads simultaneously fresh by fourth sweep without increasing TTL")
 	require.Len(t, uniqueChecks, 42)
 	require.Less(t, dispatched, 42*5)
-	require.Positive(t, paces)
+	require.Equal(t, dispatched-sweepsWithDispatch, paces, "deterministic clock paces every dispatch after the first in each expanded sweep")
 	t.Logf("42 distinct HEAD, 12 repositories; total dispatches=%d paced=%d", dispatched, paces)
 }
 
@@ -226,7 +230,7 @@ func TestExternalScaleBatchPositiveAndMissingFallback(t *testing.T) {
 			require.NoError(t, r.EnableExternalCheckVerification(store))
 			calls := map[string]int{}
 			entry := func(id int64, app int64, status string) string {
-				return fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/%d","id":%d,"app":{"id":%d},"head_sha":"%s","status":"%s"}`, id, id, app, externalCheckTestHead, status)
+				return fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/%d","id":%d,"app":{"id":%d},"head_sha":%q,"status":%q}`, id, id, app, externalCheckTestHead, status)
 			}
 			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
 				p := req.URL.Path
@@ -255,7 +259,7 @@ func TestExternalScaleBatchPositiveAndMissingFallback(t *testing.T) {
 				case p == "/repos/owner/repo/check-runs/42":
 					body = entry(42, 12, "in_progress")
 				case strings.HasSuffix(p, "/pulls"):
-					body = fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":"%s"}}]`, externalCheckTestHead)
+					body = fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":%q}}]`, externalCheckTestHead)
 				default:
 					t.Fatalf("unexpected %s", p)
 				}
@@ -342,13 +346,13 @@ func TestExternalScaleTerminalMaintenanceCannotMonopolizeWorkingLanes(t *testing
 			checked = append(checked, id)
 			base := fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/%d","id":%d,"app":{"id":12},"head_sha":"%040x"`, id, id, id)
 			if id <= 12 {
-				body = base + fmt.Sprintf(`,"status":"completed","conclusion":"success","completed_at":"%s"}`, old.Add(time.Minute).Format(time.RFC3339Nano))
+				body = base + fmt.Sprintf(`,"status":"completed","conclusion":"success","completed_at":%q}`, old.Add(time.Minute).Format(time.RFC3339Nano))
 			} else {
 				body = base + `,"status":"in_progress"}`
 			}
 		case strings.HasSuffix(req.URL.Path, "/pulls") && strings.Contains(req.URL.Path, "/commits/"):
 			sha := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, "/repos/owner/repo/commits/"), "/pulls")
-			body = fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":"%s"}}]`, sha)
+			body = fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":%q}}]`, sha)
 		case req.URL.Path == "/repos/owner/repo/pulls":
 			body = "[]"
 		default:
@@ -359,7 +363,8 @@ func TestExternalScaleTerminalMaintenanceCannotMonopolizeWorkingLanes(t *testing
 	r.sweepExternalChecks(ctx)
 	require.GreaterOrEqual(t, len(checked), 2)
 	require.Equal(t, []int64{14, 13}, checked[:2], "fresh and historical active checks precede terminal maintenance")
-	require.LessOrEqual(t, len(checked), 3, "at most one terminal recheck from spare capacity")
+	require.Len(t, checked, 3, "one due terminal recheck uses actual spare capacity, never before active work")
+	require.LessOrEqual(t, checked[2], int64(12))
 	for _, id := range []int64{13, 14} {
 		v, err := db.GetExternalCheckVerification(ctx, 9, id)
 		require.NoError(t, err)
@@ -370,37 +375,61 @@ func TestExternalScaleTerminalMaintenanceCannotMonopolizeWorkingLanes(t *testing
 
 func TestExternalScaleExpandedLostHeadersAndReserveStopActualDispatch(t *testing.T) {
 	logger.InitLogger("error")
-	for _, mode := range []string{"missing", "low"} {
+	for _, mode := range []string{"missing", "missing-then-valid", "error", "shrink", "cold-shrink", "low"} {
 		t.Run(mode, func(t *testing.T) {
 			r, err := NewRunReconciler(nil, "github.com", "mock", 15*time.Minute, time.Hour, nil)
 			require.NoError(t, err)
 			require.NoError(t, r.EnableExternalCheckVerification(&externalCheckTestStore{}))
 			now := time.Now().UTC()
 			reset := now.Add(time.Hour)
-			r.observeExternalCoreRate(coreHeaders(5000, 4500, reset), now)
+			if mode != "cold-shrink" {
+				r.observeExternalCoreRate(coreHeaders(5000, 4500, reset), now)
+			}
 			r.externalDispatchWait = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
 			dispatch := 0
-			wire := &externalSweepTransport{r: r, cap: 40, next: externalCheckMockTransport(func(_ *http.Request) (*http.Response, error) {
+			wire := newExternalSweepTransport(r, externalCheckMockTransport(func(_ *http.Request) (*http.Response, error) {
 				dispatch++
 				h := make(http.Header)
-				if mode == "low" {
+				switch mode {
+				case "low":
 					h = coreHeaders(5000, 1000, reset)
+				case "shrink", "cold-shrink":
+					h = coreHeaders(5000, 1013-int64(dispatch), reset)
+				case "missing-then-valid":
+					if dispatch > 1 {
+						h = coreHeaders(5000, 4500-int64(dispatch), reset)
+					}
+				case "error":
+					return nil, fmt.Errorf("inert transport failure without response")
 				}
 				return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader("{}"))}, nil
-			})}
+			}), r.externalDispatchAllowance(now))
 			client := *r.client
 			client.Transport = wire
 			want := 10
 			if mode == "low" {
 				want = 1
 			}
+			if mode == "shrink" || mode == "cold-shrink" {
+				want = 4
+			}
 			for i := 0; i < want; i++ {
 				_, err := r.fetchReconciliationWithClient(context.Background(), &client, r.apiBase+"/repos/owner/repo")
-				require.NoError(t, err)
+				if mode == "error" {
+					require.ErrorContains(t, err, "inert transport failure")
+				} else {
+					require.NoError(t, err)
+				}
 			}
 			_, err = r.fetchReconciliationWithClient(context.Background(), &client, r.apiBase+"/repos/owner/repo")
 			require.ErrorIs(t, err, errExternalCheckRateReserve)
 			require.Equal(t, want, dispatch)
+			if mode == "missing" || mode == "error" || mode == "missing-then-valid" {
+				require.EqualValues(t, 4490, r.externalCoreRate.remaining, "each delegated dispatch is charged once")
+			}
+			if mode == "missing" || mode == "error" {
+				require.False(t, r.externalCoreRate.trusted)
+			}
 		})
 	}
 }
@@ -424,5 +453,107 @@ func TestExternalScaleWallDeadlineDefersPartialWidthAndCoolsFullWidth(t *testing
 	require.True(t, advance)
 	require.True(t, stop)
 	require.Contains(t, r.external.failedUntil, c.Revision)
+	require.WithinDuration(t, time.Now().Add(time.Minute), r.external.failedUntil[c.Revision], time.Second)
 	require.Empty(t, store.verified)
+}
+
+func TestExternalScaleSlowClockDoesNotDemandRedundantPacing(t *testing.T) {
+	r, err := NewRunReconciler(nil, "github.com", "mock", 15*time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	require.NoError(t, r.EnableExternalCheckVerification(&externalCheckTestStore{}))
+	buildTime := time.Now().UTC()
+	logical := buildTime
+	reset := buildTime.Add(time.Hour)
+	r.externalClock = func() time.Time { return logical }
+	r.observeExternalCoreRate(coreHeaders(5000, 4500, reset), logical)
+	waits := 0
+	r.externalDispatchWait = func(context.Context, time.Duration) error { waits++; return nil }
+	var dispatchTimes []time.Time
+	wire := newExternalSweepTransport(r, externalCheckMockTransport(func(_ *http.Request) (*http.Response, error) {
+		dispatchTimes = append(dispatchTimes, logical)
+		logical = logical.Add(2 * time.Second)
+		return &http.Response{StatusCode: 200, Header: coreHeaders(5000, 4500-int64(len(dispatchTimes)), reset), Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	}), 40)
+	client := *r.client
+	client.Transport = wire
+	for i := 0; i < 3; i++ {
+		_, err := r.fetchReconciliationWithClient(context.Background(), &client, r.apiBase+"/repos/owner/repo")
+		require.NoError(t, err)
+	}
+	require.Zero(t, waits)
+	for i := 1; i < len(dispatchTimes); i++ {
+		require.GreaterOrEqual(t, dispatchTimes[i].Sub(dispatchTimes[i-1]), time.Second)
+	}
+}
+
+func TestExternalScaleLowQuotaPriorityStillProgresses(t *testing.T) {
+	for _, budget := range []int{3, 6} {
+		t.Run(fmt.Sprintf("budget=%d", budget), func(t *testing.T) {
+			logger.InitLogger("error")
+			w, rd, err := database.InitDB(filepath.Join(t.TempDir(), "low.db"))
+			require.NoError(t, err)
+			db := database.NewDBWrapper(w, rd)
+			t.Cleanup(func() { db.StopExternalQueries(); _ = rd.Close(); _ = w.Close() })
+			ctx := context.Background()
+			now := time.Now().UTC().Truncate(time.Millisecond)
+			logical := now
+			reset := now.Add(time.Hour)
+			for _, id := range []int64{1, 2} {
+				ev := externalCheckStateFixture().Observation.Event
+				ev.CheckRun.ID = id
+				ev.CheckRun.Name = "review"
+				ev.CheckRun.HeadSHA = fmt.Sprintf("%040x", id)
+				at := now.Add(-3 * time.Hour)
+				if id == 2 {
+					at = now.Add(-time.Minute)
+				}
+				ev.CheckRun.StartedAt = &at
+				_, err := db.StoreCheckRunObservation(ctx, ev, fmt.Sprintf("low-%d", id), at)
+				require.NoError(t, err)
+			}
+			r, err := NewRunReconciler(nil, "github.com", "mock", 15*time.Minute, time.Hour, nil)
+			require.NoError(t, err)
+			require.NoError(t, r.EnableExternalCheckVerification(db))
+			r.externalClock = func() time.Time { return logical }
+			remaining := int64(1000 + 4*budget)
+			r.observeExternalCoreRate(coreHeaders(5000, remaining, reset), now)
+			require.Equal(t, budget, r.externalDispatchAllowance(now))
+			dispatch := 0
+			var checked []int64
+			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+				dispatch++
+				remaining--
+				var body string
+				if req.URL.Path == "/repos/owner/repo" {
+					body = `{"id":9,"full_name":"owner/repo"}`
+				} else {
+					id, err := strconv.ParseInt(strings.TrimPrefix(req.URL.Path, "/repos/owner/repo/check-runs/"), 10, 64)
+					require.NoError(t, err)
+					checked = append(checked, id)
+					body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/%d","id":%d,"app":{"id":12},"head_sha":"%040x","status":"completed","conclusion":"success","completed_at":%q}`, id, id, id, now.Format(time.RFC3339Nano))
+				}
+				return &http.Response{StatusCode: 200, Header: coreHeaders(5000, remaining, reset), Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			r.sweepExternalChecks(ctx)
+			require.LessOrEqual(t, dispatch, budget)
+			_, err = db.GetExternalCheckVerification(ctx, 9, 1)
+			require.NoError(t, err, "history must progress under low quota")
+			if budget == 3 {
+				require.NotNil(t, r.external.priorityDeferred, "small priority lane gets a real partial attempt and reserves exact revision")
+				_, err = db.GetExternalCheckVerification(ctx, 9, 2)
+				require.Error(t, err)
+				logical = now.Add(15 * time.Minute)
+				before := dispatch
+				allow := r.externalDispatchAllowance(logical)
+				r.sweepExternalChecks(ctx)
+				require.LessOrEqual(t, dispatch-before, allow)
+			} else {
+				require.NotEmpty(t, checked)
+				require.EqualValues(t, 2, checked[0], "new check first despite quota below eight")
+			}
+			v, err := db.GetExternalCheckVerification(ctx, 9, 2)
+			require.NoError(t, err)
+			require.Equal(t, "completed", v.Status)
+		})
+	}
 }

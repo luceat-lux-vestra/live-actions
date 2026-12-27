@@ -206,7 +206,7 @@ to 40 sequential dispatches for a cadence of at least 15 minutes. The expanded
 sweep is limited to a 55-second context and one dispatch/second, reserves at
 least 100 requests or 20% of reported core quota, and spreads remaining quota
 across the reset window. Missing, invalid, expired or non-core headers revoke
-expansion; inconsistent limits in the same reset window also revoke expansion until reset; a known lower reserve may reduce the bound to zero. No separate
+expansion; incompatible limits in the same reset window also revoke expansion until reset. Each delegated response or no-response failure is charged once. Lower quota evidence tightens the started sweep’s effective cap without ever adding capacity; a no-response failure revokes expansion for that sweep; a known lower reserve may reduce the bound to zero. No separate
 quota probe, provider invocation or increased credentials are needed. The budget counts calls
 to the underlying `http.RoundTripper`, not individual wire attempts: Go may
 transparently retry a refused HTTP/2 stream or a graceful connection shutdown
@@ -225,7 +225,7 @@ can share a single bounded commit check-runs page with filter=all. Only exact
 positive ID/app/head/link matches with valid status evidence can use the batch;
 missing, duplicate or malformed entries use individual GETs, never inferred
 absence. Each ordinary sweep reserves approximately half of the transport
-dispatches for the historical cursor, using a separate repository-fair priority lane for recently received
+dispatches for the historical cursor, using a separate priority lane that ranks at most a four-times-cap eligible shortlist across repositories (the independent historical cursor covers identities beyond it), for recently received
 or previously current/open-head checks; the priority lane sees newer arrivals
 even while historical pagination is in progress. Fresh current snapshots are
 eligible after the reconciliation interval; API terminal and obsolete,
@@ -241,7 +241,7 @@ ends after that one attempt, and history-only wide turns alternate with a
 normal recent/current priority opportunity (if priority consumes zero requests,
 history can use the otherwise idle full cap). Of budget-exhaustion outcomes,
 only actual full-cap exhaustion cools the revision and allows subsequent
-identities to progress. A wall-clock deadline in an expanded slice is handled as a budget exhaustion, not as terminal evidence. For repositories with several candidate heads, a shared open-PR page can provide an exact positive current-head match first. Incomplete or negative results still require the same association checks. The first bounded commit-associated PR page (at most
+identities to progress. A partial wall-clock deadline gets the same exact wide opportunity; a full-width wall-clock deadline has a separate short cooldown and does not claim the transport dispatch budget was reached. For repositories with several candidate heads, a shared open-PR page can provide an exact positive current-head match first. Incomplete or negative results still require the same association checks. The first bounded commit-associated PR page (at most
 ten entries) supplies base repository ID, PR number, open/closed state and
 current head SHA, and merge-state evidence when available. Only a positive current open head match is eligible for
 running/pending; closed/superseded requires a complete nonempty associated page

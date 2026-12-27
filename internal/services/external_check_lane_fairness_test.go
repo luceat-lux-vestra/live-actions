@@ -74,7 +74,7 @@ func TestExternalHistoricalPartialGetsFullBudgetUnderContinuousArrivals(t *testi
 			if sha == fmt.Sprintf("%040x", 1) && step < 3 {
 				return redirect()
 			}
-			body = fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":"%s"}}]`, sha)
+			body = fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":%q}}]`, sha)
 		case req.URL.Path == "/repos/owner/repo/pulls":
 			body = "[]"
 		default:

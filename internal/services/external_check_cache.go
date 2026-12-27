@@ -12,7 +12,7 @@ import (
 	"github.com/gateixeira/live-actions/models"
 )
 
-// Never persists between sweeps. Keys bind stable repository ID and validated
+// externalSweepCache never persists between sweeps. Keys bind stable repository ID and validated
 // canonical/observed path; a batch can only provide positive exact matches.
 // Missing, duplicate, paginated and malformed batch evidence cannot establish
 // absence or terminal status and falls back to the established individual GET.
@@ -106,32 +106,8 @@ func (c *externalSweepCache) check(ctx context.Context, r *RunReconciler, client
 	observedKey := externalHeadKey{externalRepoKey{repoID, strings.ToLower(observedPath)}, strings.ToLower(observed.HeadSHA)}
 	key := externalHeadKey{externalRepoKey{repoID, strings.ToLower(canonicalPath)}, strings.ToLower(observed.HeadSHA)}
 	if len(c.groupMembers[observedKey]) >= 2 && !c.batchTried[key] {
-		c.batchTried[key] = true
-		// One bounded page only. filter=all avoids latest-app/name selection.
-		body, err := r.fetchReconciliationWithClient(ctx, client, r.apiBase+canonicalPath+"/commits/"+observed.HeadSHA+"/check-runs?filter=all&per_page=100")
-		if err != nil {
-			if ctx.Err() != nil || r.externalTime().Before(r.retryAt) || isExternalSweepBudgetError(err) {
-				return externalCheckResponse{}, err
-			}
-		} else {
-			var page struct {
-				CheckRuns []externalCheckResponse `json:"check_runs"`
-			}
-			if json.Unmarshal(body, &page) == nil && len(page.CheckRuns) <= 100 && page.CheckRuns != nil {
-				found := make(map[int64]externalCheckResponse)
-				duplicate := make(map[int64]bool)
-				for _, entry := range page.CheckRuns {
-					if _, ok := found[entry.ID]; ok {
-						duplicate[entry.ID] = true
-					}
-					entry.verifiedAt = r.externalTime().UTC()
-					found[entry.ID] = entry
-				}
-				for id := range duplicate {
-					delete(found, id)
-				}
-				c.batches[key] = found
-			}
+		if err := c.loadBatch(ctx, r, client, canonicalPath, key, observed.HeadSHA); err != nil {
+			return externalCheckResponse{}, err
 		}
 	}
 	if response, ok := c.batches[key][observed.ID]; ok {
@@ -152,6 +128,41 @@ func (c *externalSweepCache) check(ctx context.Context, r *RunReconciler, client
 	}
 	response.verifiedAt = r.externalTime().UTC()
 	return response, nil
+}
+
+// loadBatch attempts one bounded list read for a same-head group; only
+// transport-budget/backoff errors stop the caller, while invalid or unavailable
+// entries preserve the individual exact-check fallback.
+func (c *externalSweepCache) loadBatch(ctx context.Context, r *RunReconciler, client *http.Client, canonicalPath string, key externalHeadKey, headSHA string) error {
+	c.batchTried[key] = true
+	// One bounded page only. filter=all avoids latest-app/name selection.
+	body, err := r.fetchReconciliationWithClient(ctx, client, r.apiBase+canonicalPath+"/commits/"+headSHA+"/check-runs?filter=all&per_page=100")
+	if err != nil {
+		if ctx.Err() != nil || r.externalTime().Before(r.retryAt) || isExternalSweepBudgetError(err) {
+			return err
+		}
+	} else {
+		var page struct {
+			CheckRuns []externalCheckResponse `json:"check_runs"`
+		}
+		if json.Unmarshal(body, &page) == nil && len(page.CheckRuns) <= 100 && page.CheckRuns != nil {
+			found := make(map[int64]externalCheckResponse)
+			duplicate := make(map[int64]bool)
+			for _, entry := range page.CheckRuns {
+				if _, ok := found[entry.ID]; ok {
+					duplicate[entry.ID] = true
+				}
+				entry.verifiedAt = r.externalTime().UTC()
+				found[entry.ID] = entry
+			}
+			for id := range duplicate {
+				delete(found, id)
+			}
+			c.batches[key] = found
+		}
+	}
+
+	return nil
 }
 
 func (c *externalSweepCache) pullRequests(ctx context.Context, r *RunReconciler, client *http.Client, repoID int64, endpoint string) ([]models.ExternalCheckPullRequest, bool, time.Time, error) {
@@ -181,7 +192,7 @@ func validBatchCheck(response externalCheckResponse, repoID int64) bool {
 	return v.Validate() == nil
 }
 
-// A repository with multiple distinct observed heads benefits from checking
+// preferOpenFirst allows a repository with multiple distinct observed heads to check
 // the shared bounded open-PR page first. Its exact positive match is sufficient;
 // every negative still follows the conservative associated-PR procedure.
 func (c *externalSweepCache) preferOpenFirst(repoID int64, endpoint string) bool {

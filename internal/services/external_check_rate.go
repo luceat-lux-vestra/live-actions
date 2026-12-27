@@ -50,13 +50,22 @@ func parseExternalCoreRate(h http.Header, now time.Time) (externalCoreRate, bool
 }
 
 func (r *RunReconciler) observeExternalCoreRate(h http.Header, now time.Time) {
+	r.observeExternalCoreDispatch(h, now, false)
+}
+
+// observeExternalCoreDispatch accounts for a missing/non-core response once.
+// The external wire transport already charged its delegated dispatch, including
+// redirects and errors without a response. Native final responses have not.
+func (r *RunReconciler) observeExternalCoreDispatch(h http.Header, now time.Time, alreadyCharged bool) {
 	rate, ok := parseExternalCoreRate(h, now)
 	if !ok {
 		// Preserve a still-current low-water reserve guard even if a later
 		// response omits headers. Missing evidence only revokes expansion.
 		if r.externalCoreRate.reset.After(now) {
 			r.externalCoreRate.trusted = false
-			r.externalCoreRate.remaining = max(0, r.externalCoreRate.remaining-1)
+			if !alreadyCharged {
+				r.externalCoreRate.remaining = max(0, r.externalCoreRate.remaining-1)
+			}
 		} else {
 			r.externalCoreRate = externalCoreRate{}
 		}
@@ -102,62 +111,121 @@ func (r *RunReconciler) externalDispatchAllowance(now time.Time) int {
 }
 
 type externalSweepTransport struct {
-	next            http.RoundTripper
-	r               *RunReconciler
-	cap, dispatched int
-	last            time.Time
+	next                                      http.RoundTripper
+	r                                         *RunReconciler
+	dispatchLimit, effectiveLimit, dispatched int
+	last                                      time.Time
+}
+
+func newExternalSweepTransport(r *RunReconciler, next http.RoundTripper, limit int) *externalSweepTransport {
+	return &externalSweepTransport{r: r, next: next, dispatchLimit: limit, effectiveLimit: limit}
+}
+
+// externalOwnsRateObservation identifies the external wire transport under
+// the existing nested lane caps. Each delegated response is observed exactly
+// once there, including redirects; native final responses use the old client.
+func externalOwnsRateObservation(transport http.RoundTripper) bool {
+	for {
+		switch t := transport.(type) {
+		case *externalSweepTransport:
+			return true
+		case *cappedExternalCheckTransport:
+			transport = t.next
+		default:
+			return false
+		}
+	}
+}
+
+func (t *externalSweepTransport) admit(now time.Time) error {
+	if t.dispatched >= t.dispatchLimit {
+		return errExternalCheckBudget
+	}
+	if t.dispatched >= t.effectiveLimit {
+		return errExternalCheckRateReserve
+	}
+	rate := t.r.externalCoreRate
+	if rate.reset.After(now) && rate.remaining <= max(int64(100), rate.limit/5) {
+		return errExternalCheckRateReserve
+	}
+	if t.dispatched >= externalCheckRequestBudget && !t.trustedRate(now) {
+		return errExternalCheckRateReserve
+	}
+	return nil
+}
+
+func (t *externalSweepTransport) trustedRate(now time.Time) bool {
+	rate := t.r.externalCoreRate
+	return rate.trusted && !rate.observed.IsZero() && rate.reset.After(now) && now.Sub(rate.observed) <= t.r.interval
+}
+
+// tighten never increases a started sweep's cap. A smaller current allowance
+// is for additional dispatches only; retain the remaining share across later
+// reset-window turns. Missing headers/errors also revoke expansion this sweep.
+func (t *externalSweepTransport) tighten(now time.Time) {
+	remaining := t.r.externalDispatchAllowance(now)
+	t.effectiveLimit = min(t.effectiveLimit, t.dispatched+remaining)
+	if !t.trustedRate(now) {
+		t.effectiveLimit = min(t.effectiveLimit, externalCheckRequestBudget)
+	}
+}
+
+func (t *externalSweepTransport) pace(ctx context.Context) error {
+	if t.dispatchLimit <= externalCheckRequestBudget || t.last.IsZero() {
+		return ctx.Err()
+	}
+	wait := externalCheckDispatchSpacing - t.r.externalTime().Sub(t.last)
+	if wait <= 0 {
+		return ctx.Err()
+	}
+	if t.r.externalDispatchWait != nil {
+		return t.r.externalDispatchWait(ctx, wait)
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (t *externalSweepTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if t.dispatched >= t.cap {
-		return nil, errExternalCheckBudget
+	if err := t.admit(t.r.externalTime()); err != nil {
+		return nil, err
 	}
-	rate := t.r.externalCoreRate
-	now := t.r.externalTime()
-	if rate.reset.After(now) && rate.remaining <= max(int64(100), rate.limit/5) {
-		return nil, errExternalCheckRateReserve
+	if err := t.pace(req.Context()); err != nil {
+		return nil, err
 	}
-	if t.dispatched >= externalCheckRequestBudget && (!rate.trusted || rate.observed.IsZero() || !rate.reset.After(now) || now.Sub(rate.observed) > t.r.interval) {
-		return nil, errExternalCheckRateReserve
-	}
-	if t.cap > externalCheckRequestBudget && !t.last.IsZero() {
-		wait := externalCheckDispatchSpacing - time.Since(t.last)
-		if wait > 0 {
-			if t.r.externalDispatchWait != nil {
-				if err := t.r.externalDispatchWait(req.Context(), wait); err != nil {
-					return nil, err
-				}
-			} else {
-				timer := time.NewTimer(wait)
-				defer timer.Stop()
-				select {
-				case <-req.Context().Done():
-					return nil, req.Context().Err()
-				case <-timer.C:
-				}
-			}
-		}
-	}
-	// Check context again after pacing, before actual dispatch.
 	if err := req.Context().Err(); err != nil {
 		return nil, err
 	}
+	now := t.r.externalTime()
+	if err := t.admit(now); err != nil {
+		return nil, err
+	}
 	t.dispatched++
+	rate := t.r.externalCoreRate
 	if rate.reset.After(now) {
 		t.r.externalCoreRate.remaining = max(0, rate.remaining-1)
 	}
-	t.last = time.Now()
+	t.last = now
 	resp, err := t.next.RoundTrip(req)
-	// Redirect responses are not seen by fetchReconciliationResponse.
-	// Observe them here; the final response is observed once by that helper.
-	if resp != nil && resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		t.r.observeExternalCoreRate(resp.Header, t.r.externalTime())
+	// A response and a no-response transport failure both settle exactly one
+	// delegated attempt. Accounted missing evidence revokes expansion without
+	// charging that request twice. Retry/backoff remains in the shared client.
+	var h http.Header
+	if resp != nil && err == nil {
+		h = resp.Header
 	}
+	t.r.observeExternalCoreDispatch(h, t.r.externalTime(), true)
+	t.tighten(t.r.externalTime())
 	return resp, err
 }
 
-func (r *RunReconciler) externalSweepContext(ctx context.Context, cap int) (context.Context, context.CancelFunc) {
-	if cap > externalCheckRequestBudget {
+func externalSweepContext(ctx context.Context, dispatchLimit int) (context.Context, context.CancelFunc) {
+	if dispatchLimit > externalCheckRequestBudget {
 		return context.WithTimeoutCause(ctx, externalCheckExpandedWall, errExternalCheckSweepDeadline)
 	}
 	return context.WithCancel(ctx)

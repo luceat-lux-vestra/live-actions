@@ -245,3 +245,50 @@ func TestLegacyObsoleteWithoutMergePresenceIsUnverifiedOnRead(t *testing.T) {
 	require.NoError(t, db.readDB.QueryRow("SELECT snapshot FROM external_check_verifications WHERE repository_id=12 AND check_run_id=101").Scan(&unchanged))
 	require.Equal(t, string(legacy), unchanged)
 }
+
+func TestExternalPriorityBoundedShortlistKeepsFreshRepositoriesAndHistoricalCoverage(t *testing.T) {
+	db := newTestDB(t).(*DBWrapper)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	const backlog = 240
+	for id := int64(1); id <= backlog+3; id++ {
+		event := verificationFixture(id)
+		at := now.Add(-2 * time.Minute)
+		if id > backlog {
+			event.Repository.ID = 100 + id - backlog
+			event.Repository.FullName = fmt.Sprintf("fixture/repo%d", event.Repository.ID)
+			at = now.Add(-time.Second)
+		}
+		event.CheckRun.StartedAt = &at
+		_, err := db.StoreCheckRunObservation(ctx, event, fmt.Sprintf("shortlist-%d", id), at)
+		require.NoError(t, err)
+	}
+	upper, err := db.ExternalCheckVerificationUpperID(ctx)
+	require.NoError(t, err)
+	policy := ExternalCheckVerificationSchedule{TerminalBefore: now.Add(-24 * time.Hour), ObsoleteBefore: now.Add(-time.Hour), PrioritySince: now.Add(-time.Hour), SkipTerminalRefresh: true}
+	priority, err := db.ListExternalCheckScheduledCandidates(ctx, now, now.Add(-15*time.Minute), 0, upper, 10, true, policy)
+	require.NoError(t, err)
+	require.Len(t, priority, 10)
+	repos := map[int64]bool{}
+	for _, c := range priority[:4] {
+		repos[c.State.Observation.Event.Repository.ID] = true
+	}
+	require.Len(t, repos, 4, "fresh repositories in the bounded shortlist are visited before repeats")
+	policy.PrioritySince = time.Time{}
+	seen := map[int64]bool{}
+	cursor := int64(0)
+	for {
+		page, err := db.ListExternalCheckScheduledCandidates(ctx, now, now.Add(-15*time.Minute), cursor, upper, 100, true, policy)
+		require.NoError(t, err)
+		if len(page) == 0 {
+			break
+		}
+		for _, c := range page {
+			require.Greater(t, c.State.FirstObservationID, cursor)
+			cursor = c.State.FirstObservationID
+			require.False(t, seen[c.Revision])
+			seen[c.Revision] = true
+		}
+	}
+	require.Len(t, seen, backlog+3, "independent historical scan covers identities outside the ranked shortlist")
+}

@@ -212,7 +212,7 @@ function CheckRuns({ ready, refreshSignal, connected }: LiveCheckProps) {
             ] as const).map(([label, field, color]) => (
               <div key={field} className="rounded-xl border border-gray-800 bg-gray-900 p-4">
                 <p className="text-xs uppercase tracking-wide text-gray-400">{label}</p>
-                <p className={`mt-1 text-2xl font-semibold tabular-nums ${color}`}>{currentSummary.data!.current![field] ?? "—"}</p>
+                <p className={`mt-1 text-2xl font-semibold tabular-nums ${color}`}>{currentSummary.data?.current?.[field] ?? "—"}</p>
               </div>
             ))}
           </div>

@@ -52,9 +52,9 @@ func (db *DBWrapper) ListExternalCheckScheduledCandidates(ctx context.Context, c
 	order := "first_id ASC"
 	if priority {
 		if policy.PreferActive {
-			order = "prior_active DESC, CASE WHEN prior_active THEN priority_time ELSE -priority_time END ASC, first_id ASC"
+			order = "prior_active DESC, CASE WHEN prior_active THEN priority_time ELSE -priority_time END ASC, CASE WHEN prior_active THEN first_id ELSE -first_id END ASC"
 		} else {
-			order = "prior_active ASC, CASE WHEN prior_active THEN priority_time ELSE -priority_time END ASC, first_id ASC"
+			order = "prior_active ASC, CASE WHEN prior_active THEN priority_time ELSE -priority_time END ASC, CASE WHEN prior_active THEN first_id ELSE -first_id END ASC"
 		}
 	}
 	// Historical pages use the first-observation ID index and stop at the
@@ -68,9 +68,12 @@ func (db *DBWrapper) ListExternalCheckScheduledCandidates(ctx context.Context, c
 	rankCTE := ""
 	if priority {
 		innerOrder = order
-		innerLimit, outerLimit = "", "LIMIT ?"
-		// Round robin across repositories before taking a bounded priority
-		// page. Within each repository retain existing fresh/prior-active order.
+		innerLimit, outerLimit = "LIMIT ?", "LIMIT ?"
+		// Order and materialize only a bounded 4x priority shortlist before
+		// repository ranking; never window-rank the whole eligible set.
+		// Recent arrivals and due active candidates retain their priority
+		// order within the shortlist. The independent historical cursor
+		// covers identities outside it without advancing priority state.
 		rankCTE = ", ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY repository_id ORDER BY " + order + ") AS repo_rank FROM eligible)"
 		finalSource = "ranked"
 		order = "repo_rank ASC, " + order
@@ -94,7 +97,12 @@ func (db *DBWrapper) ListExternalCheckScheduledCandidates(ctx context.Context, c
 		) seeds ON seeds.first_id=first.id`
 		args = append(args, policy.PrioritySince.UnixMilli())
 	}
-	args = append(args, afterID, throughID, excludeNative, cutoff.UnixMilli(), policy.SkipTerminalRefresh, policy.OnlyTerminalRefresh, policy.TerminalBefore.UnixMilli(), policy.ObsoleteBefore.UnixMilli(), reverifyBefore.UnixMilli(), limit)
+	args = append(args, afterID, throughID, excludeNative, cutoff.UnixMilli(), policy.SkipTerminalRefresh, policy.OnlyTerminalRefresh, policy.TerminalBefore.UnixMilli(), policy.ObsoleteBefore.UnixMilli(), reverifyBefore.UnixMilli())
+	if priority {
+		args = append(args, 4*limit, limit)
+	} else {
+		args = append(args, limit)
+	}
 	rows, err := db.readDB.QueryContext(ctx, `
 		WITH evidence AS NOT MATERIALIZED (
 			SELECT `+checkEvidenceColumns+` FROM check_run_observations

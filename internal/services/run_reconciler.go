@@ -272,13 +272,19 @@ func (r *RunReconciler) fetchReconciliationResponse(ctx context.Context, client 
 	req.Header.Set("Authorization", "Bearer "+r.token)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := client.Do(req)
+	if r.external != nil && !externalOwnsRateObservation(client.Transport) {
+		// Native HTTP client observations only. External delegated responses
+		// were already charged and observed by the bounded wire transport.
+		var h http.Header
+		if resp != nil {
+			h = resp.Header
+		}
+		r.observeExternalCoreRate(h, r.externalTime())
+	}
 	if err != nil {
 		return nil, false, err
 	}
 	defer resp.Body.Close()
-	if r.external != nil {
-		r.observeExternalCoreRate(resp.Header, r.externalTime())
-	}
 
 	if resp.StatusCode != http.StatusOK {
 		if isReconciliationRateLimited(resp) {
