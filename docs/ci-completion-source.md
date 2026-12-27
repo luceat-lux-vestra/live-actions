@@ -142,7 +142,10 @@ A marker contributes at most one terminal outcome (e.g. `not_new_admission`,
 `native_error`, `receipt_error`, `queue_full`, `response_timeout`,
 `proof_refused`, `adapter_panic`, `handoff_error`, `attestation_proved`,
 `native_receipt_validated`, or `handoff_acknowledged`); pre-reservation capacity and duplicate refusals are
-also counted. There are no per-repository, delivery, run, URL, raw error,
+also counted. Native-mode `malformed_delivery` and `ambiguous_headers` are
+fixed pre-reservation refusal categories for HMAC-authenticated, fresh, strictly
+projected eligible completions; they are not reservation, proof, or terminal
+outcomes of a reserved canary. There are no per-repository, delivery, run, URL, raw error,
 credential or payload labels. `handoff_acknowledged` is an acknowledged
 receiver response, not successful membership evaluation or device delivery.
 

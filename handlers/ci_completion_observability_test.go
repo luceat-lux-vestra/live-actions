@@ -106,19 +106,20 @@ func TestCICompletionObservesRefusalPanicErrorAndAcknowledgementWithoutRetry(t *
 			families, err := prometheus.DefaultGatherer.Gather()
 			require.NoError(t, err)
 			found := false
-			allowed := []string{"reserved", "pending_capacity", "duplicate", "admission_failed", "not_new_admission", "provisional_race", "invalidated_or_expired", "identity_mismatch", "native_error", "receipt_error", "no_new_terminal_mutation", "claim_capacity", "queue_full", "response_timeout", "proof_refused", "handoff_error", "adapter_panic", "attestation_proved", "handoff_acknowledged"}
+			allowed := []string{"reserved", "pending_capacity", "duplicate", "malformed_delivery", "ambiguous_headers", "admission_failed", "not_new_admission", "provisional_race", "invalidated_or_expired", "identity_mismatch", "native_error", "receipt_error", "no_new_terminal_mutation", "claim_capacity", "queue_full", "response_timeout", "proof_refused", "handoff_error", "adapter_panic", "attestation_proved", "native_receipt_validated", "handoff_acknowledged"}
 			for _, f := range families {
 				if f.GetName() != "live_actions_ci_completion_observations_total" {
 					continue
 				}
 				found = true
-				require.LessOrEqual(t, len(f.Metric), 2*len(allowed))
+				modes := []string{"enabled", "attest", "native_enabled", "native_attest"}
+				require.LessOrEqual(t, len(f.Metric), len(modes)*len(allowed))
 				for _, m := range f.Metric {
 					require.Len(t, m.Label, 2)
 					for _, l := range m.Label {
 						switch l.GetName() {
 						case "mode":
-							require.Contains(t, []string{"enabled", "attest"}, l.GetValue())
+							require.Contains(t, modes, l.GetValue())
 						case "outcome":
 							require.Contains(t, allowed, l.GetValue())
 						default:

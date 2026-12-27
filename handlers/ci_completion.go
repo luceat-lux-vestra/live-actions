@@ -288,6 +288,8 @@ const (
 	ciObsReserved            = "reserved"
 	ciObsPendingCapacity     = "pending_capacity"
 	ciObsDuplicate           = "duplicate"
+	ciObsMalformedDelivery   = "malformed_delivery"
+	ciObsAmbiguousHeaders    = "ambiguous_headers"
 	ciObsAdmissionFailed     = "admission_failed"
 	ciObsNotNew              = "not_new_admission"
 	ciObsProvisionalRace     = "provisional_race"
@@ -405,8 +407,9 @@ func (d *ciCompletionDispatcher) stop() {
 }
 
 type ciIngressGeneration struct {
-	epoch   uint64
-	allowed bool
+	epoch                  uint64
+	allowed                bool
+	ambiguousNativeHeaders bool
 }
 
 func (d *ciCompletionDispatcher) ingressGeneration() ciIngressGeneration {
@@ -430,7 +433,7 @@ func (d *ciCompletionDispatcher) prepare(event *models.OrderedEvent, generation 
 		return nil
 	}
 	if !generation.allowed || event.EventType != "workflow_run" || event.Sequence.DeliveryID == "" ||
-		(d.options.NativeReceiptOnly && (!ciDeliveryGUID.MatchString(event.Sequence.DeliveryID) || request != nil)) {
+		(d.options.NativeReceiptOnly && request != nil) {
 		return nil
 	}
 	now := d.now()
@@ -453,6 +456,18 @@ func (d *ciCompletionDispatcher) prepare(event *models.OrderedEvent, generation 
 	id := event.Sequence.DeliveryID
 	if d.options.CanaryRepositoryID != "" && (d.canaryConsumed || c.RepositoryID != d.options.CanaryRepositoryID) {
 		return nil
+	}
+	if d.options.NativeReceiptOnly {
+		// Count only a fresh, strictly projected eligible completion, before
+		// any optional reservation. Header values are never observed or logged.
+		if generation.ambiguousNativeHeaders {
+			d.observe(ciObsAmbiguousHeaders)
+			return nil
+		}
+		if !ciDeliveryGUID.MatchString(id) {
+			d.observe(ciObsMalformedDelivery)
+			return nil
+		}
 	}
 	if len(d.pending) >= ciCompletionPendingCap {
 		d.observe(ciObsPendingCapacity)

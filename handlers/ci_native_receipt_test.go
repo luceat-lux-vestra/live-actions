@@ -30,20 +30,26 @@ func nativeReceiptFixture(t *testing.T, canary string, expected map[string]strin
 	opts := CICompletionOptions{Owner: "owner", ActivatedAt: f.at.Add(-time.Minute), NativeReceiptOnly: true, CanaryRepositoryID: canary}
 	if canary == "" {
 		opts.Deliver = func(ctx context.Context, c CICompletionCandidate) error {
+			// A rejected candidate still represents an attempted handoff.
+			// Fail the fixture even if nothing reaches its success channel.
+			failAttempt := func(reason string) error {
+				t.Error(reason)
+				return fmt.Errorf("%s", reason)
+			}
 			id := expected[c.RunID+"/"+c.Attempt]
 			var outcome string
 			var effect int
 			if id == "" {
-				return fmt.Errorf("unexpected fixture candidate")
+				return failAttempt("unexpected fixture candidate")
 			}
 			if err := r.QueryRowContext(ctx, "SELECT outcome,native_effect_committed FROM webhook_admission_receipts WHERE delivery_id=?", id).Scan(&outcome, &effect); err != nil || outcome != "processed" || effect != 1 {
-				return fmt.Errorf("sink started before exact final receipt")
+				return failAttempt("sink started before exact final receipt")
 			}
 			// Native handoff must have enough bounded time to serve the
 			// receiver's existing membership lookup, unlike legacy test adapter.
 			deadline, ok := ctx.Deadline()
 			if !ok || time.Until(deadline) <= 8*time.Second || time.Until(deadline) > ciCompletionNativeBudget {
-				return fmt.Errorf("invalid native handoff budget")
+				return failAttempt("invalid native handoff budget")
 			}
 			f.calls <- c
 			return nil
@@ -74,6 +80,19 @@ func nativeHTTP(t *testing.T, f *ciFixture, e admissionFixture, code int) {
 	ack := f.sendReceipt(t, e)
 	require.Equal(t, code, ack.Code)
 	require.Empty(t, ack.Result().Header.Get(CIReceiptHeader))
+}
+
+func nativeHTTPWithDuplicateHeader(t *testing.T, f *ciFixture, e admissionFixture, header string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(e.payload))
+	req.Header.Set(GitHubSignatureHeader, signPayload(f.cfg.Vars.WebhookSecret, []byte(e.payload)))
+	req.Header.Set(GitHubEventHeader, e.eventType)
+	req.Header.Set(GitHubDeliveryHeader, e.delivery)
+	req.Header.Add(header, req.Header.Get(header))
+	w := httptest.NewRecorder()
+	f.router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusAccepted, w.Code)
+	require.Empty(t, w.Result().Header.Get(CIReceiptHeader))
 }
 
 func nativeDelivered(t *testing.T, f *ciFixture, run, attempt string) {
@@ -120,6 +139,9 @@ func TestNativeReceiptFirstAdmittedCompletionNoProviderAndExactlyOncePerAttempt(
 
 func TestNativeReceiptSuppressionRetainsOrdinaryIntake(t *testing.T) {
 	f := nativeReceiptFixture(t, "", map[string]string{})
+	malformed := ciObservationValue(t, "native_enabled", "malformed_delivery")
+	ambiguous := ciObservationValue(t, "native_enabled", "ambiguous_headers")
+	reserved := ciObservationValue(t, "native_enabled", "reserved")
 	tests := []struct {
 		name string
 		e    admissionFixture
@@ -127,6 +149,7 @@ func TestNativeReceiptSuppressionRetainsOrdinaryIntake(t *testing.T) {
 		{"old-completion", ciTestEvent(10, 1, nativeGUID(10), "completed", "completed", "success", f.at.Add(-6*time.Minute))},
 		{"nonterminal", ciTestEvent(11, 1, nativeGUID(11), "in_progress", "in_progress", "", f.at)},
 		{"malformed-delivery", ciTestEvent(12, 1, "not-a-canonical-guid", "completed", "completed", "success", f.at)},
+		{"old-malformed-not-observed", ciTestEvent(18, 1, "old-malformed", "completed", "completed", "success", f.at.Add(-6*time.Minute))},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -136,6 +159,9 @@ func TestNativeReceiptSuppressionRetainsOrdinaryIntake(t *testing.T) {
 			f.noNotify(t)
 		})
 	}
+	require.Equal(t, malformed+1, ciObservationValue(t, "native_enabled", "malformed_delivery"))
+	require.Equal(t, ambiguous, ciObservationValue(t, "native_enabled", "ambiguous_headers"))
+	require.Equal(t, reserved, ciObservationValue(t, "native_enabled", "reserved"))
 	// Recovery admission receives ordinary native processing, no alert even
 	// after pause is lifted before first processing.
 	f.h.SetCICompletionRecoveryMode(true)
@@ -154,19 +180,19 @@ func TestNativeReceiptSuppressionRetainsOrdinaryIntake(t *testing.T) {
 	// Header ambiguity suppresses optional marker but leaves native intake.
 	for i, header := range []string{GitHubDeliveryHeader, GitHubEventHeader} {
 		e = ciTestEvent(int64(15+i), 1, nativeGUID(15+i), "completed", "completed", "success", f.at)
-		req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(e.payload))
-		req.Header.Set(GitHubSignatureHeader, signPayload(f.cfg.Vars.WebhookSecret, []byte(e.payload)))
-		req.Header.Set(GitHubEventHeader, e.eventType)
-		req.Header.Set(GitHubDeliveryHeader, e.delivery)
-		req.Header.Add(header, req.Header.Get(header))
-		w := httptest.NewRecorder()
-		f.router.ServeHTTP(w, req)
-		require.Equal(t, http.StatusAccepted, w.Code)
-		require.Empty(t, w.Result().Header.Get(CIReceiptHeader))
+		nativeHTTPWithDuplicateHeader(t, f, e, header)
 		f.apply(t, e.delivery)
 		f.receipt(t, e.delivery, "processed", 1)
 		f.noNotify(t)
 	}
+	nonterminal := ciTestEvent(19, 1, nativeGUID(19), "in_progress", "in_progress", "", f.at)
+	nativeHTTPWithDuplicateHeader(t, f, nonterminal, GitHubEventHeader)
+	f.apply(t, nonterminal.delivery)
+	f.receipt(t, nonterminal.delivery, "processed", 1)
+	f.noNotify(t)
+	require.Equal(t, ambiguous+2, ciObservationValue(t, "native_enabled", "ambiguous_headers"))
+	require.Equal(t, malformed+1, ciObservationValue(t, "native_enabled", "malformed_delivery"))
+	require.Equal(t, reserved, ciObservationValue(t, "native_enabled", "reserved"))
 	// Unsigned HTTP request has neither durable receipt nor candidate.
 	e = ciTestEvent(17, 1, nativeGUID(17), "completed", "completed", "success", f.at)
 	req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(e.payload))
@@ -179,6 +205,8 @@ func TestNativeReceiptSuppressionRetainsOrdinaryIntake(t *testing.T) {
 	require.NoError(t, f.r.QueryRow("SELECT COUNT(*) FROM webhook_admission_receipts WHERE delivery_id=?", e.delivery).Scan(&count))
 	require.Zero(t, count)
 	f.noNotify(t)
+	require.Equal(t, ambiguous+2, ciObservationValue(t, "native_enabled", "ambiguous_headers"))
+	require.Equal(t, malformed+1, ciObservationValue(t, "native_enabled", "malformed_delivery"))
 }
 
 func TestNativeReceiptCanaryHasNoSinkOneTargetOneReservation(t *testing.T) {
@@ -187,11 +215,26 @@ func TestNativeReceiptCanaryHasNoSinkOneTargetOneReservation(t *testing.T) {
 	validated := ciObservationValue(t, "native_attest", "native_receipt_validated")
 	provider := ciObservationValue(t, "attest", "attestation_proved")
 	ack := ciObservationValue(t, "native_attest", "handoff_acknowledged")
-	other := ciTestEvent(20, 1, nativeGUID(20), "completed", "completed", "success", f.at)
+	malformed := ciObservationValue(t, "native_attest", "malformed_delivery")
+	ambiguous := ciObservationValue(t, "native_attest", "ambiguous_headers")
+	other := ciTestEvent(20, 1, "other-malformed", "completed", "completed", "success", f.at)
 	other.payload = strings.ReplaceAll(other.payload, nativeTestRepoID, "123")
 	nativeHTTP(t, f, other, http.StatusAccepted)
 	f.apply(t, other.delivery)
 	f.receipt(t, other.delivery, "processed", 1)
+	require.Equal(t, reserved, ciObservationValue(t, "native_attest", "reserved"))
+	require.Equal(t, malformed, ciObservationValue(t, "native_attest", "malformed_delivery"))
+	bad := ciTestEvent(23, 1, "target-malformed", "completed", "completed", "success", f.at)
+	nativeHTTP(t, f, bad, http.StatusAccepted)
+	f.apply(t, bad.delivery)
+	f.receipt(t, bad.delivery, "processed", 1)
+	require.Equal(t, malformed+1, ciObservationValue(t, "native_attest", "malformed_delivery"))
+	require.Equal(t, reserved, ciObservationValue(t, "native_attest", "reserved"))
+	bad = ciTestEvent(24, 1, nativeGUID(24), "completed", "completed", "success", f.at)
+	nativeHTTPWithDuplicateHeader(t, f, bad, GitHubDeliveryHeader)
+	f.apply(t, bad.delivery)
+	f.receipt(t, bad.delivery, "processed", 1)
+	require.Equal(t, ambiguous+1, ciObservationValue(t, "native_attest", "ambiguous_headers"))
 	require.Equal(t, reserved, ciObservationValue(t, "native_attest", "reserved"))
 	e := ciTestEvent(21, 1, nativeGUID(21), "completed", "completed", "success", f.at)
 	nativeHTTP(t, f, e, http.StatusAccepted)

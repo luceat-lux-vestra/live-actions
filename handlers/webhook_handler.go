@@ -154,13 +154,14 @@ func (h *WebhookHandler) Ingest(ctx context.Context, eventType, deliveryID strin
 }
 
 func (h *WebhookHandler) ingest(ctx context.Context, eventType, deliveryID string, body []byte, verifiedHTTP bool) IngestResult {
-	return h.ingestWithReceipt(ctx, eventType, deliveryID, body, verifiedHTTP, nil)
+	return h.ingestWithReceipt(ctx, eventType, deliveryID, body, verifiedHTTP, nil, false)
 }
 
-func (h *WebhookHandler) ingestWithReceipt(ctx context.Context, eventType, deliveryID string, body []byte, verifiedHTTP bool, attempt *ciHTTPAttempt) IngestResult {
+func (h *WebhookHandler) ingestWithReceipt(ctx context.Context, eventType, deliveryID string, body []byte, verifiedHTTP bool, attempt *ciHTTPAttempt, ambiguousNativeHeaders bool) IngestResult {
 	var ciGeneration ciIngressGeneration
 	if verifiedHTTP && h.ciCompletion != nil && eventType == "workflow_run" {
 		ciGeneration = h.ciCompletion.ingressGeneration()
+		ciGeneration.ambiguousNativeHeaders = ambiguousNativeHeaders
 	}
 
 	if eventType == "" {
@@ -342,12 +343,12 @@ func (h *WebhookHandler) Handle() gin.HandlerFunc {
 		deliveryID := c.GetHeader(GitHubDeliveryHeader)
 
 		verified, _ := c.Request.Context().Value(verifiedHTTPWebhookKey{}).(bool)
-		if verified && h.ciCompletion != nil && h.ciCompletion.options.NativeReceiptOnly {
-			// The HMAC authenticates the body, not transport headers. Ambiguous
-			// delivery/event headers suppress only the optional notification.
-			verified = len(c.Request.Header.Values(GitHubDeliveryHeader)) == 1 &&
-				len(c.Request.Header.Values(GitHubEventHeader)) == 1
-		}
+		// Keep actual HMAC authentication separate from transport-header
+		// ambiguity. Only an eligible native completion observation may report
+		// that refusal; ordinary webhook admission is unchanged.
+		ambiguousNativeHeaders := verified && h.ciCompletion != nil && h.ciCompletion.options.NativeReceiptOnly &&
+			(len(c.Request.Header.Values(GitHubDeliveryHeader)) != 1 ||
+				len(c.Request.Header.Values(GitHubEventHeader)) != 1)
 		var attempt *ciHTTPAttempt
 		if verified && eventTypeStr == "workflow_run" && h.ciCompletion != nil && h.ciCompletion.options.RequireProviderReceipt {
 			hooks := c.Request.Header.Values("X-GitHub-Hook-ID")
@@ -355,7 +356,7 @@ func (h *WebhookHandler) Handle() gin.HandlerFunc {
 				attempt = newCIHTTPAttempt(hooks[0])
 			}
 		}
-		result := h.ingestWithReceipt(c.Request.Context(), eventTypeStr, deliveryID, body, verified, attempt)
+		result := h.ingestWithReceipt(c.Request.Context(), eventTypeStr, deliveryID, body, verified, attempt, ambiguousNativeHeaders)
 		switch {
 		case result.Status == http.StatusAccepted && result.Persisted:
 			if result.ciAttempt != nil {
