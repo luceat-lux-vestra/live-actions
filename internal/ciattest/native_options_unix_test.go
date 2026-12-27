@@ -27,7 +27,9 @@ import (
 	"github.com/gateixeira/live-actions/internal/config"
 	"github.com/gateixeira/live-actions/internal/database"
 	"github.com/gateixeira/live-actions/pkg/logger"
+	"github.com/gateixeira/live-actions/pkg/metrics"
 	"github.com/gin-gonic/gin"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -156,19 +158,37 @@ func testNativeHMACFinalReceiptAndSignedPrivateHandoff(t *testing.T, providerOff
 	req.Header.Set(handlers.GitHubEventHeader, "workflow_run")
 	req.Header.Set(handlers.GitHubDeliveryHeader, guid)
 	ack := httptest.NewRecorder()
+	leadBefore := nativeCIObservation(t, "provider_clock_lead_exceeded")
+	reservedBefore := nativeCIObservation(t, "reserved")
 	router.ServeHTTP(ack, req)
 	require.Equal(t, http.StatusAccepted, ack.Code)
 	require.Empty(t, ack.Result().Header.Get(handlers.CIReceiptHeader))
 	if !wantHandoff {
 		// Over-bound provider clock must not alter ordinary native ingestion.
 		require.Eventually(t, func() bool { return nativeReceiptCommitted(r, guid) }, 3*time.Second, 10*time.Millisecond)
+		// No socket is insufficient: a later projection or signer could
+		// refuse an event even if admission incorrectly reserved it.
+		require.Equal(t, leadBefore+1, nativeCIObservation(t, "provider_clock_lead_exceeded"))
+		require.Equal(t, reservedBefore, nativeCIObservation(t, "reserved"))
 		requireNoNativeSocketConnection(t, listener, 100*time.Millisecond, "over-bound native event handed off")
 		return
 	}
 	requireNativeHandoff(t, received, pub, repoID, runID, completed, providerOffset)
+	require.Equal(t, leadBefore, nativeCIObservation(t, "provider_clock_lead_exceeded"))
+	require.Equal(t, reservedBefore+1, nativeCIObservation(t, "reserved"))
 	// The receiver acknowledgement is a temporary local mock only, not
 	// evidence of subscriber delivery or actual Project membership.
 	requireNoNativeSocketConnection(t, listener, 40*time.Millisecond, "unexpected retry")
+}
+
+// nativeCIObservation reads the real fixed-label operational counter.
+// The literal expectations deliberately do not reuse admission's classifier.
+func nativeCIObservation(t *testing.T, outcome string) float64 {
+	t.Helper()
+	var m dto.Metric
+	require.NoError(t, metrics.GetRegistry().CICompletionObservationsTotal.WithLabelValues("native_enabled", outcome).Write(&m))
+	require.NotNil(t, m.Counter)
+	return m.GetCounter().GetValue()
 }
 
 type nativeHandoffResult struct {
