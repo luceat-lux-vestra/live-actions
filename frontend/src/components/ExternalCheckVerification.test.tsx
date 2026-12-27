@@ -62,7 +62,20 @@ describe('External check API snapshot inspector', () => {
     render(<ExternalCheckVerification {...props} expanded />)
     expect(await screen.findByText('Expired snapshot · last confirmed')).toBeInTheDocument()
     expect(screen.getByText('completed')).toBeInTheDocument()
+    expect(screen.getByText('Recheck eligible at:').nextElementSibling?.querySelector('time')).toHaveAttribute('datetime', value.recheck_due_at)
     expect(screen.queryByText('No matching verification for the displayed observation.')).not.toBeInTheDocument()
+  })
+
+  it('continues showing the exact eligibility date after both expiry and recheck eligibility pass', async () => {
+    const value = response()
+    value.verification!.verified_at = new Date(Date.now() - 25 * 3_600_000).toISOString()
+    value.expires_at = new Date(Date.now() - 24.5 * 3_600_000).toISOString()
+    value.recheck_due_at = new Date(Date.now() - 3_600_000).toISOString()
+    getExternalCheckVerification.mockResolvedValue(value)
+    render(<ExternalCheckVerification {...props} expanded />)
+    expect(await screen.findByText('Expired snapshot · last confirmed')).toBeInTheDocument()
+    expect(screen.getByText('Recheck eligible at:').nextElementSibling?.querySelector('time')).toHaveAttribute('datetime', value.recheck_due_at)
+    expect(getExternalCheckVerification).toHaveBeenCalledTimes(1)
   })
 
   it('shows a recheck-due snapshot as stale, not fresh', async () => {
@@ -85,6 +98,7 @@ describe('External check API snapshot inspector', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Refresh snapshot' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('Verification could not be loaded.')
     expect(screen.queryByText('failure')).not.toBeInTheDocument()
+    expect(screen.queryByText('Recheck eligible at:')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Refresh snapshot' }))
     expect(await screen.findByText('Verified snapshot')).toBeInTheDocument()
   })
