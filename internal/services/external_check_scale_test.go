@@ -223,6 +223,35 @@ func TestExternalScaleCoreBudgetMissingLowAndBackoff(t *testing.T) {
 	require.Equal(t, 10, r.externalDispatchAllowance(now), "short cadence must not expand")
 }
 
+func externalScaleBatchEntry(id int64, app int64, status string) string {
+	return fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/%d","id":%d,"app":{"id":%d},"head_sha":%q,"status":%q}`, id, id, app, externalCheckTestHead, status)
+}
+
+func externalScaleBatchResponse(t *testing.T, req *http.Request, mode string) (*http.Response, error) {
+	t.Helper()
+	require.Equal(t, "all", req.URL.Query().Get("filter"))
+	first, second := externalScaleBatchEntry(41, 12, "in_progress"), externalScaleBatchEntry(42, 12, "in_progress")
+	switch mode {
+	case "http-500":
+		return &http.Response{StatusCode: 500, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("mock-sensitive-error-body"))}, nil
+	case "transport-error":
+		return nil, errors.New("mock-sensitive-error-text")
+	case "missing":
+		second = ""
+	case "duplicate":
+		second = second + "," + second
+	case "wrong-app":
+		second = externalScaleBatchEntry(42, 999, "in_progress")
+	case "bad-status":
+		second = externalScaleBatchEntry(42, 12, "invented")
+	}
+	if second != "" {
+		first += "," + second
+	}
+	body := `{"check_runs":[` + first + `]}`
+	return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
 func TestExternalScaleBatchPositiveAndMissingFallback(t *testing.T) {
 	logger.InitLogger("error")
 	for _, mode := range []string{"positive", "missing", "duplicate", "wrong-app", "bad-status", "http-500", "transport-error"} {
@@ -236,9 +265,6 @@ func TestExternalScaleBatchPositiveAndMissingFallback(t *testing.T) {
 			store := &externalCheckTestStore{candidates: externalCheckCandidateFixtures(2)}
 			require.NoError(t, r.EnableExternalCheckVerification(store))
 			calls := map[string]int{}
-			entry := func(id int64, app int64, status string) string {
-				return fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/%d","id":%d,"app":{"id":%d},"head_sha":%q,"status":%q}`, id, id, app, externalCheckTestHead, status)
-			}
 			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
 				p := req.URL.Path
 				calls[p]++
@@ -247,30 +273,11 @@ func TestExternalScaleBatchPositiveAndMissingFallback(t *testing.T) {
 				case p == "/repos/owner/repo":
 					body = `{"id":9,"full_name":"owner/repo"}`
 				case strings.HasSuffix(p, "/check-runs"):
-					require.Equal(t, "all", req.URL.Query().Get("filter"))
-					first, second := entry(41, 12, "in_progress"), entry(42, 12, "in_progress")
-					switch mode {
-					case "http-500":
-						return &http.Response{StatusCode: 500, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("mock-sensitive-error-body"))}, nil
-					case "transport-error":
-						return nil, errors.New("mock-sensitive-error-text")
-					case "missing":
-						second = ""
-					case "duplicate":
-						second = second + "," + second
-					case "wrong-app":
-						second = entry(42, 999, "in_progress")
-					case "bad-status":
-						second = entry(42, 12, "invented")
-					}
-					if second != "" {
-						first += "," + second
-					}
-					body = `{"check_runs":[` + first + `]}`
+					return externalScaleBatchResponse(t, req, mode)
 				case p == "/repos/owner/repo/check-runs/41":
-					body = entry(41, 12, "in_progress")
+					body = externalScaleBatchEntry(41, 12, "in_progress")
 				case p == "/repos/owner/repo/check-runs/42":
-					body = entry(42, 12, "in_progress")
+					body = externalScaleBatchEntry(42, 12, "in_progress")
 				case strings.HasSuffix(p, "/pulls"):
 					body = fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":%q}}]`, externalCheckTestHead)
 				default:
