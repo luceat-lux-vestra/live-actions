@@ -69,9 +69,14 @@ CI source configuration is refused before reading credentials.
    present, must agree. Unknown or ambiguous metadata suppresses only the
    notification, not ordinary ingest.
 3. Require both native completion observation (`updated_at`) and trusted
-   admission receive time to be at or after activation, completion <= receipt
-   <= current time, and strictly inside a five-minute expiry. Recovery-mode
-   transitions invalidate the ingress generation and queued markers.
+   admission receive time to be at or after activation, with receipt no later
+   than current time. For native source mode only, a provider completion may
+   lead the local receipt by at most three seconds (provider timestamp
+   precision and device clock skew); provider-attested mode remains strictly
+   completion <= receipt. Preserve both exact canonical timestamp projections
+   and use the earlier timestamp plus five minutes as the exclusive expiry.
+   Never extend freshness with clock tolerance. Recovery-mode transitions
+   invalidate the ingress generation and queued markers.
 4. Create one bounded process-local provisional marker before the durable
    transaction; only an actual new admission can mark it ready. Consume it on
    the first persisted processing attempt. A worker racing a still-provisional

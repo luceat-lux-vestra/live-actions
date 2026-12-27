@@ -76,6 +76,23 @@ func TestNativeOptionsNoProviderCredentialAndCanaryNoSink(t *testing.T) {
 }
 
 func TestNativeEnabledActualHMACFinalReceiptAndSignedPrivateHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		providerOffset time.Duration
+		wantHandoff    bool
+	}{
+		{"ordinary", -time.Second, true},
+		{"bounded provider clock ahead", 2 * time.Second, true},
+		{"over bound no notification", 10 * time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testNativeHMACFinalReceiptAndSignedPrivateHandoff(t, tc.providerOffset, tc.wantHandoff)
+		})
+	}
+}
+
+func testNativeHMACFinalReceiptAndSignedPrivateHandoff(t *testing.T, providerOffset time.Duration, wantHandoff bool) {
+	t.Helper()
 	dir := privateTestDirectory(t)
 	now := time.Now().UTC().Truncate(time.Second)
 	pub, key, err := ed25519.GenerateKey(nil)
@@ -89,7 +106,6 @@ func TestNativeEnabledActualHMACFinalReceiptAndSignedPrivateHandoff(t *testing.T
 	require.NoError(t, err)
 	defer listener.Close()
 	require.NoError(t, os.Chmod(socketPath, 0600))
-	require.NoError(t, listener.SetDeadline(time.Now().Add(5*time.Second)))
 	source := sourceConfig{Mode: "native-enabled", Owner: "owner", ActivatedAt: now.Add(-time.Minute).Format(time.RFC3339Nano), Audience: "https://ep.example.test", SigningKeyFile: keyPath, SocketPath: socketPath}
 	path := nativeConfig(t, dir, source)
 	opts, err := LoadOptions(path, time.Now, func(bool) { t.Error("provider callback invoked") })
@@ -126,41 +142,45 @@ func TestNativeEnabledActualHMACFinalReceiptAndSignedPrivateHandoff(t *testing.T
 	const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 	const runID = "9007199254740993"
 	const repoID = "9223372036854775807"
-	payload := fmt.Sprintf(`{"action":"completed","repository":{"name":"fixture","id":%s,"full_name":"owner/fixture","url":"https://api.github.com/repos/owner/fixture"},"workflow_run":{"id":%s,"name":"Build CI","status":"completed","run_attempt":2,"head_sha":"0123456789012345678901234567890123456789","html_url":"https://example.invalid/not-trusted","display_title":"ignored","created_at":%q,"run_started_at":%q,"updated_at":%q,"conclusion":"success","repository":{"id":%s,"full_name":"owner/fixture"}}}`, repoID, runID, now.Add(-time.Minute).Format(time.RFC3339), now.Add(-time.Second).Format(time.RFC3339), now.Format(time.RFC3339), repoID)
+	completed := time.Now().UTC().Truncate(time.Millisecond).Add(providerOffset)
+	payload := fmt.Sprintf(`{"action":"completed","repository":{"name":"fixture","id":%s,"full_name":"owner/fixture","url":"https://api.github.com/repos/owner/fixture"},"workflow_run":{"id":%s,"name":"Build CI","status":"completed","run_attempt":2,"head_sha":"0123456789012345678901234567890123456789","html_url":"https://example.invalid/not-trusted","display_title":"ignored","created_at":%q,"run_started_at":%q,"updated_at":%q,"conclusion":"success","repository":{"id":%s,"full_name":"owner/fixture"}}}`, repoID, runID, now.Add(-time.Minute).Format(time.RFC3339), now.Add(-time.Second).Format(time.RFC3339), completed.Format("2006-01-02T15:04:05.000Z"), repoID)
 	received := make(chan struct {
 		body envelope
 		err  error
 	}, 1)
-	go func() {
-		var result struct {
-			body envelope
-			err  error
-		}
-		defer func() { received <- result }()
-		c, err := listener.AcceptUnix()
-		if err != nil {
-			result.err = err
-			return
-		}
-		defer c.Close()
-		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-		raw, err := io.ReadAll(c)
-		if err != nil {
-			result.err = err
-			return
-		}
-		if err = json.Unmarshal(raw, &result.body); err != nil {
-			result.err = err
-			return
-		}
-		var outcome string
-		var committed int
-		if err = r.QueryRow("SELECT outcome,native_effect_committed FROM webhook_admission_receipts WHERE delivery_id=?", guid).Scan(&outcome, &committed); err != nil || outcome != "processed" || committed != 1 {
-			result.err = fmt.Errorf("handoff before exact finalized native receipt")
-			return
-		}
-		_, result.err = io.WriteString(c, "{\"ok\":true,\"result\":{\"status\":\"claimed\"}}\n")
-	}()
+	if wantHandoff {
+		require.NoError(t, listener.SetDeadline(time.Now().Add(5*time.Second)))
+		go func() {
+			var result struct {
+				body envelope
+				err  error
+			}
+			defer func() { received <- result }()
+			c, err := listener.AcceptUnix()
+			if err != nil {
+				result.err = err
+				return
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+			raw, err := io.ReadAll(c)
+			if err != nil {
+				result.err = err
+				return
+			}
+			if err = json.Unmarshal(raw, &result.body); err != nil {
+				result.err = err
+				return
+			}
+			var outcome string
+			var committed int
+			if err = r.QueryRow("SELECT outcome,native_effect_committed FROM webhook_admission_receipts WHERE delivery_id=?", guid).Scan(&outcome, &committed); err != nil || outcome != "processed" || committed != 1 {
+				result.err = fmt.Errorf("handoff before exact finalized native receipt")
+				return
+			}
+			_, result.err = io.WriteString(c, "{\"ok\":true,\"result\":{\"status\":\"claimed\"}}\n")
+		}()
+	}
 	req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(payload))
 	mac := hmac.New(sha256.New, []byte(runtimeConfig.Vars.WebhookSecret))
 	_, _ = mac.Write([]byte(payload))
@@ -171,6 +191,24 @@ func TestNativeEnabledActualHMACFinalReceiptAndSignedPrivateHandoff(t *testing.T
 	router.ServeHTTP(ack, req)
 	require.Equal(t, http.StatusAccepted, ack.Code)
 	require.Empty(t, ack.Result().Header.Get(handlers.CIReceiptHeader))
+	if !wantHandoff {
+		// Over-bound provider clock must not alter ordinary native ingestion.
+		require.Eventually(t, func() bool {
+			var outcome string
+			var committed int
+			return r.QueryRow("SELECT outcome,native_effect_committed FROM webhook_admission_receipts WHERE delivery_id=?", guid).Scan(&outcome, &committed) == nil && outcome == "processed" && committed == 1
+		}, 3*time.Second, 10*time.Millisecond)
+		require.NoError(t, listener.SetDeadline(time.Now().Add(100*time.Millisecond)))
+		c, err := listener.AcceptUnix()
+		if c != nil {
+			_ = c.Close()
+			t.Fatal("over-bound native event handed off")
+		}
+		var timeout net.Error
+		require.ErrorAs(t, err, &timeout)
+		require.True(t, timeout.Timeout())
+		return
+	}
 	select {
 	case got := <-received:
 		require.NoError(t, got.err)
@@ -178,6 +216,16 @@ func TestNativeEnabledActualHMACFinalReceiptAndSignedPrivateHandoff(t *testing.T
 		require.Equal(t, runID, got.body.Candidate.RunID)
 		require.Equal(t, "2", got.body.Candidate.Attempt)
 		require.Equal(t, "owner/fixture", got.body.Candidate.Repository)
+		require.Equal(t, completed.Format("2006-01-02T15:04:05.000Z"), got.body.Candidate.CompletedAt)
+		actualReceived, err := time.Parse(time.RFC3339Nano, got.body.Candidate.ReceivedAt)
+		require.NoError(t, err)
+		expiryBase := completed
+		if providerOffset > 0 {
+			require.True(t, actualReceived.Before(completed), "fixture must actually exercise future provider rejection")
+			require.LessOrEqual(t, completed.Sub(actualReceived), 3*time.Second)
+			expiryBase = actualReceived
+		}
+		require.Equal(t, expiryBase.Add(5*time.Minute).Format("2006-01-02T15:04:05.000Z"), got.body.Candidate.ValidUntil)
 		sig, err := base64.RawURLEncoding.DecodeString(got.body.Signature)
 		require.NoError(t, err)
 		require.True(t, ed25519.Verify(pub, canonicalEnvelope(got.body), sig))

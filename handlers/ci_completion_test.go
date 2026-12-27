@@ -32,7 +32,7 @@ func ciTestEvent(id, attempt int64, delivery, action, status, conclusion string,
 
 func TestCICompletionProjectionParityAndStrictIdentity(t *testing.T) {
 	at := time.Date(2026, 12, 25, 10, 11, 12, 0, time.UTC)
-	got, ok := projectCICompletion([]byte(ciTestEvent(9007199254740993, 2, "id", "completed", "completed", "success", at).payload), "owner", at.Add(-time.Second), at.Add(time.Second), at.Add(2*time.Second))
+	got, ok := projectCICompletion([]byte(ciTestEvent(9007199254740993, 2, "id", "completed", "completed", "success", at).payload), "owner", at.Add(-time.Second), at.Add(time.Second), at.Add(2*time.Second), false)
 	require.True(t, ok)
 	require.Equal(t, CICompletionCandidate{
 		Tag:          "5011ccaf9e96886da443e8cab700bf4b254a7cda4ab5c55eb31bd84ba0c28fef",
@@ -72,7 +72,7 @@ func TestCICompletionProjectionParityAndStrictIdentity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := strings.ReplaceAll(raw, tc.from, tc.to)
 			require.NotEqual(t, raw, changed)
-			_, ok := projectCICompletion([]byte(changed), "owner", at.Add(-time.Second), at.Add(time.Second), at.Add(2*time.Second))
+			_, ok := projectCICompletion([]byte(changed), "owner", at.Add(-time.Second), at.Add(time.Second), at.Add(2*time.Second), false)
 			require.False(t, ok)
 		})
 	}
@@ -86,15 +86,53 @@ func TestCICompletionProjectionParityAndStrictIdentity(t *testing.T) {
 		{"expired", at.Add(-time.Second), at.Add(time.Second), at.Add(ciCompletionAge)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, ok := projectCICompletion([]byte(raw), "owner", tc.activated, tc.received, tc.now)
+			_, ok := projectCICompletion([]byte(raw), "owner", tc.activated, tc.received, tc.now, false)
 			require.False(t, ok)
 		})
 	}
 	for _, conclusion := range []string{"success", "failure", "cancelled", "timed_out", "startup_failure", "skipped", "stale", "neutral", "action_required"} {
 		raw := ciTestEvent(42, 2, "id", "completed", "completed", conclusion, at).payload
-		c, ok := projectCICompletion([]byte(raw), "owner", at.Add(-time.Second), at.Add(time.Second), at.Add(2*time.Second))
+		c, ok := projectCICompletion([]byte(raw), "owner", at.Add(-time.Second), at.Add(time.Second), at.Add(2*time.Second), false)
 		require.True(t, ok, conclusion)
 		require.Equal(t, conclusion, c.Conclusion)
+	}
+}
+
+func TestNativeCompletionClockSkewPreservesReceiptAndFreshness(t *testing.T) {
+	completed := time.Date(2026, 12, 27, 7, 46, 33, 0, time.UTC)
+	raw := []byte(ciTestEvent(42, 1, "synthetic", "completed", "completed", "success", completed).payload)
+	activated := completed.Add(-time.Minute)
+	for _, skew := range []time.Duration{41 * time.Millisecond, 64 * time.Millisecond, 2 * time.Second, 3 * time.Second} {
+		t.Run(skew.String(), func(t *testing.T) {
+			received := completed.Add(-skew)
+			now := received.Add(time.Millisecond)
+			_, strict := projectCICompletion(raw, "owner", activated, received, now, false)
+			require.False(t, strict, "legacy provider-attested mode remains strict")
+			c, ok := projectCICompletion(raw, "owner", activated, received, now, true)
+			require.True(t, ok)
+			require.Equal(t, completed.Format(ciCompletionTimeLayout), c.CompletedAt)
+			require.Equal(t, received.Format(ciCompletionTimeLayout), c.ReceivedAt)
+			require.Equal(t, received.Add(ciCompletionAge).Format(ciCompletionTimeLayout), c.ValidUntil)
+			_, ok = projectCICompletion(raw, "owner", activated, received, received.Add(ciCompletionAge-time.Millisecond), true)
+			require.True(t, ok)
+			_, ok = projectCICompletion(raw, "owner", activated, received, received.Add(ciCompletionAge), true)
+			require.False(t, ok, "skew must not extend expiry")
+		})
+	}
+	for _, tc := range []struct {
+		name                     string
+		activated, received, now time.Time
+	}{
+		{"over skew", activated, completed.Add(-3*time.Second - time.Millisecond), completed},
+		{"future receipt", activated, completed, completed.Add(-time.Millisecond)},
+		{"receipt preactivation", completed.Add(-time.Second), completed.Add(-2 * time.Second), completed},
+		{"completion preactivation", completed.Add(time.Millisecond), completed.Add(time.Second), completed.Add(time.Second)},
+		{"old completion", activated, completed.Add(time.Second), completed.Add(ciCompletionAge)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ok := projectCICompletion(raw, "owner", tc.activated, tc.received, tc.now, true)
+			require.False(t, ok)
+		})
 	}
 }
 

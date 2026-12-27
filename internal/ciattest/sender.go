@@ -78,14 +78,18 @@ func canonicalEnvelope(e envelope) []byte {
 	b.WriteString("}}")
 	return []byte(b.String())
 }
-func signedFrame(c handlers.CICompletionCandidate, audience string, activated, timeNow time.Time, key ed25519.PrivateKey) ([]byte, error) {
+func signedFrame(c handlers.CICompletionCandidate, audience string, activated, timeNow time.Time, key ed25519.PrivateKey, nativeClock bool) ([]byte, error) {
 	if len(key) != ed25519.PrivateKeySize || !utf8.ValidString(c.WorkflowName) || timeNow.Before(activated) {
 		return nil, senderDenied
 	}
 	completed, e1 := time.Parse(time.RFC3339Nano, c.CompletedAt)
 	received, e2 := time.Parse(time.RFC3339Nano, c.ReceivedAt)
 	expiry, e3 := time.Parse(time.RFC3339Nano, c.ValidUntil)
-	if e1 != nil || e2 != nil || e3 != nil || completed.Before(activated) || received.Before(completed) || received.After(timeNow) || !timeNow.Before(expiry) || !expiry.Equal(completed.Add(5*time.Minute)) {
+	if e1 != nil || e2 != nil || e3 != nil {
+		return nil, senderDenied
+	}
+	wantExpiry, ok := handlers.CICompletionExpiry(completed, received, activated, timeNow, nativeClock)
+	if !ok || !expiry.Equal(wantExpiry) {
 		return nil, senderDenied
 	}
 	e := envelope{1, audience, timeNow.UTC().Format("2006-01-02T15:04:05.000Z"), c, ""}

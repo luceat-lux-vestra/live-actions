@@ -25,6 +25,7 @@ import (
 
 const (
 	ciCompletionAge           = 5 * time.Minute
+	ciNativeProviderClockSkew = 3 * time.Second
 	ciCompletionPendingCap    = 256
 	ciCompletionQueueCap      = 64
 	ciCompletionDedupCap      = 1024
@@ -218,9 +219,39 @@ func ciObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
 	return out, true
 }
 
+// CICompletionExpiry validates the event clocks at native projection and
+// private signing. A genuine GitHub completion can be stamped slightly ahead
+// of the receiving device (provider second precision and device clock skew).
+// The explicitly native receipt path permits at most three seconds; the
+// optional provider-attested path retains its previous strict ordering. Never
+// rewrite either timestamp or extend freshness beyond five minutes from the
+// earlier of provider completion and actual receipt.
+func CICompletionExpiry(completed, received, activated, now time.Time, nativeClock bool) (time.Time, bool) {
+	var zero time.Time
+	if completed.IsZero() || received.IsZero() || activated.IsZero() || now.IsZero() {
+		return zero, false
+	}
+	maxSkew := time.Duration(0)
+	if nativeClock {
+		maxSkew = ciNativeProviderClockSkew
+	}
+	if completed.Before(activated) || received.Before(activated) || completed.After(received.Add(maxSkew)) || received.After(now) {
+		return zero, false
+	}
+	base := completed
+	if received.Before(base) {
+		base = received
+	}
+	expiry := base.Add(ciCompletionAge)
+	if !now.Before(expiry) || expiry.Year() > 9999 {
+		return zero, false
+	}
+	return expiry, true
+}
+
 // The narrow projection is evaluated both at admission and at the first
 // persisted processing attempt; it is not by itself authority to notify.
-func projectCICompletion(raw []byte, owner string, activated, received, now time.Time) (CICompletionCandidate, bool) {
+func projectCICompletion(raw []byte, owner string, activated, received, now time.Time, nativeClock bool) (CICompletionCandidate, bool) {
 	var zero CICompletionCandidate
 	if len(raw) == 0 || !utf8.Valid(raw) || !ciOwnerRE.MatchString(owner) ||
 		activated.IsZero() || received.IsZero() || now.IsZero() {
@@ -267,11 +298,8 @@ func projectCICompletion(raw []byte, owner string, activated, received, now time
 	received = received.UTC().Truncate(time.Millisecond)
 	now = now.UTC().Truncate(time.Millisecond)
 	activated = activated.UTC()
-	if completed.Before(activated) || received.Before(activated) || completed.After(received) || received.After(now) {
-		return zero, false
-	}
-	expiry := completed.Add(ciCompletionAge)
-	if !now.Before(expiry) || expiry.Year() > 9999 {
+	expiry, ok := CICompletionExpiry(completed, received, activated, now, nativeClock)
+	if !ok {
 		return zero, false
 	}
 	key, _ := json.Marshal([]string{repositoryID, runID, attempt})
@@ -437,7 +465,7 @@ func (d *ciCompletionDispatcher) prepare(event *models.OrderedEvent, generation 
 		return nil
 	}
 	now := d.now()
-	c, ok := projectCICompletion(event.RawPayload, d.options.Owner, d.options.ActivatedAt, event.Sequence.ReceivedAt, now)
+	c, ok := projectCICompletion(event.RawPayload, d.options.Owner, d.options.ActivatedAt, event.Sequence.ReceivedAt, now, d.options.NativeReceiptOnly)
 	if !ok {
 		return nil
 	}
@@ -548,7 +576,7 @@ func (d *ciCompletionDispatcher) claim(event *models.OrderedEvent) *ciAdmission 
 		d.recordTerminal(a, ciObsInvalidated)
 		return nil
 	}
-	c, ok := projectCICompletion(event.RawPayload, d.options.Owner, d.options.ActivatedAt, event.Sequence.ReceivedAt, now)
+	c, ok := projectCICompletion(event.RawPayload, d.options.Owner, d.options.ActivatedAt, event.Sequence.ReceivedAt, now, d.options.NativeReceiptOnly)
 	if !ok || c != a.origin.Candidate {
 		d.recordTerminal(a, ciObsIdentityMismatch)
 		return nil
