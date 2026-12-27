@@ -250,7 +250,7 @@ const (
 // retains strict ordering. Never rewrite either timestamp or extend freshness
 // beyond five minutes from the earlier completion and receipt timestamp.
 func CICompletionExpiry(completed, received, activated, now time.Time, policy CICompletionClockPolicy) (time.Time, bool) {
-	expiry, status := ciCompletionExpiry(completed, received, activated, now, policy)
+	expiry, status := evaluateCICompletionClocks(completed, received, activated, now, policy)
 	return expiry, status == ciProjectionAccepted
 }
 
@@ -275,7 +275,7 @@ func ciClockLeadStatus(completed, received time.Time, policy CICompletionClockPo
 	return ciProjectionAccepted
 }
 
-func ciCompletionExpiry(completed, received, activated, now time.Time, policy CICompletionClockPolicy) (time.Time, ciProjectionStatus) {
+func evaluateCICompletionClocks(completed, received, activated, now time.Time, policy CICompletionClockPolicy) (time.Time, ciProjectionStatus) {
 	var zero time.Time
 	if !ciClockInActivationWindow(completed, received, activated, now) {
 		return zero, ciProjectionRejected
@@ -391,7 +391,7 @@ func ciCompletionProjection(raw []byte, owner string, activated, received, now t
 	received = received.UTC().Truncate(time.Millisecond)
 	now = now.UTC().Truncate(time.Millisecond)
 	activated = activated.UTC()
-	expiry, status := ciCompletionExpiry(completed, received, activated, now, policy)
+	expiry, status := evaluateCICompletionClocks(completed, received, activated, now, policy)
 	if status != ciProjectionAccepted {
 		return CICompletionCandidate{RepositoryID: c.RepositoryID}, status
 	}

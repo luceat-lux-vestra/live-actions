@@ -233,7 +233,12 @@ func requireNativeHandoff(t *testing.T, received <-chan nativeHandoffResult, pub
 		require.NoError(t, err)
 		expiryBase := completed
 		if providerOffset > 0 {
-			require.True(t, actualReceived.Before(completed), "fixture must actually exercise future provider rejection")
+			// The wall-clock HMAC/receipt/socket fixture is valid only when
+			// receipt still precedes provider completion. A host stall beyond
+			// the intended lead must fail, not certify an ordinary completion
+			// as a bounded-skew pass. Deterministic projection/signing tests
+			// separately cover exact and fractional lead boundaries.
+			require.True(t, actualReceived.Before(completed), "fixture must actually exercise a future provider timestamp")
 			require.LessOrEqual(t, completed.Sub(actualReceived), 3*time.Second)
 			expiryBase = actualReceived
 		}
