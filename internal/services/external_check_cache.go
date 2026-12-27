@@ -18,6 +18,7 @@ import (
 // absence or terminal status and falls back to the established individual GET.
 type externalSweepCache struct {
 	attempts, stored, repoHits, batchHits, prHits int
+	batchFallbackErrors                           int
 	repos                                         map[externalRepoKey]models.CheckRepository
 	groupMembers                                  map[externalHeadKey]map[int64]struct{}
 	batches                                       map[externalHeadKey]externalCheckBatch
@@ -170,6 +171,7 @@ func (c *externalSweepCache) loadBatch(ctx context.Context, r *RunReconciler, cl
 		if ctx.Err() != nil || r.externalTime().Before(r.retryAt) || isExternalSweepBudgetError(err) {
 			return err
 		}
+		c.batchFallbackErrors++
 	} else {
 		var page struct {
 			CheckRuns []externalCheckResponse `json:"check_runs"`

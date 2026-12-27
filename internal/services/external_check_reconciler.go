@@ -206,7 +206,7 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 	defer func() {
 		logger.Logger.Info("External check verification sweep completed", zap.Int("dispatch_budget", fullBudget), zap.Int("effective_dispatch_budget", wire.effectiveLimit), zap.Int("dispatches", wire.dispatched),
 			zap.Int("candidate_attempts", cache.attempts), zap.Int("snapshots_written", cache.stored), zap.Int("repository_cache_hits", cache.repoHits),
-			zap.Int("batch_check_hits", cache.batchHits), zap.Int("pull_request_cache_hits", cache.prHits),
+			zap.Int("batch_check_hits", cache.batchHits), zap.Int("batch_fallback_errors", cache.batchFallbackErrors), zap.Int("pull_request_cache_hits", cache.prHits),
 			zap.Bool("wall_deadline", errors.Is(context.Cause(ctx), errExternalCheckSweepDeadline)), zap.Bool("shared_backoff", r.externalTime().Before(r.retryAt)))
 	}()
 	state := externalSweepScope{now: now, upper: upper, policy: policy, client: &client, shared: shared, cache: cache, fullBudget: fullBudget}

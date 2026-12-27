@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,8 @@ import (
 	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func coreHeaders(limit, remaining int64, reset time.Time) http.Header {
@@ -222,8 +225,12 @@ func TestExternalScaleCoreBudgetMissingLowAndBackoff(t *testing.T) {
 
 func TestExternalScaleBatchPositiveAndMissingFallback(t *testing.T) {
 	logger.InitLogger("error")
-	for _, mode := range []string{"positive", "missing", "duplicate", "wrong-app", "bad-status"} {
+	for _, mode := range []string{"positive", "missing", "duplicate", "wrong-app", "bad-status", "http-500", "transport-error"} {
 		t.Run(mode, func(t *testing.T) {
+			core, observedLogs := observer.New(zap.InfoLevel)
+			oldLogger := logger.Logger
+			logger.Logger = zap.New(core)
+			t.Cleanup(func() { logger.Logger = oldLogger })
 			r, err := NewRunReconciler(nil, "github.com", "mock-only", time.Minute, time.Hour, nil)
 			require.NoError(t, err)
 			store := &externalCheckTestStore{candidates: externalCheckCandidateFixtures(2)}
@@ -243,6 +250,10 @@ func TestExternalScaleBatchPositiveAndMissingFallback(t *testing.T) {
 					require.Equal(t, "all", req.URL.Query().Get("filter"))
 					first, second := entry(41, 12, "in_progress"), entry(42, 12, "in_progress")
 					switch mode {
+					case "http-500":
+						return &http.Response{StatusCode: 500, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("mock-sensitive-error-body"))}, nil
+					case "transport-error":
+						return nil, errors.New("mock-sensitive-error-text")
 					case "missing":
 						second = ""
 					case "duplicate":
@@ -256,6 +267,8 @@ func TestExternalScaleBatchPositiveAndMissingFallback(t *testing.T) {
 						first += "," + second
 					}
 					body = `{"check_runs":[` + first + `]}`
+				case p == "/repos/owner/repo/check-runs/41":
+					body = entry(41, 12, "in_progress")
 				case p == "/repos/owner/repo/check-runs/42":
 					body = entry(42, 12, "in_progress")
 				case strings.HasSuffix(p, "/pulls"):
@@ -275,6 +288,15 @@ func TestExternalScaleBatchPositiveAndMissingFallback(t *testing.T) {
 				wantFallback = 0
 			}
 			require.Equal(t, wantFallback, calls["/repos/owner/repo/check-runs/42"])
+			wantErrors := 0
+			if mode == "http-500" || mode == "transport-error" {
+				wantErrors = 1
+			}
+			require.Equal(t, wantErrors, calls["/repos/owner/repo/check-runs/41"])
+			logs := observedLogs.FilterMessage("External check verification sweep completed").All()
+			require.Len(t, logs, 1)
+			require.EqualValues(t, wantErrors, logs[0].ContextMap()["batch_fallback_errors"])
+			require.NotContains(t, fmt.Sprint(observedLogs.All()), "mock-sensitive-error")
 			for _, v := range store.verified {
 				require.Equal(t, "current_open_head", v.PRScope)
 				require.Equal(t, "in_progress", v.Status)
