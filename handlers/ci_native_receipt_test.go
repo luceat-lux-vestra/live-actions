@@ -1,0 +1,318 @@
+package handlers
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gateixeira/live-actions/internal/database"
+	"github.com/stretchr/testify/require"
+)
+
+const nativeTestRepoID = "9223372036854775807"
+
+func nativeGUID(n int) string {
+	return fmt.Sprintf("aaaaaaaa-bbbb-cccc-dddd-%012d", n)
+}
+
+func nativeReceiptFixture(t *testing.T, canary string, expected map[string]string) *ciFixture {
+	t.Helper()
+	router, cfg := setupWebhookTest()
+	w, r, err := database.InitDB(filepath.Join(t.TempDir(), "native-ci.db"))
+	require.NoError(t, err)
+	db := database.NewDBWrapper(w, r)
+	f := &ciFixture{router: router, cfg: cfg, db: db, w: w, r: r, calls: make(chan CICompletionCandidate, 16), proofs: make(chan CICompletionOrigin, 16), at: time.Now().UTC().Truncate(time.Second)}
+	opts := CICompletionOptions{Owner: "owner", ActivatedAt: f.at.Add(-time.Minute), NativeReceiptOnly: true, CanaryRepositoryID: canary}
+	if canary == "" {
+		opts.Deliver = func(ctx context.Context, c CICompletionCandidate) error {
+			id := expected[c.RunID+"/"+c.Attempt]
+			var outcome string
+			var effect int
+			if id == "" {
+				return fmt.Errorf("unexpected fixture candidate")
+			}
+			if err := r.QueryRowContext(ctx, "SELECT outcome,native_effect_committed FROM webhook_admission_receipts WHERE delivery_id=?", id).Scan(&outcome, &effect); err != nil || outcome != "processed" || effect != 1 {
+				return fmt.Errorf("sink started before exact final receipt")
+			}
+			// Native handoff must have enough bounded time to serve the
+			// receiver's existing membership lookup, unlike legacy test adapter.
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) <= 8*time.Second || time.Until(deadline) > ciCompletionNativeBudget {
+				return fmt.Errorf("invalid native handoff budget")
+			}
+			f.calls <- c
+			return nil
+		}
+	}
+	d, err := newCICompletionDispatcher(opts, time.Now)
+	require.NoError(t, err)
+	h := newWebhookHandler(cfg, db, nil, nil)
+	h.ciCompletion = d
+	f.h = h
+	router.POST("/webhook", ValidateGitHubWebhook(cfg), h.Handle())
+	t.Cleanup(func() {
+		h.Shutdown()
+		select {
+		case <-d.done:
+		case <-time.After(time.Second):
+			t.Error("native dispatcher did not exit")
+		}
+		db.StopExternalQueries()
+		_ = w.Close()
+		_ = r.Close()
+	})
+	return f
+}
+
+func nativeHTTP(t *testing.T, f *ciFixture, e admissionFixture, code int) {
+	t.Helper()
+	ack := f.sendReceipt(t, e)
+	require.Equal(t, code, ack.Code)
+	require.Empty(t, ack.Result().Header.Get(CIReceiptHeader))
+}
+
+func nativeDelivered(t *testing.T, f *ciFixture, run, attempt string) {
+	t.Helper()
+	select {
+	case c := <-f.calls:
+		require.Equal(t, run, c.RunID)
+		require.Equal(t, attempt, c.Attempt)
+		require.Equal(t, nativeTestRepoID, c.RepositoryID)
+		require.Equal(t, "owner/fixture", c.Repository)
+	case <-time.After(time.Second):
+		t.Fatal("missing native receipt-gated candidate")
+	}
+}
+
+func TestNativeReceiptFirstAdmittedCompletionNoProviderAndExactlyOncePerAttempt(t *testing.T) {
+	f := nativeReceiptFixture(t, "", map[string]string{"9007199254740993/1": nativeGUID(1), "9007199254740993/2": nativeGUID(3)})
+	e := ciTestEvent(9007199254740993, 1, nativeGUID(1), "completed", "completed", "success", f.at)
+	nativeHTTP(t, f, e, http.StatusAccepted)
+	f.noNotify(t) // before actual terminal commit and receipt, no candidate
+	f.apply(t, e.delivery)
+	f.receipt(t, e.delivery, "processed", 1)
+	nativeDelivered(t, f, "9007199254740993", "1")
+	nativeHTTP(t, f, e, http.StatusOK) // exact processed receipt
+	f.noNotify(t)
+	dup := e
+	dup.delivery = nativeGUID(2)
+	nativeHTTP(t, f, dup, http.StatusAccepted) // fresh GUID, same authentic run/attempt
+	f.apply(t, dup.delivery)
+	f.receipt(t, dup.delivery, "processed", 0)
+	f.noNotify(t)
+	rerun := ciTestEvent(9007199254740993, 2, nativeGUID(3), "completed", "completed", "failure", f.at)
+	nativeHTTP(t, f, rerun, http.StatusAccepted)
+	f.apply(t, rerun.delivery)
+	f.receipt(t, rerun.delivery, "processed", 1)
+	nativeDelivered(t, f, "9007199254740993", "2")
+	stale := e
+	stale.delivery = nativeGUID(4)
+	nativeHTTP(t, f, stale, http.StatusAccepted)
+	f.apply(t, stale.delivery)
+	f.receipt(t, stale.delivery, "processed", 0)
+	f.noNotify(t)
+}
+
+func TestNativeReceiptSuppressionRetainsOrdinaryIntake(t *testing.T) {
+	f := nativeReceiptFixture(t, "", map[string]string{})
+	tests := []struct {
+		name string
+		e    admissionFixture
+	}{
+		{"old-completion", ciTestEvent(10, 1, nativeGUID(10), "completed", "completed", "success", f.at.Add(-6*time.Minute))},
+		{"nonterminal", ciTestEvent(11, 1, nativeGUID(11), "in_progress", "in_progress", "", f.at)},
+		{"malformed-delivery", ciTestEvent(12, 1, "not-a-canonical-guid", "completed", "completed", "success", f.at)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			nativeHTTP(t, f, tc.e, http.StatusAccepted)
+			f.apply(t, tc.e.delivery)
+			f.receipt(t, tc.e.delivery, "processed", 1)
+			f.noNotify(t)
+		})
+	}
+	// Recovery admission receives ordinary native processing, no alert even
+	// after pause is lifted before first processing.
+	f.h.SetCICompletionRecoveryMode(true)
+	e := ciTestEvent(13, 1, nativeGUID(13), "completed", "completed", "success", f.at)
+	nativeHTTP(t, f, e, http.StatusAccepted)
+	f.h.SetCICompletionRecoveryMode(false)
+	f.apply(t, e.delivery)
+	f.receipt(t, e.delivery, "processed", 1)
+	f.noNotify(t)
+	// Direct/relay path must not acquire the HMAC-only marker.
+	e = ciTestEvent(14, 1, nativeGUID(14), "completed", "completed", "success", f.at)
+	require.Equal(t, http.StatusAccepted, f.h.Ingest(context.Background(), e.eventType, e.delivery, []byte(e.payload)).Status)
+	f.apply(t, e.delivery)
+	f.receipt(t, e.delivery, "processed", 1)
+	f.noNotify(t)
+	// Header ambiguity suppresses optional marker but leaves native intake.
+	for i, header := range []string{GitHubDeliveryHeader, GitHubEventHeader} {
+		e = ciTestEvent(int64(15+i), 1, nativeGUID(15+i), "completed", "completed", "success", f.at)
+		req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(e.payload))
+		req.Header.Set(GitHubSignatureHeader, signPayload(f.cfg.Vars.WebhookSecret, []byte(e.payload)))
+		req.Header.Set(GitHubEventHeader, e.eventType)
+		req.Header.Set(GitHubDeliveryHeader, e.delivery)
+		req.Header.Add(header, req.Header.Get(header))
+		w := httptest.NewRecorder()
+		f.router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusAccepted, w.Code)
+		require.Empty(t, w.Result().Header.Get(CIReceiptHeader))
+		f.apply(t, e.delivery)
+		f.receipt(t, e.delivery, "processed", 1)
+		f.noNotify(t)
+	}
+	// Unsigned HTTP request has neither durable receipt nor candidate.
+	e = ciTestEvent(17, 1, nativeGUID(17), "completed", "completed", "success", f.at)
+	req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(e.payload))
+	req.Header.Set(GitHubEventHeader, e.eventType)
+	req.Header.Set(GitHubDeliveryHeader, e.delivery)
+	w := httptest.NewRecorder()
+	f.router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+	var count int
+	require.NoError(t, f.r.QueryRow("SELECT COUNT(*) FROM webhook_admission_receipts WHERE delivery_id=?", e.delivery).Scan(&count))
+	require.Zero(t, count)
+	f.noNotify(t)
+}
+
+func TestNativeReceiptCanaryHasNoSinkOneTargetOneReservation(t *testing.T) {
+	f := nativeReceiptFixture(t, nativeTestRepoID, nil)
+	reserved := ciObservationValue(t, "native_attest", "reserved")
+	validated := ciObservationValue(t, "native_attest", "native_receipt_validated")
+	provider := ciObservationValue(t, "attest", "attestation_proved")
+	ack := ciObservationValue(t, "native_attest", "handoff_acknowledged")
+	other := ciTestEvent(20, 1, nativeGUID(20), "completed", "completed", "success", f.at)
+	other.payload = strings.ReplaceAll(other.payload, nativeTestRepoID, "123")
+	nativeHTTP(t, f, other, http.StatusAccepted)
+	f.apply(t, other.delivery)
+	f.receipt(t, other.delivery, "processed", 1)
+	require.Equal(t, reserved, ciObservationValue(t, "native_attest", "reserved"))
+	e := ciTestEvent(21, 1, nativeGUID(21), "completed", "completed", "success", f.at)
+	nativeHTTP(t, f, e, http.StatusAccepted)
+	require.Equal(t, reserved+1, ciObservationValue(t, "native_attest", "reserved"))
+	require.Equal(t, validated, ciObservationValue(t, "native_attest", "native_receipt_validated"))
+	f.apply(t, e.delivery)
+	f.receipt(t, e.delivery, "processed", 1)
+	require.Eventually(t, func() bool {
+		v, err := readCIObservation("native_attest", "native_receipt_validated")
+		return err == nil && v == validated+1
+	}, time.Second, time.Millisecond)
+	next := ciTestEvent(22, 1, nativeGUID(22), "completed", "completed", "success", f.at)
+	nativeHTTP(t, f, next, http.StatusAccepted)
+	f.apply(t, next.delivery)
+	f.receipt(t, next.delivery, "processed", 1)
+	f.noNotify(t)
+	require.Equal(t, reserved+1, ciObservationValue(t, "native_attest", "reserved"))
+	require.Equal(t, validated+1, ciObservationValue(t, "native_attest", "native_receipt_validated"))
+	require.Equal(t, provider, ciObservationValue(t, "attest", "attestation_proved"))
+	require.Equal(t, ack, ciObservationValue(t, "native_attest", "handoff_acknowledged"))
+}
+
+func TestNativeReceiptModeRejectsMixedPolicyAndCanarySink(t *testing.T) {
+	base := CICompletionOptions{Owner: "owner", ActivatedAt: time.Now().Add(-time.Minute), NativeReceiptOnly: true, CanaryRepositoryID: nativeTestRepoID}
+	mixed := base
+	mixed.RequireProviderReceipt = true
+	_, err := newCICompletionDispatcher(mixed, time.Now)
+	require.Error(t, err)
+	mixed = base
+	mixed.ProveLiveDelivery = func(context.Context, CICompletionOrigin) bool { return true }
+	_, err = newCICompletionDispatcher(mixed, time.Now)
+	require.Error(t, err)
+	mixed = base
+	mixed.Deliver = func(context.Context, CICompletionCandidate) error { return nil }
+	_, err = newCICompletionDispatcher(mixed, time.Now)
+	require.Error(t, err)
+	mixed = base
+	mixed.CanaryRepositoryID = ""
+	_, err = newCICompletionDispatcher(mixed, time.Now)
+	require.Error(t, err, "enabled requires sink")
+}
+
+func TestNativeReceiptFailureNeverResurrectsButFreshFirstAdmissionMayNotify(t *testing.T) {
+	f := nativeReceiptFixture(t, "", map[string]string{"204/1": nativeGUID(204)})
+	nativeError := ciObservationValue(t, "native_enabled", "native_error")
+	receiptError := ciObservationValue(t, "native_enabled", "receipt_error")
+	e := ciTestEvent(201, 1, nativeGUID(201), "completed", "completed", "success", f.at)
+	nativeHTTP(t, f, e, http.StatusAccepted)
+	stored := f.pending(t, e.delivery)
+	_, err := f.w.Exec("CREATE TRIGGER fail_native BEFORE INSERT ON workflow_runs WHEN NEW.id=201 BEGIN SELECT RAISE(ABORT,'fixture'); END")
+	require.NoError(t, err)
+	require.Error(t, f.h.processOrderedEventContext(context.Background(), stored))
+	f.receipt(t, e.delivery, "pending", 0)
+	require.Equal(t, nativeError+1, ciObservationValue(t, "native_enabled", "native_error"))
+	f.noNotify(t)
+	_, err = f.w.Exec("DROP TRIGGER fail_native")
+	require.NoError(t, err)
+	require.NoError(t, f.h.processOrderedEventContext(context.Background(), stored))
+	f.receipt(t, e.delivery, "processed", 1)
+	f.noNotify(t)
+	e = ciTestEvent(202, 1, nativeGUID(202), "completed", "completed", "success", f.at)
+	nativeHTTP(t, f, e, http.StatusAccepted)
+	stored = f.pending(t, e.delivery)
+	_, err = f.w.Exec(fmt.Sprintf("CREATE TRIGGER fail_final BEFORE UPDATE OF outcome ON webhook_admission_receipts WHEN NEW.delivery_id='%s' AND NEW.outcome='processed' BEGIN SELECT RAISE(ABORT,'fixture'); END", e.delivery))
+	require.NoError(t, err)
+	require.Error(t, f.h.processOrderedEventContext(context.Background(), stored))
+	f.receipt(t, e.delivery, "pending", 1)
+	require.Equal(t, receiptError+1, ciObservationValue(t, "native_enabled", "receipt_error"))
+	f.noNotify(t)
+	_, err = f.w.Exec("DROP TRIGGER fail_final")
+	require.NoError(t, err)
+	require.NoError(t, f.h.processOrderedEventContext(context.Background(), stored))
+	f.receipt(t, e.delivery, "processed", 1)
+	f.noNotify(t)
+	// A preexisting pending receipt cannot gain authority from a later signed
+	// HTTP delivery of the same admission ID.
+	e = ciTestEvent(203, 1, nativeGUID(203), "completed", "completed", "success", f.at)
+	require.Equal(t, http.StatusAccepted, f.h.Ingest(context.Background(), e.eventType, e.delivery, []byte(e.payload)).Status)
+	nativeHTTP(t, f, e, http.StatusAccepted)
+	f.apply(t, e.delivery)
+	f.receipt(t, e.delivery, "processed", 1)
+	f.noNotify(t)
+	// Explicit normal-policy tradeoff: a failed admission left no durable
+	// receipt. A fresh, authentic first successful admission can notify once,
+	// regardless of provider redelivery status. This is not original proof.
+	e = ciTestEvent(204, 1, nativeGUID(204), "completed", "completed", "success", f.at)
+	_, err = f.w.Exec(fmt.Sprintf("CREATE TRIGGER fail_admit BEFORE INSERT ON webhook_admission_receipts WHEN NEW.delivery_id='%s' BEGIN SELECT RAISE(ABORT,'fixture'); END", e.delivery))
+	require.NoError(t, err)
+	nativeHTTP(t, f, e, http.StatusServiceUnavailable)
+	f.noNotify(t)
+	_, err = f.w.Exec("DROP TRIGGER fail_admit")
+	require.NoError(t, err)
+	nativeHTTP(t, f, e, http.StatusAccepted)
+	f.apply(t, e.delivery)
+	f.receipt(t, e.delivery, "processed", 1)
+	nativeDelivered(t, f, "204", "1")
+	nativeHTTP(t, f, e, http.StatusOK)
+	f.noNotify(t)
+}
+
+func TestNativeReceiptCanaryInconclusiveDoesNotAutomaticallyRepeat(t *testing.T) {
+	f := nativeReceiptFixture(t, nativeTestRepoID, nil)
+	reserved := ciObservationValue(t, "native_attest", "reserved")
+	failed := ciObservationValue(t, "native_attest", "admission_failed")
+	validated := ciObservationValue(t, "native_attest", "native_receipt_validated")
+	e := ciTestEvent(205, 1, nativeGUID(205), "completed", "completed", "success", f.at)
+	_, err := f.w.Exec(fmt.Sprintf("CREATE TRIGGER fail_canary BEFORE INSERT ON webhook_admission_receipts WHEN NEW.delivery_id='%s' BEGIN SELECT RAISE(ABORT,'fixture'); END", e.delivery))
+	require.NoError(t, err)
+	nativeHTTP(t, f, e, http.StatusServiceUnavailable)
+	require.Equal(t, reserved+1, ciObservationValue(t, "native_attest", "reserved"))
+	require.Equal(t, failed+1, ciObservationValue(t, "native_attest", "admission_failed"))
+	_, err = f.w.Exec("DROP TRIGGER fail_canary")
+	require.NoError(t, err)
+	nativeHTTP(t, f, e, http.StatusAccepted)
+	f.apply(t, e.delivery)
+	f.receipt(t, e.delivery, "processed", 1)
+	next := ciTestEvent(206, 1, nativeGUID(206), "completed", "completed", "success", f.at)
+	nativeHTTP(t, f, next, http.StatusAccepted)
+	f.apply(t, next.delivery)
+	f.receipt(t, next.delivery, "processed", 1)
+	f.noNotify(t)
+	require.Equal(t, reserved+1, ciObservationValue(t, "native_attest", "reserved"))
+	require.Equal(t, validated, ciObservationValue(t, "native_attest", "native_receipt_validated"))
+}

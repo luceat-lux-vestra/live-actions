@@ -342,6 +342,12 @@ func (h *WebhookHandler) Handle() gin.HandlerFunc {
 		deliveryID := c.GetHeader(GitHubDeliveryHeader)
 
 		verified, _ := c.Request.Context().Value(verifiedHTTPWebhookKey{}).(bool)
+		if verified && h.ciCompletion != nil && h.ciCompletion.options.NativeReceiptOnly {
+			// The HMAC authenticates the body, not transport headers. Ambiguous
+			// delivery/event headers suppress only the optional notification.
+			verified = len(c.Request.Header.Values(GitHubDeliveryHeader)) == 1 &&
+				len(c.Request.Header.Values(GitHubEventHeader)) == 1
+		}
 		var attempt *ciHTTPAttempt
 		if verified && eventTypeStr == "workflow_run" && h.ciCompletion != nil && h.ciCompletion.options.RequireProviderReceipt {
 			hooks := c.Request.Header.Values("X-GitHub-Hook-ID")

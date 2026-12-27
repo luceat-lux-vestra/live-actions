@@ -48,33 +48,48 @@ func LoadOptions(configFile string, now func() time.Time, canaryResult func(bool
 	if e != nil || activated.After(now()) || activated.UnixMilli() < 0 {
 		return zero, senderDenied
 	}
-	rawToken, e := privateRead(cfg.WebhookTokenFile, 1024)
-	if e != nil {
-		return zero, senderDenied
-	}
-	token := strings.TrimSuffix(string(rawToken), "\n")
-	v, e := New(cfg.Owner, cfg.WebhookURL, token, nil, now)
-	if e != nil {
-		return zero, senderDenied
-	}
-	opts := handlers.CICompletionOptions{Owner: cfg.Owner, ActivatedAt: activated, RequireProviderReceipt: true}
-	opts.ProveLiveDelivery = func(ctx context.Context, o handlers.CICompletionOrigin) bool {
-		received, re := time.Parse(time.RFC3339Nano, o.Candidate.ReceivedAt)
-		expires, ex := time.Parse(time.RFC3339Nano, o.Candidate.ValidUntil)
-		ok := re == nil && ex == nil && v.Verify(ctx, Origin{cfg.Owner, o.Candidate.Repository, o.Candidate.RepositoryID, o.HookID, o.DeliveryID, o.ReceiptNonce, received, expires})
-		if cfg.Mode == "attest" && canaryResult != nil {
-			canaryResult(ok)
+	opts := handlers.CICompletionOptions{Owner: cfg.Owner, ActivatedAt: activated}
+	switch cfg.Mode {
+	case "native-attest", "native-enabled":
+		// Explicitly a different trust policy. A provider credential or
+		// endpoint in this mode is a configuration error, never a fallback.
+		if !ownerRE.MatchString(cfg.Owner) || cfg.WebhookURL != "" || cfg.WebhookTokenFile != "" {
+			return zero, senderDenied
 		}
-		return ok
+		opts.NativeReceiptOnly = true
+	case "attest", "enabled":
+		rawToken, e := privateRead(cfg.WebhookTokenFile, 1024)
+		if e != nil {
+			return zero, senderDenied
+		}
+		token := strings.TrimSuffix(string(rawToken), "\n")
+		v, e := New(cfg.Owner, cfg.WebhookURL, token, nil, now)
+		if e != nil {
+			return zero, senderDenied
+		}
+		opts.RequireProviderReceipt = true
+		opts.ProveLiveDelivery = func(ctx context.Context, o handlers.CICompletionOrigin) bool {
+			received, re := time.Parse(time.RFC3339Nano, o.Candidate.ReceivedAt)
+			expires, ex := time.Parse(time.RFC3339Nano, o.Candidate.ValidUntil)
+			ok := re == nil && ex == nil && v.Verify(ctx, Origin{cfg.Owner, o.Candidate.Repository, o.Candidate.RepositoryID, o.HookID, o.DeliveryID, o.ReceiptNonce, received, expires})
+			if cfg.Mode == "attest" && canaryResult != nil {
+				canaryResult(ok)
+			}
+			return ok
+		}
+	default:
+		return zero, senderDenied
 	}
 	switch cfg.Mode {
-	case "attest":
+	case "attest", "native-attest":
 		if _, ok := numeric(cfg.CanaryRepositoryID); !ok || cfg.SigningKeyFile != "" || cfg.SocketPath != "" || cfg.Audience != "" {
 			return zero, senderDenied
 		}
 		opts.CanaryRepositoryID = cfg.CanaryRepositoryID
-		opts.Deliver = func(context.Context, handlers.CICompletionCandidate) error { return nil }
-	case "enabled":
+		if !opts.NativeReceiptOnly {
+			opts.Deliver = func(context.Context, handlers.CICompletionCandidate) error { return nil }
+		}
+	case "enabled", "native-enabled":
 		if cfg.CanaryRepositoryID != "" || !privateSocketPath(cfg.SocketPath) {
 			return zero, senderDenied
 		}
