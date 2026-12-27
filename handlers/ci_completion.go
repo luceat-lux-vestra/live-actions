@@ -29,15 +29,17 @@ const (
 	ciCompletionQueueCap      = 64
 	ciCompletionDedupCap      = 1024
 	ciCompletionAdapterBudget = 2 * time.Second
+	ciCompletionNativeBudget  = 20 * time.Second
 	ciCompletionTimeLayout    = "2006-01-02T15:04:05.000Z"
 )
 
 var (
-	ciOwnerRE = regexp.MustCompile("^[A-Za-z0-9-]{1,39}$")
-	ciRepoRE  = regexp.MustCompile("^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$")
-	ciSHA     = regexp.MustCompile("^[a-f0-9]{40}$")
-	ciDigits  = regexp.MustCompile("^[1-9][0-9]{0,18}$")
-	ciClock   = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$`)
+	ciOwnerRE      = regexp.MustCompile("^[A-Za-z0-9-]{1,39}$")
+	ciRepoRE       = regexp.MustCompile("^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$")
+	ciSHA          = regexp.MustCompile("^[a-f0-9]{40}$")
+	ciDigits       = regexp.MustCompile("^[1-9][0-9]{0,18}$")
+	ciDeliveryGUID = regexp.MustCompile("^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$")
+	ciClock        = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$`)
 )
 
 // CICompletionCandidate is the narrow private event contract; it contains no
@@ -94,17 +96,18 @@ type CICompletionOrigin struct {
 }
 
 // CICompletionOptions remains off unless the server loads explicit private
-// configuration or a trusted caller constructs the optional source. Both the
-// independent live-delivery attestation and delivery sink are required. A
-// timeout, false/uncertain provenance or sink error drops the best-effort alert;
-// neither can alter a native event or its durable receipt. Adapters must obey
-// context cancellation; the single worker and finite buffers bound work even
-// if an adapter misbehaves. Attest mode uses a no-send sink; enabled mode may
-// hand off an independently proven candidate to a private receiver.
+// configuration or a trusted caller constructs the optional source. Native
+// receipt mode explicitly trusts fresh, first-admitted HMAC-authenticated
+// completions with a committed native terminal mutation and final durable
+// receipt; it does not assert original (non-redelivered) provider delivery.
+// Provider-attested mode is a separate explicit stronger provenance policy.
+// A failed/uncertain adapter never changes native intake or its receipt.
+// Native canary has no sink at all; normal modes use a bounded private sink.
 type CICompletionOptions struct {
 	Owner                  string
 	ActivatedAt            time.Time
 	RequireProviderReceipt bool
+	NativeReceiptOnly      bool
 	// CanaryRepositoryID confines a one-admission no-send attestation run.
 	// Empty means normal dynamic portfolio selection at the receiver.
 	CanaryRepositoryID string
@@ -285,6 +288,8 @@ const (
 	ciObsReserved            = "reserved"
 	ciObsPendingCapacity     = "pending_capacity"
 	ciObsDuplicate           = "duplicate"
+	ciObsMalformedDelivery   = "malformed_delivery"
+	ciObsAmbiguousHeaders    = "ambiguous_headers"
 	ciObsAdmissionFailed     = "admission_failed"
 	ciObsNotNew              = "not_new_admission"
 	ciObsProvisionalRace     = "provisional_race"
@@ -300,6 +305,7 @@ const (
 	ciObsDeliveryError       = "handoff_error"
 	ciObsAdapterPanic        = "adapter_panic"
 	ciObsAttestationProved   = "attestation_proved"
+	ciObsNativeValidated     = "native_receipt_validated"
 	ciObsHandoffAcknowledged = "handoff_acknowledged"
 )
 
@@ -331,9 +337,13 @@ type ciCompletionDispatcher struct {
 }
 
 func newCICompletionDispatcher(opts CICompletionOptions, now func() time.Time) (*ciCompletionDispatcher, error) {
+	nativeCanary := opts.NativeReceiptOnly && opts.CanaryRepositoryID != ""
 	if now == nil || !ciOwnerRE.MatchString(opts.Owner) || opts.ActivatedAt.IsZero() || opts.ActivatedAt.UnixMilli() < 0 ||
-		opts.ActivatedAt.After(now()) || opts.ProveLiveDelivery == nil || opts.Deliver == nil ||
-		(opts.CanaryRepositoryID != "" && (!opts.RequireProviderReceipt || !ciDigits.MatchString(opts.CanaryRepositoryID))) {
+		opts.ActivatedAt.After(now()) ||
+		(opts.NativeReceiptOnly && (opts.RequireProviderReceipt || opts.ProveLiveDelivery != nil)) ||
+		(!opts.NativeReceiptOnly && opts.ProveLiveDelivery == nil) ||
+		(nativeCanary && opts.Deliver != nil) || (!nativeCanary && opts.Deliver == nil) ||
+		(opts.CanaryRepositoryID != "" && ((!opts.RequireProviderReceipt && !opts.NativeReceiptOnly) || !ciDigits.MatchString(opts.CanaryRepositoryID))) {
 		return nil, errors.New("incomplete CI completion source options")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -347,6 +357,9 @@ func (d *ciCompletionDispatcher) observe(outcome string) {
 	mode := "enabled"
 	if d.options.CanaryRepositoryID != "" {
 		mode = "attest"
+	}
+	if d.options.NativeReceiptOnly {
+		mode = "native_" + mode
 	}
 	metrics.GetRegistry().CICompletionObservationsTotal.WithLabelValues(mode, outcome).Inc()
 }
@@ -394,8 +407,9 @@ func (d *ciCompletionDispatcher) stop() {
 }
 
 type ciIngressGeneration struct {
-	epoch   uint64
-	allowed bool
+	epoch                  uint64
+	allowed                bool
+	ambiguousNativeHeaders bool
 }
 
 func (d *ciCompletionDispatcher) ingressGeneration() ciIngressGeneration {
@@ -418,7 +432,8 @@ func (d *ciCompletionDispatcher) prepare(event *models.OrderedEvent, generation 
 	if d.options.RequireProviderReceipt && request == nil {
 		return nil
 	}
-	if !generation.allowed || event.EventType != "workflow_run" || event.Sequence.DeliveryID == "" {
+	if !generation.allowed || event.EventType != "workflow_run" || event.Sequence.DeliveryID == "" ||
+		(d.options.NativeReceiptOnly && request != nil) {
 		return nil
 	}
 	now := d.now()
@@ -441,6 +456,18 @@ func (d *ciCompletionDispatcher) prepare(event *models.OrderedEvent, generation 
 	id := event.Sequence.DeliveryID
 	if d.options.CanaryRepositoryID != "" && (d.canaryConsumed || c.RepositoryID != d.options.CanaryRepositoryID) {
 		return nil
+	}
+	if d.options.NativeReceiptOnly {
+		// Count only a fresh, strictly projected eligible completion, before
+		// any optional reservation. Header values are never observed or logged.
+		if generation.ambiguousNativeHeaders {
+			d.observe(ciObsAmbiguousHeaders)
+			return nil
+		}
+		if !ciDeliveryGUID.MatchString(id) {
+			d.observe(ciObsMalformedDelivery)
+			return nil
+		}
 	}
 	if len(d.pending) >= ciCompletionPendingCap {
 		d.observe(ciObsPendingCapacity)
@@ -605,6 +632,28 @@ func (d *ciCompletionDispatcher) dispatch(a *ciAdmission) {
 	}()
 	if !d.stillEligible(a) {
 		d.recordTerminal(a, ciObsInvalidated)
+		return
+	}
+	if d.options.NativeReceiptOnly {
+		// This branch is reachable only after AdmissionNew, the first exact
+		// process-local marker, tracked terminal commit and MarkEventProcessed.
+		// An authentic fresh redelivery never previously admitted is not
+		// distinguishable from an original delivery; dedupe protects the run.
+		if d.options.CanaryRepositoryID != "" {
+			d.recordTerminal(a, ciObsNativeValidated)
+			return
+		}
+		deadline := time.Now().Add(ciCompletionNativeBudget)
+		if a.expiry.Before(deadline) {
+			deadline = a.expiry
+		}
+		ctx, cancel := context.WithDeadline(d.ctx, deadline)
+		defer cancel()
+		if ctx.Err() != nil || !d.stillEligible(a) {
+			d.recordTerminal(a, ciObsInvalidated)
+			return
+		}
+		d.deliver(ctx, a)
 		return
 	}
 	if d.options.RequireProviderReceipt {
