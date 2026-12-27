@@ -139,29 +139,35 @@ func TestNativeReceiptFirstAdmittedCompletionNoProviderAndExactlyOncePerAttempt(
 
 func TestNativeReceiptSuppressionRetainsOrdinaryIntake(t *testing.T) {
 	f := nativeReceiptFixture(t, "", map[string]string{})
-	malformed := ciObservationValue(t, "native_enabled", "malformed_delivery")
-	ambiguous := ciObservationValue(t, "native_enabled", "ambiguous_headers")
-	reserved := ciObservationValue(t, "native_enabled", "reserved")
 	tests := []struct {
-		name string
-		e    admissionFixture
+		name           string
+		e              admissionFixture
+		malformedDelta float64
 	}{
-		{"old-completion", ciTestEvent(10, 1, nativeGUID(10), "completed", "completed", "success", f.at.Add(-6*time.Minute))},
-		{"nonterminal", ciTestEvent(11, 1, nativeGUID(11), "in_progress", "in_progress", "", f.at)},
-		{"malformed-delivery", ciTestEvent(12, 1, "not-a-canonical-guid", "completed", "completed", "success", f.at)},
-		{"old-malformed-not-observed", ciTestEvent(18, 1, "old-malformed", "completed", "completed", "success", f.at.Add(-6*time.Minute))},
+		{"old-completion", ciTestEvent(10, 1, nativeGUID(10), "completed", "completed", "success", f.at.Add(-6*time.Minute)), 0},
+		{"nonterminal", ciTestEvent(11, 1, nativeGUID(11), "in_progress", "in_progress", "", f.at), 0},
+		{"malformed-delivery", ciTestEvent(12, 1, "not-a-canonical-guid", "completed", "completed", "success", f.at), 1},
+		{"old-malformed-not-observed", ciTestEvent(18, 1, "old-malformed", "completed", "completed", "success", f.at.Add(-6*time.Minute)), 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			malformed := ciObservationValue(t, "native_enabled", "malformed_delivery")
+			ambiguous := ciObservationValue(t, "native_enabled", "ambiguous_headers")
+			reserved := ciObservationValue(t, "native_enabled", "reserved")
 			nativeHTTP(t, f, tc.e, http.StatusAccepted)
 			f.apply(t, tc.e.delivery)
 			f.receipt(t, tc.e.delivery, "processed", 1)
 			f.noNotify(t)
+			require.Equal(t, malformed+tc.malformedDelta, ciObservationValue(t, "native_enabled", "malformed_delivery"))
+			require.Equal(t, ambiguous, ciObservationValue(t, "native_enabled", "ambiguous_headers"))
+			require.Equal(t, reserved, ciObservationValue(t, "native_enabled", "reserved"))
 		})
 	}
-	require.Equal(t, malformed+1, ciObservationValue(t, "native_enabled", "malformed_delivery"))
-	require.Equal(t, ambiguous, ciObservationValue(t, "native_enabled", "ambiguous_headers"))
-	require.Equal(t, reserved, ciObservationValue(t, "native_enabled", "reserved"))
+	// The parent also runs when a developer selects only one subtest.
+	// Establish a fresh baseline, independent of which subtests executed.
+	malformed := ciObservationValue(t, "native_enabled", "malformed_delivery")
+	ambiguous := ciObservationValue(t, "native_enabled", "ambiguous_headers")
+	reserved := ciObservationValue(t, "native_enabled", "reserved")
 	// Recovery admission receives ordinary native processing, no alert even
 	// after pause is lifted before first processing.
 	f.h.SetCICompletionRecoveryMode(true)
@@ -179,11 +185,13 @@ func TestNativeReceiptSuppressionRetainsOrdinaryIntake(t *testing.T) {
 	f.noNotify(t)
 	// Header ambiguity suppresses optional marker but leaves native intake.
 	for i, header := range []string{GitHubDeliveryHeader, GitHubEventHeader} {
+		before := ciObservationValue(t, "native_enabled", "ambiguous_headers")
 		e = ciTestEvent(int64(15+i), 1, nativeGUID(15+i), "completed", "completed", "success", f.at)
 		nativeHTTPWithDuplicateHeader(t, f, e, header)
 		f.apply(t, e.delivery)
 		f.receipt(t, e.delivery, "processed", 1)
 		f.noNotify(t)
+		require.Equal(t, before+1, ciObservationValue(t, "native_enabled", "ambiguous_headers"))
 	}
 	nonterminal := ciTestEvent(19, 1, nativeGUID(19), "in_progress", "in_progress", "", f.at)
 	nativeHTTPWithDuplicateHeader(t, f, nonterminal, GitHubEventHeader)
@@ -191,7 +199,7 @@ func TestNativeReceiptSuppressionRetainsOrdinaryIntake(t *testing.T) {
 	f.receipt(t, nonterminal.delivery, "processed", 1)
 	f.noNotify(t)
 	require.Equal(t, ambiguous+2, ciObservationValue(t, "native_enabled", "ambiguous_headers"))
-	require.Equal(t, malformed+1, ciObservationValue(t, "native_enabled", "malformed_delivery"))
+	require.Equal(t, malformed, ciObservationValue(t, "native_enabled", "malformed_delivery"))
 	require.Equal(t, reserved, ciObservationValue(t, "native_enabled", "reserved"))
 	// Unsigned HTTP request has neither durable receipt nor candidate.
 	e = ciTestEvent(17, 1, nativeGUID(17), "completed", "completed", "success", f.at)
@@ -206,7 +214,7 @@ func TestNativeReceiptSuppressionRetainsOrdinaryIntake(t *testing.T) {
 	require.Zero(t, count)
 	f.noNotify(t)
 	require.Equal(t, ambiguous+2, ciObservationValue(t, "native_enabled", "ambiguous_headers"))
-	require.Equal(t, malformed+1, ciObservationValue(t, "native_enabled", "malformed_delivery"))
+	require.Equal(t, malformed, ciObservationValue(t, "native_enabled", "malformed_delivery"))
 }
 
 func TestNativeReceiptCanaryHasNoSinkOneTargetOneReservation(t *testing.T) {
