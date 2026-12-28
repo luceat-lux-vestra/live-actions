@@ -453,47 +453,67 @@ func (r *RunReconciler) processExternalCheckCandidate(ctx context.Context, c dat
 		return false, true
 	}
 	if wallExhausted {
-		// Wall expiry is not proof that the transport cap was reached.
-		// A partial lane still receives its exact wide opportunity; a full
-		// time-limited attempt advances with a short cooldown, not a
-		// synthesized conclusion or definitive quota exhaustion.
-		if startRemaining < fullBudget {
-			advance := e.deferFullBudget(c, priority)
-			logger.Logger.Warn("External verification deferred by wall deadline", zap.Int64("check_run_id", c.State.Observation.Event.CheckRun.ID))
-			return advance, true
-		}
-		e.rememberFailure(c.Revision, r.externalTime().Add(min(r.interval, time.Minute)))
-		logger.Logger.Warn("External verification full-width wall deadline", zap.Int64("check_run_id", c.State.Observation.Event.CheckRun.ID))
-		return true, true
+		return r.handleExternalWallDeadline(e, c, startRemaining, fullBudget, priority)
 	}
 	if errors.Is(err, errExternalCheckRateReserve) {
 		return false, true
 	}
 	if errors.Is(err, errExternalCheckBudget) {
-		if startRemaining < fullBudget {
-			// The identity did not get the entire transport budget. Do not
-			// classify or globally cool it; the owning lane has a reserved
-			// full-width turn with exact revision revalidation.
-			if e.deferFullBudget(c, priority) {
-				logger.Logger.Warn("External verification deferred to a full transport slice", zap.Int64("check_run_id", c.State.Observation.Event.CheckRun.ID))
-				return true, false
-			}
-			return false, false
-		}
-		e.rememberFailure(c.Revision, r.externalTime().Add(max(r.interval, time.Minute)))
-		logger.Logger.Warn("External verification deferred by request budget", zap.Int64("check_run_id", c.State.Observation.Event.CheckRun.ID))
-		return true, false
+		return r.handleExternalTransportBudget(e, c, startRemaining, fullBudget, priority)
 	}
 	if err != nil {
-		e.rememberFailure(c.Revision, r.externalTime().Add(time.Hour))
-		kind, stage, status := externalCheckFailureKind(err)
-		fields := []zap.Field{zap.Int64("repository_id", c.State.Observation.Event.Repository.ID), zap.Int64("check_run_id", c.State.Observation.Event.CheckRun.ID), zap.String("reason", kind), zap.String("stage", stage)}
-		if status != 0 {
-			fields = append(fields, zap.Int("http_status", status))
-		}
-		logger.Logger.Warn("External check verification unavailable", fields...)
+		r.recordExternalVerificationFailure(e, c, err)
 		return true, false
 	}
+	r.storeExternalVerification(ctx, e, c, verified, cache)
+	return true, false
+}
+
+// A wall deadline and a transport budget exhaustion have different scheduling
+// consequences; keep their lane advancement and cooldown policy separate.
+func (r *RunReconciler) handleExternalWallDeadline(e *externalCheckReconciler, c database.ExternalCheckVerificationCandidate, startRemaining, fullBudget int, priority bool) (advance, stop bool) {
+	// Wall expiry is not proof that the transport cap was reached.
+	// A partial lane still receives its exact wide opportunity; a full
+	// time-limited attempt advances with a short cooldown, not a
+	// synthesized conclusion or definitive quota exhaustion.
+	if startRemaining < fullBudget {
+		advance := e.deferFullBudget(c, priority)
+		logger.Logger.Warn("External verification deferred by wall deadline", zap.Int64("check_run_id", c.State.Observation.Event.CheckRun.ID))
+		return advance, true
+	}
+	e.rememberFailure(c.Revision, r.externalTime().Add(min(r.interval, time.Minute)))
+	logger.Logger.Warn("External verification full-width wall deadline", zap.Int64("check_run_id", c.State.Observation.Event.CheckRun.ID))
+	return true, true
+}
+
+func (r *RunReconciler) handleExternalTransportBudget(e *externalCheckReconciler, c database.ExternalCheckVerificationCandidate, startRemaining, fullBudget int, priority bool) (advance, stop bool) {
+	if startRemaining < fullBudget {
+		// The identity did not get the entire transport budget. Do not
+		// classify or globally cool it; the owning lane has a reserved
+		// full-width turn with exact revision revalidation.
+		if e.deferFullBudget(c, priority) {
+			logger.Logger.Warn("External verification deferred to a full transport slice", zap.Int64("check_run_id", c.State.Observation.Event.CheckRun.ID))
+			return true, false
+		}
+		return false, false
+	}
+	e.rememberFailure(c.Revision, r.externalTime().Add(max(r.interval, time.Minute)))
+	logger.Logger.Warn("External verification deferred by request budget", zap.Int64("check_run_id", c.State.Observation.Event.CheckRun.ID))
+	return true, false
+}
+
+func (r *RunReconciler) recordExternalVerificationFailure(e *externalCheckReconciler, c database.ExternalCheckVerificationCandidate, err error) {
+	e.rememberFailure(c.Revision, r.externalTime().Add(time.Hour))
+	kind, stage, status := externalCheckFailureKind(err)
+	fields := []zap.Field{zap.Int64("repository_id", c.State.Observation.Event.Repository.ID), zap.Int64("check_run_id", c.State.Observation.Event.CheckRun.ID), zap.String("reason", kind), zap.String("stage", stage)}
+	if status != 0 {
+		fields = append(fields, zap.Int("http_status", status))
+	}
+	logger.Logger.Warn("External check verification unavailable", fields...)
+}
+
+// Persist only the verified snapshot; view refresh is conditional on a write.
+func (r *RunReconciler) storeExternalVerification(ctx context.Context, e *externalCheckReconciler, c database.ExternalCheckVerificationCandidate, verified models.ExternalCheckVerification, cache *externalSweepCache) {
 	if verified.PRScope == "unknown" {
 		e.rememberFailure(c.Revision, r.externalTime().Add(time.Hour))
 	}
@@ -506,7 +526,6 @@ func (r *RunReconciler) processExternalCheckCandidate(ctx context.Context, c dat
 			e.refreshView()
 		}
 	}
-	return true, false
 }
 
 // groupExternalPriorityCandidates keeps selection round-robin by repository at the database boundary; dispatch

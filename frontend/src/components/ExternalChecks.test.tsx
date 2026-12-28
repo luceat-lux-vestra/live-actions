@@ -80,7 +80,7 @@ describe('ExternalChecks', () => {
     const value = '😀'.repeat(128)
     const status = screen.getByLabelText('Native status')
     expect(status).toHaveAttribute('maxLength', '256')
-    const overLimit = '界'.repeat(64) + 'X' + '尾'.repeat(64)
+    const overLimit = `${'界'.repeat(64)}X${'尾'.repeat(64)}`
     fireEvent.change(status, { target: { value: overLimit } })
     expect(status).toHaveValue(overLimit)
     expect(status).toHaveAttribute('aria-invalid', 'true')
@@ -100,7 +100,7 @@ describe('ExternalChecks', () => {
     fireEvent.change(state, { target: { value } })
     expect(state).toHaveValue(value)
     const context = screen.getByLabelText('Context')
-    const longContext = '界'.repeat(256) + 'X' + '尾'.repeat(256)
+    const longContext = `${'界'.repeat(256)}X${'尾'.repeat(256)}`
     fireEvent.change(context, { target: { value: longContext } })
     expect(context).toHaveValue(longContext)
     expect(screen.getByRole('button', { name: 'Apply filters' })).toBeDisabled()
@@ -291,6 +291,43 @@ describe('ExternalChecks', () => {
     expect(screen.queryByRole('link', { name: 'Quality Gate' })).not.toBeInTheDocument()
   })
 
+  it.each(['/relative-check', 'https://user@example.com/check', 'https://:example@example.com/check'])(
+    'rejects unsafe check details URL %s and uses the permitted fallback',
+    async (detailsURL) => {
+      getCheckRunStates.mockResolvedValue({ checks: [{ ...state, observation: { ...state.observation, event: {
+        ...state.observation.event,
+        check_run: { ...state.observation.event.check_run, details_url: detailsURL, html_url: 'https://example.com/check' },
+      } } }], next_before_id: 0 })
+      render(<ExternalChecks ready refreshSignal={0} connected />)
+      const link = await screen.findByRole('link', { name: 'Quality Gate' })
+      expect(link).toHaveAttribute('href', 'https://example.com/check')
+      expect(link).toHaveAttribute('target', '_blank')
+      expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+    },
+  )
+
+  it('hides stale current API preview evidence on summary failure but retains observations', async () => {
+    getExternalCheckSummary.mockResolvedValueOnce({
+      running: 0, pending: 0, stale: 1, unknown: 0, completed: 120,
+      active: [{ repository_id: 12, check_run_id: 91, repository: 'owner/repo', name: 'Retained review',
+        provider: 'Custom App', native_status: 'queued', category: 'stale', current_category: 'api_completed',
+        current_verified_at: '2026-12-11T12:30:00Z', started_at: null,
+        observed_at: '2026-12-11T12:01:00Z', last_received_at: '2026-12-11T12:01:00Z', observation_id: 1, observation_revision: 2 }],
+    })
+    const { rerender } = render(<ExternalChecks ready refreshSignal={0} connected />)
+    const preview = await screen.findByRole('region', { name: 'Nonterminal check preview' })
+    expect(within(preview).getByText('api completed')).toBeInTheDocument()
+    expect(within(preview).getByText(new Date('2026-12-11T12:30:00Z').toLocaleString())).toBeInTheDocument()
+    getExternalCheckSummary.mockRejectedValueOnce(new Error('summary unavailable'))
+    rerender(<ExternalChecks ready refreshSignal={1} connected />)
+    await screen.findByText(/Could not refresh the API-reconciled counts/)
+    expect(within(preview).getByText('Retained review')).toBeInTheDocument()
+    expect(within(preview).getByText('stale')).toBeInTheDocument()
+    expect(within(preview).getByText('queued')).toBeInTheDocument()
+    expect(within(preview).queryByText('api completed')).not.toBeInTheDocument()
+    expect(within(preview).queryByText(new Date('2026-12-11T12:30:00Z').toLocaleString())).not.toBeInTheDocument()
+  })
+
   it('shows legacy statuses without identifying the sender as an app', async () => {
     render(<ExternalChecks ready refreshSignal={0} connected />)
     await screen.findByText('Quality Gate')
@@ -344,13 +381,26 @@ describe('ExternalChecks', () => {
     render(<ExternalChecks ready refreshSignal={0} connected />)
     await screen.findByText('Quality Gate')
     await screen.findByRole('option', { name: 'Arbitrary App (88)' })
-    getCheckRunStates.mockReturnValueOnce(new Promise(() => {}))
+    let resolvePrevious!: (value: unknown) => void
+    const pending = new Promise(resolve => { resolvePrevious = resolve })
+    getCheckRunStates.mockReturnValueOnce(pending)
     fireEvent.change(screen.getByLabelText('Provider'), { target: { value: '88' } })
     await waitFor(() => expect(getCheckRunStates).toHaveBeenCalledTimes(2))
     const signal = getCheckRunStates.mock.calls[1][1] as AbortSignal
     fireEvent.change(screen.getByLabelText('Provider'), { target: { value: '0' } })
     await waitFor(() => expect(getCheckRunStates).toHaveBeenCalledTimes(3))
     expect(signal.aborted).toBe(true)
+    await act(async () => {
+      resolvePrevious({
+        checks: [{ ...state, observation: { ...state.observation, event: {
+          ...state.observation.event, check_run: { ...state.observation.event.check_run, name: 'Cancelled result' },
+        } } }],
+        next_before_id: 0,
+      })
+      await pending
+    })
+    expect(screen.queryByText('Cancelled result')).not.toBeInTheDocument()
+    expect(screen.getByText('Quality Gate')).toBeInTheDocument()
   })
 
   it.each(['checks', 'statuses'] as const)('keeps %s data available during option discovery failures and recovery', async (source) => {

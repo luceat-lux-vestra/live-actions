@@ -47,19 +47,7 @@ func testExternalScaleBurst(t *testing.T, layout string) {
 	// Exercise both evenly interleaved and genuinely repository-major
 	// uneven insertion order. The latter places ten identities in the
 	// first repository and one in the last, not implicit round robin.
-	repoOf := func(id int64) int64 {
-		if layout == "interleaved" {
-			return 100 + ((id - 1) % 12)
-		}
-		for repo, count := range []int64{10, 6, 4, 4, 3, 3, 3, 2, 2, 2, 2, 1} {
-			if id <= count {
-				return 100 + int64(repo)
-			}
-			id -= count
-		}
-		t.Fatalf("out of fixture identity range")
-		return 0
-	}
+	repoOf := func(id int64) int64 { return externalScaleBurstRepo(t, layout, id) }
 	for id := int64(1); id <= 42; id++ {
 		evt := externalCheckStateFixture().Observation.Event
 		evt.Repository.ID = repoOf(id)
@@ -91,49 +79,7 @@ func testExternalScaleBurst(t *testing.T, layout string) {
 	uniqueChecks := map[int64]bool{}
 	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
 		dispatched++
-		require.Equal(t, "GET", req.Method)
-		require.Equal(t, "api.github.com", req.URL.Host)
-		parts := strings.Split(strings.TrimPrefix(req.URL.Path, "/"), "/")
-		require.GreaterOrEqual(t, len(parts), 3)
-		repoID, err := strconv.ParseInt(strings.TrimPrefix(parts[2], "repo"), 10, 64)
-		require.NoError(t, err)
-		var body string
-		switch {
-		case len(parts) == 3:
-			repos[repoID]++
-			body = fmt.Sprintf(`{"id":%d,"full_name":"owner/repo%d"}`, repoID, repoID)
-		case len(parts) == 5 && parts[3] == "check-runs":
-			id, err := strconv.ParseInt(parts[4], 10, 64)
-			require.NoError(t, err)
-			require.Equal(t, repoID, repoOf(id))
-			uniqueChecks[id] = true
-			base := fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo%d/check-runs/%d","id":%d,"app":{"id":%d},"head_sha":"%040x"`, repoID, id, id, 1000+id%5, id)
-			if id%7 == 0 {
-				body = base + fmt.Sprintf(`,"status":"completed","conclusion":"success","completed_at":%q}`, old.Add(time.Minute).Format(time.RFC3339Nano))
-			} else {
-				body = base + `,"status":"in_progress"}`
-			}
-		case len(parts) == 6 && parts[3] == "commits" && parts[5] == "pulls":
-			id, err := strconv.ParseInt(parts[4], 16, 64)
-			require.NoError(t, err)
-			require.Equal(t, repoOf(id), repoID)
-			if id%3 == 0 {
-				body = "[]"
-			} else {
-				body = fmt.Sprintf(`[{"number":%d,"state":"open","base":{"repo":{"id":%d}},"head":{"sha":"%040x"}}]`, id, repoID, id)
-			}
-		case len(parts) == 4 && parts[3] == "pulls":
-			var entries []string
-			for id := int64(1); id <= 42; id++ {
-				if repoOf(id) == repoID && id%3 != 0 && id%7 != 0 {
-					entries = append(entries, fmt.Sprintf(`{"number":%d,"state":"open","base":{"repo":{"id":%d}},"head":{"sha":"%040x"}}`, id, repoID, id))
-				}
-			}
-			body = "[" + strings.Join(entries, ",") + "]"
-		default:
-			t.Fatalf("unexpected request %s", req.URL.Path)
-		}
-		return &http.Response{StatusCode: 200, Header: coreHeaders(5000, 4500-int64(dispatched), reset), Body: io.NopCloser(strings.NewReader(body))}, nil
+		return externalScaleBurstResponse(t, req, repoOf, repos, uniqueChecks, old, reset, dispatched)
 	})
 	total := 0
 	bestFresh, bestCurrentFresh := 0, 0
@@ -154,28 +100,8 @@ func testExternalScaleBurst(t *testing.T, layout string) {
 		if sweep == 1 {
 			require.GreaterOrEqual(t, len(repos), 4, "priority spreads across repositories before repeats")
 		}
-		total = 0
-		fresh, currentFresh := 0, 0
-		for id := int64(1); id <= 42; id++ {
-			v, err := db.GetExternalCheckVerification(ctx, repoOf(id), id)
-			if err != nil {
-				continue
-			}
-			total++
-			if v.VerifiedAt.After(logical.Add(-30 * time.Minute)) {
-				fresh++
-				if v.PRScope == "current_open_head" {
-					currentFresh++
-				}
-			}
-			if id%7 == 0 {
-				require.Equal(t, "completed", v.Status)
-			} else if id%3 == 0 {
-				require.Equal(t, "unassociated", v.PRScope)
-			} else {
-				require.Equal(t, "current_open_head", v.PRScope)
-			}
-		}
+		var fresh, currentFresh int
+		total, fresh, currentFresh = inspectExternalScaleBurst(t, ctx, db, repoOf, logical)
 		if total == 42 && firstCompleteSweep == 0 {
 			firstCompleteSweep = sweep
 		}
@@ -194,6 +120,98 @@ func testExternalScaleBurst(t *testing.T, layout string) {
 	require.Less(t, dispatched, 42*5)
 	require.Equal(t, dispatched-sweepsWithDispatch, paces, "deterministic clock paces every dispatch after the first in each expanded sweep")
 	t.Logf("42 distinct HEAD, 12 repositories; total dispatches=%d paced=%d", dispatched, paces)
+}
+
+func externalScaleBurstRepo(t *testing.T, layout string, id int64) int64 {
+	t.Helper()
+	if layout == "interleaved" {
+		return 100 + ((id - 1) % 12)
+	}
+	for repo, count := range []int64{10, 6, 4, 4, 3, 3, 3, 2, 2, 2, 2, 1} {
+		if id <= count {
+			return 100 + int64(repo)
+		}
+		id -= count
+	}
+	t.Fatalf("out of fixture identity range")
+	return 0
+}
+
+func externalScaleBurstResponse(t *testing.T, req *http.Request, repoOf func(int64) int64, repos map[int64]int, uniqueChecks map[int64]bool, old, reset time.Time, dispatched int) (*http.Response, error) {
+	t.Helper()
+	require.Equal(t, "GET", req.Method)
+	require.Equal(t, "api.github.com", req.URL.Host)
+	parts := strings.Split(strings.TrimPrefix(req.URL.Path, "/"), "/")
+	require.GreaterOrEqual(t, len(parts), 3)
+	repoID, err := strconv.ParseInt(strings.TrimPrefix(parts[2], "repo"), 10, 64)
+	require.NoError(t, err)
+	var body string
+	switch {
+	case len(parts) == 3:
+		repos[repoID]++
+		body = fmt.Sprintf(`{"id":%d,"full_name":"owner/repo%d"}`, repoID, repoID)
+	case len(parts) == 5 && parts[3] == "check-runs":
+		id, err := strconv.ParseInt(parts[4], 10, 64)
+		require.NoError(t, err)
+		require.Equal(t, repoID, repoOf(id))
+		uniqueChecks[id] = true
+		base := fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo%d/check-runs/%d","id":%d,"app":{"id":%d},"head_sha":"%040x"`, repoID, id, id, 1000+id%5, id)
+		if id%7 == 0 {
+			body = base + fmt.Sprintf(`,"status":"completed","conclusion":"success","completed_at":%q}`, old.Add(time.Minute).Format(time.RFC3339Nano))
+		} else {
+			body = base + `,"status":"in_progress"}`
+		}
+	case len(parts) == 6 && parts[3] == "commits" && parts[5] == "pulls":
+		id, err := strconv.ParseInt(parts[4], 16, 64)
+		require.NoError(t, err)
+		require.Equal(t, repoOf(id), repoID)
+		if id%3 == 0 {
+			body = "[]"
+		} else {
+			body = fmt.Sprintf(`[{"number":%d,"state":"open","base":{"repo":{"id":%d}},"head":{"sha":"%040x"}}]`, id, repoID, id)
+		}
+	case len(parts) == 4 && parts[3] == "pulls":
+		body = externalScaleBurstOpenEntries(repoID, repoOf)
+	default:
+		t.Fatalf("unexpected request %s", req.URL.Path)
+	}
+	return &http.Response{StatusCode: 200, Header: coreHeaders(5000, 4500-int64(dispatched), reset), Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func externalScaleBurstOpenEntries(repoID int64, repoOf func(int64) int64) string {
+	var entries []string
+	for id := int64(1); id <= 42; id++ {
+		if repoOf(id) == repoID && id%3 != 0 && id%7 != 0 {
+			entries = append(entries, fmt.Sprintf(`{"number":%d,"state":"open","base":{"repo":{"id":%d}},"head":{"sha":"%040x"}}`, id, repoID, id))
+		}
+	}
+	return "[" + strings.Join(entries, ",") + "]"
+}
+
+func inspectExternalScaleBurst(t *testing.T, ctx context.Context, db database.DatabaseInterface, repoOf func(int64) int64, logical time.Time) (int, int, int) {
+	t.Helper()
+	total, fresh, currentFresh := 0, 0, 0
+	for id := int64(1); id <= 42; id++ {
+		v, err := db.GetExternalCheckVerification(ctx, repoOf(id), id)
+		if err != nil {
+			continue
+		}
+		total++
+		if v.VerifiedAt.After(logical.Add(-30 * time.Minute)) {
+			fresh++
+			if v.PRScope == "current_open_head" {
+				currentFresh++
+			}
+		}
+		if id%7 == 0 {
+			require.Equal(t, "completed", v.Status)
+		} else if id%3 == 0 {
+			require.Equal(t, "unassociated", v.PRScope)
+		} else {
+			require.Equal(t, "current_open_head", v.PRScope)
+		}
+	}
+	return total, fresh, currentFresh
 }
 
 func TestExternalScaleCoreBudgetMissingLowAndBackoff(t *testing.T) {
@@ -418,20 +436,7 @@ func TestExternalScaleExpandedLostHeadersAndReserveStopActualDispatch(t *testing
 			dispatch := 0
 			wire := newExternalSweepTransport(r, externalCheckMockTransport(func(_ *http.Request) (*http.Response, error) {
 				dispatch++
-				h := make(http.Header)
-				switch mode {
-				case "low":
-					h = coreHeaders(5000, 1000, reset)
-				case "shrink", "cold-shrink":
-					h = coreHeaders(5000, 1013-int64(dispatch), reset)
-				case "missing-then-valid":
-					if dispatch > 1 {
-						h = coreHeaders(5000, 4500-int64(dispatch), reset)
-					}
-				case "error":
-					return nil, fmt.Errorf("inert transport failure without response")
-				}
-				return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+				return externalScaleReserveResponse(mode, dispatch, reset)
 			}), r.externalDispatchAllowance(now))
 			client := *r.client
 			client.Transport = wire
@@ -461,6 +466,23 @@ func TestExternalScaleExpandedLostHeadersAndReserveStopActualDispatch(t *testing
 			}
 		})
 	}
+}
+
+func externalScaleReserveResponse(mode string, dispatch int, reset time.Time) (*http.Response, error) {
+	h := make(http.Header)
+	switch mode {
+	case "low":
+		h = coreHeaders(5000, 1000, reset)
+	case "shrink", "cold-shrink":
+		h = coreHeaders(5000, 1013-int64(dispatch), reset)
+	case "missing-then-valid":
+		if dispatch > 1 {
+			h = coreHeaders(5000, 4500-int64(dispatch), reset)
+		}
+	case "error":
+		return nil, fmt.Errorf("inert transport failure without response")
+	}
+	return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader("{}"))}, nil
 }
 
 func TestExternalScaleWallDeadlineDefersPartialWidthAndCoolsFullWidth(t *testing.T) {
@@ -638,37 +660,7 @@ func TestExternalScaleCacheCannotVerifyNewRevisionWithPriorSameMillisecondPage(t
 				require.Equal(t, "GET", req.Method)
 				p := req.URL.Path
 				calls[p]++
-				var body string
-				switch p {
-				case "/repos/owner/repo":
-					body = `{"id":9,"full_name":"owner/repo"}`
-				case batchPath:
-					require.False(t, changed)
-					body = `{"check_runs":[` + entry(41, "in_progress") + "," + entry(42, "in_progress") + "]}"
-				case assocPath:
-					if changed {
-						body = closed
-					} else if variant == "associated-page" {
-						body = open
-						mutate()
-					} else {
-						body = "[]"
-					}
-				case openPath:
-					if changed {
-						body = "[]"
-					} else {
-						require.Equal(t, "common-open-page", variant)
-						body = open
-						mutate()
-					}
-				case individualPath:
-					require.True(t, changed, "fresh new-revision read must follow the earlier cached page")
-					body = entry(41, "queued")
-				default:
-					t.Fatalf("unexpected request %s", p)
-				}
-				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+				return externalScaleRevisionResponse(t, variant, p, changed, mutate, entry, open, closed)
 			})
 			r.sweepExternalChecks(ctx)
 			require.True(t, changed)
@@ -704,4 +696,43 @@ func TestExternalScaleCacheCannotVerifyNewRevisionWithPriorSameMillisecondPage(t
 			require.LessOrEqual(t, total, externalCheckRequestBudget)
 		})
 	}
+}
+
+func externalScaleRevisionResponse(t *testing.T, variant, p string, changed bool, mutate func(), entry func(int64, string) string, open, closed string) (*http.Response, error) {
+	t.Helper()
+	batchPath := "/repos/owner/repo/commits/" + externalCheckTestHead + "/check-runs"
+	assocPath := "/repos/owner/repo/commits/" + externalCheckTestHead + "/pulls"
+	openPath := "/repos/owner/repo/pulls"
+	individualPath := "/repos/owner/repo/check-runs/41"
+	var body string
+	switch p {
+	case "/repos/owner/repo":
+		body = `{"id":9,"full_name":"owner/repo"}`
+	case batchPath:
+		require.False(t, changed)
+		body = `{"check_runs":[` + entry(41, "in_progress") + "," + entry(42, "in_progress") + "]}"
+	case assocPath:
+		if changed {
+			body = closed
+		} else if variant == "associated-page" {
+			body = open
+			mutate()
+		} else {
+			body = "[]"
+		}
+	case openPath:
+		if changed {
+			body = "[]"
+		} else {
+			require.Equal(t, "common-open-page", variant)
+			body = open
+			mutate()
+		}
+	case individualPath:
+		require.True(t, changed, "fresh new-revision read must follow the earlier cached page")
+		body = entry(41, "queued")
+	default:
+		t.Fatalf("unexpected request %s", p)
+	}
+	return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 }

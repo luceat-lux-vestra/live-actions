@@ -170,7 +170,7 @@ func TestExternalCompetingPartialLanesHaveBoundedFairFullTurns(t *testing.T) {
 			if sha == fmt.Sprintf("%040x", 1) && step < 3 {
 				return redirect()
 			}
-			body = fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":"%s"}}]`, sha)
+			body = fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":%q}}]`, sha)
 		default:
 			t.Fatalf("unexpected path %s", req.URL.Path)
 		}
@@ -281,7 +281,7 @@ func TestExternalHistoricalDeferredOverFullBudgetDoesNotPinLaterChecks(t *testin
 					return redirect()
 				}
 			}
-			body = fmt.Sprintf(`[{"number":1,"state":"%s","base":{"repo":{"id":9}},"head":{"sha":"%s"}}]`, state, sha)
+			body = fmt.Sprintf(`[{"number":1,"state":%q,"base":{"repo":{"id":9}},"head":{"sha":%q}}]`, state, sha)
 		case req.URL.Path == "/repos/owner/repo/pulls":
 			if step < 3 {
 				return redirect()

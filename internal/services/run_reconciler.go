@@ -265,22 +265,14 @@ func (r *RunReconciler) fetchReconciliationWithClient(ctx context.Context, clien
 // Return whether pagination metadata is present, without exposing response
 // headers or changing the shared bounded/authenticated request policy.
 func (r *RunReconciler) fetchReconciliationResponse(ctx context.Context, client *http.Client, endpoint string) ([]byte, bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
 	if err != nil {
 		return nil, false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+r.token)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := client.Do(req)
-	if r.external != nil && !externalOwnsRateObservation(client.Transport) {
-		// Native HTTP client observations only. External delegated responses
-		// were already charged and observed by the bounded wire transport.
-		var h http.Header
-		if resp != nil {
-			h = resp.Header
-		}
-		r.observeExternalCoreRate(h, r.externalTime())
-	}
+	r.observeNativeReconciliationResponse(client, resp)
 	if err != nil {
 		return nil, false, err
 	}
@@ -288,18 +280,7 @@ func (r *RunReconciler) fetchReconciliationResponse(ctx context.Context, client 
 
 	if resp.StatusCode != http.StatusOK {
 		if isReconciliationRateLimited(resp) {
-			now := time.Now()
-			r.retryAt = now.Add(max(r.interval, time.Minute))
-			if seconds, err := strconv.ParseInt(resp.Header.Get("Retry-After"), 10, 32); err == nil && seconds > 0 {
-				if until := now.Add(time.Duration(seconds) * time.Second); until.After(r.retryAt) {
-					r.retryAt = until
-				}
-			}
-			if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil && resp.Header.Get("X-RateLimit-Remaining") == "0" {
-				if until := time.Unix(reset, 0); until.After(r.retryAt) {
-					r.retryAt = until
-				}
-			}
+			r.applyReconciliationRateBackoff(resp)
 		}
 		return nil, false, &reconciliationHTTPError{status: resp.StatusCode}
 	}
@@ -312,6 +293,36 @@ func (r *RunReconciler) fetchReconciliationResponse(ctx context.Context, client 
 		return nil, false, fmt.Errorf("GitHub Actions response exceeds size limit")
 	}
 	return body, len(resp.Header.Values("Link")) != 0, nil
+}
+
+// Native requests and delegated bounded requests own separate observations;
+// keep accounting independent from HTTP response decoding.
+func (r *RunReconciler) observeNativeReconciliationResponse(client *http.Client, resp *http.Response) {
+	if r.external != nil && !externalOwnsRateObservation(client.Transport) {
+		// Native HTTP client observations only. External delegated responses
+		// were already charged and observed by the bounded wire transport.
+		var h http.Header
+		if resp != nil {
+			h = resp.Header
+		}
+		r.observeExternalCoreRate(h, r.externalTime())
+	}
+}
+
+// Retain the shared retry window, including the existing provider hints.
+func (r *RunReconciler) applyReconciliationRateBackoff(resp *http.Response) {
+	now := time.Now()
+	r.retryAt = now.Add(max(r.interval, time.Minute))
+	if seconds, err := strconv.ParseInt(resp.Header.Get("Retry-After"), 10, 32); err == nil && seconds > 0 {
+		if until := now.Add(time.Duration(seconds) * time.Second); until.After(r.retryAt) {
+			r.retryAt = until
+		}
+	}
+	if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil && resp.Header.Get("X-RateLimit-Remaining") == "0" {
+		if until := time.Unix(reset, 0); until.After(r.retryAt) {
+			r.retryAt = until
+		}
+	}
 }
 
 // isReconciliationRateLimited distinguishes GitHub's rate-limit responses

@@ -52,17 +52,28 @@ func externalCheckRepositoryNamePath(fullName string) (string, bool) {
 	return "/repos/" + parts[0] + "/" + parts[1], true
 }
 
+// Eligibility has two distinct parts: a consistent observed identity and
+// a nonterminal check snapshot whose timing fields are well-formed.
+func validExternalObservationIdentity(state models.CheckRunState) bool {
+	event := state.Observation.Event
+	check := event.CheckRun
+	return !(state.FirstObservationID <= 0 || state.Observation.ID < state.FirstObservationID ||
+		state.Observation.ReceivedAt.IsZero() || state.LastReceivedAt.Before(state.Observation.ReceivedAt) ||
+		state.OrderingUncertain || event.Repository.ID <= 0 || check.ID <= 0 || check.App == nil || check.App.ID <= 0)
+}
+
+func validExternalObservedCheck(check models.CheckRun) bool {
+	return !(!models.ValidExternalCheckVerificationStatus(check.Status) || check.Status == "completed" || len(check.HeadSHA) != 40 ||
+		!models.ValidExternalCheckVerificationTimestamp(check.StartedAt) || check.CompletedAt != nil || check.Conclusion != "")
+}
+
 // externalCheckRepositoryPath uses the observed stable repository identity,
 // never the provider's details URL. Unknown and recognized native Actions
 // identities are deliberately ineligible in this first external-only adapter.
 func (r *RunReconciler) externalCheckRepositoryPath(state models.CheckRunState) (string, error) {
 	event := state.Observation.Event
 	check := event.CheckRun
-	if state.FirstObservationID <= 0 || state.Observation.ID < state.FirstObservationID ||
-		state.Observation.ReceivedAt.IsZero() || state.LastReceivedAt.Before(state.Observation.ReceivedAt) ||
-		state.OrderingUncertain || event.Repository.ID <= 0 || check.ID <= 0 || check.App == nil || check.App.ID <= 0 ||
-		!models.ValidExternalCheckVerificationStatus(check.Status) || check.Status == "completed" || len(check.HeadSHA) != 40 ||
-		!models.ValidExternalCheckVerificationTimestamp(check.StartedAt) || check.CompletedAt != nil || check.Conclusion != "" {
+	if !validExternalObservationIdentity(state) || !validExternalObservedCheck(check) {
 		return "", &externalCheckFailure{kind: "ineligible_observation"}
 	}
 	if _, err := hex.DecodeString(check.HeadSHA); err != nil {
@@ -88,19 +99,30 @@ func (r *RunReconciler) verifyExternalCheck(ctx context.Context, candidate datab
 	return r.verifyExternalCheckSnapshot(ctx, candidate, client, false)
 }
 
+// Validate a candidate revision and resolve its observed repository before
+// asking the verification cache for any API evidence.
+func (r *RunReconciler) externalCheckCandidatePath(ctx context.Context, candidate database.ExternalCheckVerificationCandidate) (string, error) {
+	state := candidate.State
+	if candidate.Revision != state.ObservationRevision || candidate.Revision < state.Observation.ID || candidate.Revision <= 0 {
+		return "", &externalCheckFailure{kind: "invalid_observation_revision"}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if r.externalTime().Before(r.retryAt) {
+		return "", &externalCheckFailure{kind: "shared_backoff_active"}
+	}
+	repoPath, err := r.externalCheckRepositoryPath(state)
+	if err != nil {
+		return "", err
+	}
+	return repoPath, nil
+}
+
 func (r *RunReconciler) verifyExternalCheckSnapshot(ctx context.Context, candidate database.ExternalCheckVerificationCandidate, client *http.Client, includePRScope bool, sweepCaches ...*externalSweepCache) (models.ExternalCheckVerification, error) {
 	var result models.ExternalCheckVerification
 	state := candidate.State
-	if candidate.Revision != state.ObservationRevision || candidate.Revision < state.Observation.ID || candidate.Revision <= 0 {
-		return result, &externalCheckFailure{kind: "invalid_observation_revision"}
-	}
-	if err := ctx.Err(); err != nil {
-		return result, err
-	}
-	if r.externalTime().Before(r.retryAt) {
-		return result, &externalCheckFailure{kind: "shared_backoff_active"}
-	}
-	repoPath, err := r.externalCheckRepositoryPath(state)
+	repoPath, err := r.externalCheckCandidatePath(ctx, candidate)
 	if err != nil {
 		return result, err
 	}
@@ -188,6 +210,33 @@ func (r *RunReconciler) enrichExternalCheckPRScope(ctx context.Context, client *
 	return nil
 }
 
+// A preferred open-page lookup can settle positive evidence or a terminal
+// lookup failure. An inconclusive page deliberately falls through to the
+// association lookup; it is not an absence proof.
+type preferredOpenPRResult struct {
+	done bool
+	prs  []models.ExternalCheckPullRequest
+	at   time.Time
+	err  error
+}
+
+func (r *RunReconciler) lookupPreferredOpenPR(ctx context.Context, client *http.Client, v models.ExternalCheckVerification, cache *externalSweepCache, revision externalRevisionKey, openEndpoint string) preferredOpenPRResult {
+	if cache.preferOpenFirst(v.RepositoryID, openEndpoint) {
+		open, complete, at, err := cache.pullRequests(ctx, r, client, revision, openEndpoint)
+		if err != nil && (ctx.Err() != nil || isExternalSweepBudgetError(err) || r.externalTime().Before(r.retryAt)) {
+			return preferredOpenPRResult{done: true, at: at, err: err}
+		}
+		if err == nil {
+			if pr, ok, assessErr := findCurrentOpenPR(v, open, complete); assessErr == nil && ok {
+				return preferredOpenPRResult{done: true, prs: []models.ExternalCheckPullRequest{pr}, at: at}
+			}
+		}
+		// A missing, incomplete, denied or malformed open list does not
+		// prove absence. The individual association may still prove current.
+	}
+	return preferredOpenPRResult{}
+}
+
 // lookupCheckPullRequestsCached performs a bounded, same-origin read, independent of the
 // check-run payload's often-empty pull_requests list. A full first page proves
 // positive current membership only, never absence or exclusive obsolescence.
@@ -195,18 +244,8 @@ func (r *RunReconciler) lookupCheckPullRequestsCached(ctx context.Context, clien
 	limit := strconv.Itoa(models.MaxExternalCheckPullRequests)
 	revision := externalRevisionKey{v.RepositoryID, v.CheckRunID, v.ObservationRevision}
 	openEndpoint := r.apiBase + repoPath + "/pulls?state=open&per_page=" + limit
-	if cache.preferOpenFirst(v.RepositoryID, openEndpoint) {
-		open, complete, at, err := cache.pullRequests(ctx, r, client, revision, openEndpoint)
-		if err != nil && (ctx.Err() != nil || isExternalSweepBudgetError(err) || r.externalTime().Before(r.retryAt)) {
-			return nil, false, at, err
-		}
-		if err == nil {
-			if pr, ok, assessErr := findCurrentOpenPR(v, open, complete); assessErr == nil && ok {
-				return []models.ExternalCheckPullRequest{pr}, false, at, nil
-			}
-		}
-		// A missing, incomplete, denied or malformed open list does not
-		// prove absence. The individual association may still prove current.
+	if preferred := r.lookupPreferredOpenPR(ctx, client, v, cache, revision, openEndpoint); preferred.done {
+		return preferred.prs, false, preferred.at, preferred.err
 	}
 	associated, complete, at, err := cache.pullRequests(ctx, r, client, revision, r.apiBase+repoPath+"/commits/"+v.HeadSHA+"/pulls?per_page="+limit)
 	if err != nil {
@@ -299,14 +338,19 @@ func (r *RunReconciler) fetchCheckPRPage(ctx context.Context, client *http.Clien
 	return prs, !hasPagination && len(response) < models.MaxExternalCheckPullRequests, nil
 }
 
-func checkResponseMatches(response externalCheckResponse, observed models.CheckRun, endpoint string) error {
-	check := response.CheckRun
-	returnedURL, returnedErr := url.Parse(response.URL)
+// A response must retain the same canonical repository link as the request.
+func externalCheckResponseURLMatches(returned, endpoint string) bool {
+	returnedURL, returnedErr := url.Parse(returned)
 	expectedURL, expectedErr := url.Parse(endpoint)
-	if returnedErr != nil || expectedErr != nil || returnedURL.Scheme != "https" ||
+	return !(returnedErr != nil || expectedErr != nil || returnedURL.Scheme != "https" ||
 		returnedURL.User != nil || returnedURL.RawQuery != "" || returnedURL.Fragment != "" ||
 		normalizeReconciliationHost(returnedURL) != normalizeReconciliationHost(expectedURL) ||
-		!strings.EqualFold(returnedURL.EscapedPath(), expectedURL.EscapedPath()) {
+		!strings.EqualFold(returnedURL.EscapedPath(), expectedURL.EscapedPath()))
+}
+
+func checkResponseMatches(response externalCheckResponse, observed models.CheckRun, endpoint string) error {
+	check := response.CheckRun
+	if !externalCheckResponseURLMatches(response.URL, endpoint) {
 		return &externalCheckFailure{kind: "check_repository_link_mismatch", stage: "check"}
 	}
 	if check.ID != observed.ID || check.App == nil || check.App.ID != observed.App.ID ||

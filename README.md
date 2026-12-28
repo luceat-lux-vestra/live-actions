@@ -78,9 +78,11 @@ Open `http://localhost:8080` in your browser to access the dashboard.
 
 ### Option 2: Docker
 
+Set `WEBHOOK_SECRET` in your shell first, as described in the webhook configuration below. Pass the existing environment variable to the container:
+
 ```bash
 docker run -p 8080:8080 \
-  -e WEBHOOK_SECRET=your_secret_here \
+  -e WEBHOOK_SECRET \
   -v live-actions-data:/app/data \
   ghcr.io/gateixeira/live-actions:latest
 ```
@@ -329,9 +331,10 @@ cleanup. The existing `DATA_RETENTION_DAYS` policy also applies to these records
    openssl rand -hex 32
    ```
 
-2. **Set the secret in your environment**:
+2. **Set the secret in your environment** (paste the generated value when the command is waiting for input, then press Enter):
    ```bash
-   export WEBHOOK_SECRET=your_generated_secret_here
+   read -r -s WEBHOOK_SECRET
+   export WEBHOOK_SECRET
    ```
 
 3. **Configure the GitHub webhook**:

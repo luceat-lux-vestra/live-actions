@@ -59,7 +59,7 @@ func TestExternalPriorityChecksFreshArrivalBeyondFrozenHistoricalBound(t *testin
 			require.NoError(t, err)
 			requested = append(requested, id)
 			if id <= 10 {
-				body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/%d","id":%d,"app":{"id":12},"head_sha":"%040x","status":"completed","conclusion":"success","completed_at":"%s"}`, id, id, id, old.Add(time.Minute).Format(time.RFC3339Nano))
+				body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/%d","id":%d,"app":{"id":12},"head_sha":"%040x","status":"completed","conclusion":"success","completed_at":%q}`, id, id, id, old.Add(time.Minute).Format(time.RFC3339Nano))
 			} else {
 				body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/%d","id":%d,"app":{"id":12},"head_sha":"%040x","status":"in_progress"}`, id, id, id)
 			}
@@ -69,7 +69,7 @@ func TestExternalPriorityChecksFreshArrivalBeyondFrozenHistoricalBound(t *testin
 			if sha == fmt.Sprintf("%040x", 21) || sha == fmt.Sprintf("%040x", 22) {
 				state = "open"
 			}
-			body = fmt.Sprintf(`[{"number":1,"state":"%s","base":{"repo":{"id":9}},"head":{"sha":"%s"}}]`, state, sha)
+			body = fmt.Sprintf(`[{"number":1,"state":%q,"base":{"repo":{"id":9}},"head":{"sha":%q}}]`, state, sha)
 		case req.URL.Path == "/repos/owner/repo/pulls":
 			body = "[]"
 		default:
@@ -133,9 +133,9 @@ func TestExternalBudgetExhaustionDefersCostlyIdentityAndAdvances(t *testing.T) {
 			body = `{"id":9,"full_name":"owner/repo"}`
 		case strings.HasPrefix(req.URL.Path, "/repos/owner/repo/check-runs/"):
 			id, _ := strconv.ParseInt(strings.TrimPrefix(req.URL.Path, "/repos/owner/repo/check-runs/"), 10, 64)
-			body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/%d","id":%d,"head_sha":"%s","app":{"id":12},"status":"in_progress"}`, id, id, externalCheckTestHead)
+			body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/%d","id":%d,"head_sha":%q,"app":{"id":12},"status":"in_progress"}`, id, id, externalCheckTestHead)
 		case strings.HasPrefix(req.URL.Path, "/repos/owner/repo/commits/"):
-			body = fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":"%s"}}]`, externalCheckTestHead)
+			body = fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":%q}}]`, externalCheckTestHead)
 		default:
 			t.Fatalf("unexpected path %s", req.URL.Path)
 		}
@@ -195,7 +195,7 @@ func TestExternalPriorityBudgetExhaustionPreservesHistoricalReserve(t *testing.T
 		case "/repos/owner/repo":
 			body = `{"id":9,"full_name":"owner/repo"}`
 		case "/repos/owner/repo/check-runs/1":
-			body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/1","id":1,"app":{"id":12},"head_sha":"%s","status":"completed","conclusion":"success","completed_at":"%s"}`, externalCheckTestHead, old.Add(time.Minute).Format(time.RFC3339Nano))
+			body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/1","id":1,"app":{"id":12},"head_sha":%q,"status":"completed","conclusion":"success","completed_at":%q}`, externalCheckTestHead, old.Add(time.Minute).Format(time.RFC3339Nano))
 		default:
 			t.Fatalf("unexpected request %s", req.URL.Path)
 		}

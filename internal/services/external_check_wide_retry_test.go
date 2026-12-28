@@ -88,9 +88,9 @@ func TestExternalPriorityDeferredIdentityGetsFullHistoricalSlice(t *testing.T) {
 								return &http.Response{StatusCode: 302, Header: h, Body: io.NopCloser(strings.NewReader(""))}, nil
 							}
 						}
-						body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/1","id":1,"app":{"id":12},"head_sha":"%s","status":"in_progress"}`, ev.CheckRun.HeadSHA)
+						body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/1","id":1,"app":{"id":12},"head_sha":%q,"status":"in_progress"}`, ev.CheckRun.HeadSHA)
 					case req.URL.Path == "/repos/owner/repo/check-runs/2":
-						body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/2","id":2,"app":{"id":12},"head_sha":"%s","status":"completed","conclusion":"success","completed_at":"%s"}`, ev.CheckRun.HeadSHA, old.Add(time.Minute).Format(time.RFC3339Nano))
+						body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/2","id":2,"app":{"id":12},"head_sha":%q,"status":"completed","conclusion":"success","completed_at":%q}`, ev.CheckRun.HeadSHA, old.Add(time.Minute).Format(time.RFC3339Nano))
 					case strings.HasPrefix(req.URL.Path, "/repos/owner/repo/commits/"):
 						if wideCost == 10 && req.URL.Query().Get("mock_step") == "" {
 							u := *req.URL
@@ -100,7 +100,7 @@ func TestExternalPriorityDeferredIdentityGetsFullHistoricalSlice(t *testing.T) {
 							h.Set("Location", u.String())
 							return &http.Response{StatusCode: 302, Header: h, Body: io.NopCloser(strings.NewReader(""))}, nil
 						}
-						body = fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":"%s"}}]`, ev.CheckRun.HeadSHA)
+						body = fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":%q}}]`, ev.CheckRun.HeadSHA)
 					default:
 						t.Fatalf("unexpected path %s", req.URL.Path)
 					}
