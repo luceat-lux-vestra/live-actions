@@ -102,35 +102,41 @@ func TestCICompletionObservesRefusalPanicErrorAndAcknowledgementWithoutRetry(t *
 				require.Zero(t, deliveryCalls.Load())
 			}
 			require.Nil(t, d.claim(e))
-			// Registration/labels only, never panic/error text, event fields or IDs.
-			families, err := prometheus.DefaultGatherer.Gather()
-			require.NoError(t, err)
-			found := false
-			allowed := []string{"reserved", "pending_capacity", "duplicate", "malformed_delivery", "ambiguous_headers", "provider_clock_lead_exceeded", "admission_failed", "not_new_admission", "provisional_race", "invalidated_or_expired", "identity_mismatch", "native_error", "receipt_error", "no_new_terminal_mutation", "claim_capacity", "queue_full", "response_timeout", "proof_refused", "handoff_error", "adapter_panic", "attestation_proved", "native_receipt_validated", "handoff_acknowledged"}
-			for _, f := range families {
-				if f.GetName() != "live_actions_ci_completion_observations_total" {
-					continue
-				}
-				found = true
-				modes := []string{"enabled", "attest", "native_enabled", "native_attest"}
-				require.LessOrEqual(t, len(f.Metric), len(modes)*len(allowed))
-				for _, m := range f.Metric {
-					require.Len(t, m.Label, 2)
-					for _, l := range m.Label {
-						switch l.GetName() {
-						case "mode":
-							require.Contains(t, modes, l.GetValue())
-						case "outcome":
-							require.Contains(t, allowed, l.GetValue())
-						default:
-							t.Fatalf("unbounded label %s", l.GetName())
-						}
-					}
-				}
-			}
-			require.True(t, found)
+			assertBoundedCIObservationLabels(t)
 		})
 	}
+}
+
+// Verify the scrape-facing metric schema independently of dispatcher outcomes.
+func assertBoundedCIObservationLabels(t *testing.T) {
+	t.Helper()
+	// Registration/labels only, never panic/error text, event fields or IDs.
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	found := false
+	allowed := []string{"reserved", "pending_capacity", "duplicate", "malformed_delivery", "ambiguous_headers", "provider_clock_lead_exceeded", "admission_failed", "not_new_admission", "provisional_race", "invalidated_or_expired", "identity_mismatch", "native_error", "receipt_error", "no_new_terminal_mutation", "claim_capacity", "queue_full", "response_timeout", "proof_refused", "handoff_error", "adapter_panic", "attestation_proved", "native_receipt_validated", "handoff_acknowledged"}
+	for _, f := range families {
+		if f.GetName() != "live_actions_ci_completion_observations_total" {
+			continue
+		}
+		found = true
+		modes := []string{"enabled", "attest", "native_enabled", "native_attest"}
+		require.LessOrEqual(t, len(f.Metric), len(modes)*len(allowed))
+		for _, m := range f.Metric {
+			require.Len(t, m.Label, 2)
+			for _, l := range m.Label {
+				switch l.GetName() {
+				case "mode":
+					require.Contains(t, modes, l.GetValue())
+				case "outcome":
+					require.Contains(t, allowed, l.GetValue())
+				default:
+					t.Fatalf("unbounded label %s", l.GetName())
+				}
+			}
+		}
+	}
+	require.True(t, found)
 }
 
 func TestCICompletionCanaryReservationDistinguishesUnseenAndInconclusive(t *testing.T) {

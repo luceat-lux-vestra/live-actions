@@ -469,14 +469,36 @@ type ciCompletionDispatcher struct {
 	queue          chan *ciAdmission
 }
 
-func newCICompletionDispatcher(opts CICompletionOptions, now func() time.Time) (*ciCompletionDispatcher, error) {
+// Source identity and activation are common to every receipt mode.
+func validCICompletionSourceIdentity(opts CICompletionOptions, now func() time.Time) bool {
+	return now != nil && ciOwnerRE.MatchString(opts.Owner) && !opts.ActivatedAt.IsZero() &&
+		opts.ActivatedAt.UnixMilli() >= 0 && !opts.ActivatedAt.After(now())
+}
+
+// A receipt mode controls its proof adapter; a canary controls whether a
+// delivery adapter is required. These two contracts must agree.
+func validCICompletionSourceMode(opts CICompletionOptions) bool {
+	if opts.NativeReceiptOnly {
+		if opts.RequireProviderReceipt || opts.ProveLiveDelivery != nil {
+			return false
+		}
+	} else if opts.ProveLiveDelivery == nil {
+		return false
+	}
 	nativeCanary := opts.NativeReceiptOnly && opts.CanaryRepositoryID != ""
-	if now == nil || !ciOwnerRE.MatchString(opts.Owner) || opts.ActivatedAt.IsZero() || opts.ActivatedAt.UnixMilli() < 0 ||
-		opts.ActivatedAt.After(now()) ||
-		(opts.NativeReceiptOnly && (opts.RequireProviderReceipt || opts.ProveLiveDelivery != nil)) ||
-		(!opts.NativeReceiptOnly && opts.ProveLiveDelivery == nil) ||
-		(nativeCanary && opts.Deliver != nil) || (!nativeCanary && opts.Deliver == nil) ||
-		(opts.CanaryRepositoryID != "" && ((!opts.RequireProviderReceipt && !opts.NativeReceiptOnly) || !ciDigits.MatchString(opts.CanaryRepositoryID))) {
+	if nativeCanary {
+		if opts.Deliver != nil {
+			return false
+		}
+	} else if opts.Deliver == nil {
+		return false
+	}
+	return opts.CanaryRepositoryID == "" ||
+		((opts.RequireProviderReceipt || opts.NativeReceiptOnly) && ciDigits.MatchString(opts.CanaryRepositoryID))
+}
+
+func newCICompletionDispatcher(opts CICompletionOptions, now func() time.Time) (*ciCompletionDispatcher, error) {
+	if !validCICompletionSourceIdentity(opts, now) || !validCICompletionSourceMode(opts) {
 		return nil, errors.New("incomplete CI completion source options")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -806,85 +828,93 @@ func (d *ciCompletionDispatcher) dispatch(a *ciAdmission) {
 		d.recordTerminal(a, ciObsInvalidated)
 		return
 	}
-	if d.options.NativeReceiptOnly {
-		// This branch is reachable only after AdmissionNew, the first exact
-		// process-local marker, tracked terminal commit and MarkEventProcessed.
-		// An authentic fresh redelivery never previously admitted is not
-		// distinguishable from an original delivery; dedupe protects the run.
-		if d.options.CanaryRepositoryID != "" {
-			d.recordTerminal(a, ciObsNativeValidated)
-			return
-		}
-		deadline := time.Now().Add(ciCompletionNativeBudget)
-		if a.expiry.Before(deadline) {
-			deadline = a.expiry
-		}
-		ctx, cancel := context.WithDeadline(d.ctx, deadline)
-		defer cancel()
-		if ctx.Err() != nil || !d.stillEligible(a) {
-			d.recordTerminal(a, ciObsInvalidated)
-			return
-		}
-		d.deliver(ctx, a)
-		return
+	switch {
+	case d.options.NativeReceiptOnly:
+		d.dispatchNative(a)
+	case d.options.RequireProviderReceipt:
+		d.dispatchProvider(a)
+	default:
+		d.dispatchDirect(a)
 	}
-	if d.options.RequireProviderReceipt {
-		// Native DB/HTTP lifecycles do not wait on this optional worker. Only
-		// the actual response writer releases the correlation; wait briefly
-		// for provider delivery recording, then one bounded proof (no polling)
-		// and separate send budget. Unknown/lagged proofs drop rather than retry.
-		if a.httpAttempt == nil {
-			d.recordTerminal(a, ciObsIdentityMismatch)
-			return
-		}
-		deadline := time.Now().Add(20 * time.Second)
-		if a.expiry.Before(deadline) {
-			deadline = a.expiry
-		}
-		ctx, cancel := context.WithDeadline(d.ctx, deadline)
-		defer cancel()
-		responseWait := time.NewTimer(2 * time.Second)
-		defer responseWait.Stop()
-		select {
-		case <-a.httpAttempt.responseReady:
-		case <-responseWait.C:
-			d.recordTerminal(a, ciObsResponseTimeout)
-			return
-		case <-ctx.Done():
-			d.recordTerminal(a, ciObsInvalidated)
-			return
-		}
-		delay := time.NewTimer(2 * time.Second)
-		defer delay.Stop()
-		select {
-		case <-delay.C:
-		case <-ctx.Done():
-			d.recordTerminal(a, ciObsInvalidated)
-			return
-		}
-		if !d.stillEligible(a) {
-			d.recordTerminal(a, ciObsInvalidated)
-			return
-		}
-		proofCtx, stopProof := context.WithTimeout(ctx, 4*time.Second)
-		proven := d.options.ProveLiveDelivery(proofCtx, a.origin) && proofCtx.Err() == nil
-		stopProof()
-		if !proven {
-			d.recordTerminal(a, ciObsProofRefused)
-			return
-		}
-		if ctx.Err() != nil || !d.stillEligible(a) {
-			d.recordTerminal(a, ciObsInvalidated)
-			return
-		}
-		d.deliver(ctx, a)
-		return
-	}
-	deadline := time.Now().Add(ciCompletionAdapterBudget)
+}
+
+// Every adapter budget is capped by the immutable admission deadline.
+func (d *ciCompletionDispatcher) admissionContext(a *ciAdmission, budget time.Duration) (context.Context, context.CancelFunc) {
+	deadline := time.Now().Add(budget)
 	if a.expiry.Before(deadline) {
 		deadline = a.expiry
 	}
-	ctx, cancel := context.WithDeadline(d.ctx, deadline)
+	return context.WithDeadline(d.ctx, deadline)
+}
+
+func (d *ciCompletionDispatcher) dispatchNative(a *ciAdmission) {
+	// This branch is reachable only after AdmissionNew, the first exact
+	// process-local marker, tracked terminal commit and MarkEventProcessed.
+	// An authentic fresh redelivery never previously admitted is not
+	// distinguishable from an original delivery; dedupe protects the run.
+	if d.options.CanaryRepositoryID != "" {
+		d.recordTerminal(a, ciObsNativeValidated)
+		return
+	}
+	ctx, cancel := d.admissionContext(a, ciCompletionNativeBudget)
+	defer cancel()
+	if ctx.Err() != nil || !d.stillEligible(a) {
+		d.recordTerminal(a, ciObsInvalidated)
+		return
+	}
+	d.deliver(ctx, a)
+}
+
+func (d *ciCompletionDispatcher) dispatchProvider(a *ciAdmission) {
+	// Native DB/HTTP lifecycles do not wait on this optional worker. Only
+	// the actual response writer releases the correlation; wait briefly
+	// for provider delivery recording, then one bounded proof (no polling)
+	// and separate send budget. Unknown/lagged proofs drop rather than retry.
+	if a.httpAttempt == nil {
+		d.recordTerminal(a, ciObsIdentityMismatch)
+		return
+	}
+	ctx, cancel := d.admissionContext(a, 20*time.Second)
+	defer cancel()
+	responseWait := time.NewTimer(2 * time.Second)
+	defer responseWait.Stop()
+	select {
+	case <-a.httpAttempt.responseReady:
+	case <-responseWait.C:
+		d.recordTerminal(a, ciObsResponseTimeout)
+		return
+	case <-ctx.Done():
+		d.recordTerminal(a, ciObsInvalidated)
+		return
+	}
+	delay := time.NewTimer(2 * time.Second)
+	defer delay.Stop()
+	select {
+	case <-delay.C:
+	case <-ctx.Done():
+		d.recordTerminal(a, ciObsInvalidated)
+		return
+	}
+	if !d.stillEligible(a) {
+		d.recordTerminal(a, ciObsInvalidated)
+		return
+	}
+	proofCtx, stopProof := context.WithTimeout(ctx, 4*time.Second)
+	proven := d.options.ProveLiveDelivery(proofCtx, a.origin) && proofCtx.Err() == nil
+	stopProof()
+	if !proven {
+		d.recordTerminal(a, ciObsProofRefused)
+		return
+	}
+	if ctx.Err() != nil || !d.stillEligible(a) {
+		d.recordTerminal(a, ciObsInvalidated)
+		return
+	}
+	d.deliver(ctx, a)
+}
+
+func (d *ciCompletionDispatcher) dispatchDirect(a *ciAdmission) {
+	ctx, cancel := d.admissionContext(a, ciCompletionAdapterBudget)
 	defer cancel()
 	if ctx.Err() != nil {
 		d.recordTerminal(a, ciObsInvalidated)
