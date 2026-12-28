@@ -238,6 +238,79 @@ describe('ExternalChecks', () => {
     expect(context).toHaveValue('quality')
   })
 
+  it.each(['checks', 'statuses'] as const)('resets transient %s pagination across equivalent restored fragments', async (source) => {
+    const earlier = source === 'checks'
+      ? '#/external-checks?repo=0&status=in_progress'
+      : '#/external-checks?tab=statuses&repo=0&context=quality'
+    const later = source === 'checks'
+      ? '#/external-checks?status=in_progress'
+      : '#/external-checks?tab=statuses&context=quality'
+    const api = source === 'checks' ? getCheckRunStates : getCommitStatusStates
+    const cursor = source === 'checks' ? '1' : '4'
+    if (source === 'statuses') {
+      const response = await getCommitStatusStates()
+      getCommitStatusStates.mockClear()
+      getCommitStatusStates.mockResolvedValue({ ...response, next_before_id: 4 })
+    }
+    window.history.replaceState(null, '', `/${earlier}`)
+    window.history.pushState(null, '', `/${later}`)
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    await waitFor(() => expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ beforeId: cursor }), expect.any(AbortSignal)))
+    expect(screen.getByText('Page 2')).toBeInTheDocument()
+
+    window.history.back()
+    await waitFor(() => expect(window.location.hash).toBe(earlier))
+    await waitFor(() => expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ beforeId: '0' }), expect.any(AbortSignal)))
+    expect(screen.getByText('Page 1')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Previous' })).toBeDisabled()
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    await waitFor(() => expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ beforeId: cursor }), expect.any(AbortSignal)))
+    window.history.forward()
+    await waitFor(() => expect(window.location.hash).toBe(later))
+    await waitFor(() => expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ beforeId: '0' }), expect.any(AbortSignal)))
+    expect(screen.getByText('Page 1')).toBeInTheDocument()
+  })
+
+  it('closes an open check verification on equivalent restoration without refetching the unchanged first page', async () => {
+    const earlier = '#/external-checks?repo=0'
+    const later = '#/external-checks'
+    window.history.replaceState(null, '', `/${earlier}`)
+    window.history.pushState(null, '', `/${later}`)
+    const active = {
+      repository_id: 12, check_run_id: 91, repository: 'owner/repo', name: 'Restored review',
+      provider: 'Custom App', native_status: 'queued', category: 'stale',
+      started_at: null, observed_at: '2026-12-11T12:01:00Z', last_received_at: '2026-12-11T12:01:00Z',
+      observation_id: 1, observation_revision: 2,
+    }
+    getExternalCheckSummary.mockResolvedValue({
+      running: 0, pending: 0, stale: 1, unknown: 0, completed: 120, active: [active],
+    })
+    getExternalCheckVerification.mockResolvedValue({
+      enabled: true, recheck_due_at: new Date(Date.now() + 3600_000).toISOString(),
+      verification: { repository_id: 12, check_run_id: 91, app_id: 88,
+        head_sha: '0123456789012345678901234567890123456789', observation_id: 1, observation_revision: 2,
+        last_received_at: active.last_received_at, verified_at: new Date().toISOString(),
+        status: 'completed', conclusion: 'success' },
+    })
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    expect(await screen.findByText('Quality Gate')).toBeInTheDocument()
+    await screen.findByText(active.name)
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect API snapshot for Restored review' }))
+    expect(await within(screen.getByRole('region', { name: 'GitHub API snapshot for Restored review' })).findByText('success')).toBeInTheDocument()
+    const pageCalls = getCheckRunStates.mock.calls.length
+    const summaryCalls = getExternalCheckSummary.mock.calls.length
+    window.history.back()
+    await waitFor(() => expect(window.location.hash).toBe(earlier))
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'GitHub API snapshot for Restored review' })).not.toBeInTheDocument())
+    expect(getCheckRunStates).toHaveBeenCalledTimes(pageCalls)
+    expect(getExternalCheckSummary).toHaveBeenCalledTimes(summaryCalls)
+    expect(getExternalCheckVerification).toHaveBeenCalledTimes(1)
+  })
+
   it('resets a history cursor before requesting a restored same-tab filter', async () => {
     window.history.replaceState(null, '', '/#/external-checks?repo=12')
     render(<ExternalChecks ready refreshSignal={0} connected />)

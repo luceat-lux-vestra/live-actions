@@ -374,8 +374,8 @@ function emptyHistory(scope: string): ScopedHistory {
   return { scope, cursors: ['0'], selectedVerification: null }
 }
 
-// A restored filter never issues a request with a cursor or detail panel
-// belonging to the previous filter. Pagination is intentionally transient.
+// Filter changes and browser restorations discard cursors and detail
+// panels from the previous view. Pagination is intentionally transient.
 function useScopedHistory(scope: string) {
   const [stored, setStored] = useState(() => emptyHistory(scope))
   const history = stored.scope === scope ? stored : emptyHistory(scope)
@@ -409,7 +409,7 @@ function CheckRuns(props: LiveCheckProps & { view: CheckRunsView; restoration: n
     onViewChange(current => current.source === 'checks' ? update(current) : current)
   const [statusInput, setStatusInput] = useAppliedText(status, props.restoration)
   const statusTooLong = exceedsCharacterLimit(statusInput, nativeStateCharacterLimit)
-  const history = useScopedHistory(JSON.stringify([repositoryId, appId, status, includeNative]))
+  const history = useScopedHistory(JSON.stringify([repositoryId, appId, status, includeNative, props.restoration]))
   const { cursors, selectedVerification } = history
   const beforeId = cursors[cursors.length - 1]
   const key = JSON.stringify([repositoryId, appId, status, beforeId, includeNative])
@@ -486,7 +486,7 @@ function CommitStatuses(props: LiveCheckProps & { view: CommitStatusesView; rest
   const contextTooLong = exceedsCharacterLimit(contextInput, contextCharacterLimit)
   const stateTooLong = exceedsCharacterLimit(stateInput, nativeStateCharacterLimit)
   const filtersTooLong = contextTooLong || stateTooLong
-  const history = useScopedHistory(JSON.stringify([repositoryId, contextName, stateFilter]))
+  const history = useScopedHistory(JSON.stringify([repositoryId, contextName, stateFilter, props.restoration]))
   const { cursors } = history
   const beforeId = cursors[cursors.length - 1]
   const key = JSON.stringify([repositoryId, contextName, stateFilter, beforeId])
