@@ -392,17 +392,17 @@ function useScopedHistory(scope: string) {
   return { ...history, reset, page, toggle }
 }
 
-function useAppliedText(applied: string) {
-  const [draft, setDraft] = useState({ applied, value: applied })
-  if (draft.applied !== applied) setDraft({ applied, value: applied })
-  const value = draft.applied === applied ? draft.value : applied
-  return [value, (value: string) => setDraft({ applied, value })] as const
+function useAppliedText(applied: string, restoration: number) {
+  const [draft, setDraft] = useState({ applied, restoration, value: applied })
+  const sameEntry = draft.applied === applied && draft.restoration === restoration
+  if (!sameEntry) setDraft({ applied, restoration, value: applied })
+  return [sameEntry ? draft.value : applied, (value: string) => setDraft({ applied, restoration, value })] as const
 }
 
-function CheckRuns(props: LiveCheckProps & { view: CheckRunsView; onViewChange: (view: ExternalView) => void }) {
+function CheckRuns(props: LiveCheckProps & { view: CheckRunsView; restoration: number; onViewChange: (view: ExternalView) => void }) {
   const { ready, refreshSignal, connected, view, onViewChange } = props
   const { repositoryId, appId, status, includeNative } = view
-  const [statusInput, setStatusInput] = useAppliedText(status)
+  const [statusInput, setStatusInput] = useAppliedText(status, props.restoration)
   const statusTooLong = exceedsCharacterLimit(statusInput, nativeStateCharacterLimit)
   const history = useScopedHistory(JSON.stringify([repositoryId, appId, status, includeNative]))
   const { cursors, selectedVerification } = history
@@ -471,11 +471,11 @@ function CheckRuns(props: LiveCheckProps & { view: CheckRunsView; onViewChange: 
   )
 }
 
-function CommitStatuses(props: LiveCheckProps & { view: CommitStatusesView; onViewChange: (view: ExternalView) => void }) {
+function CommitStatuses(props: LiveCheckProps & { view: CommitStatusesView; restoration: number; onViewChange: (view: ExternalView) => void }) {
   const { ready, refreshSignal, connected, view, onViewChange } = props
   const { repositoryId, contextName, stateFilter } = view
-  const [contextInput, setContextInput] = useAppliedText(contextName)
-  const [stateInput, setStateInput] = useAppliedText(stateFilter)
+  const [contextInput, setContextInput] = useAppliedText(contextName, props.restoration)
+  const [stateInput, setStateInput] = useAppliedText(stateFilter, props.restoration)
   const contextTooLong = exceedsCharacterLimit(contextInput, contextCharacterLimit)
   const stateTooLong = exceedsCharacterLimit(stateInput, nativeStateCharacterLimit)
   const filtersTooLong = contextTooLong || stateTooLong
@@ -535,17 +535,17 @@ const activitySources: { id: ActivitySource; label: string }[] = [
   { id: 'reviews', label: 'Review activity' },
 ]
 
-function ActivityPanel({ view, props, onViewChange }: { view: ExternalView; props: ExternalChecksProps; onViewChange: (view: ExternalView) => void }) {
+function ActivityPanel({ view, props, restoration, onViewChange }: { view: ExternalView; props: ExternalChecksProps; restoration: number; onViewChange: (view: ExternalView) => void }) {
   switch (view.source) {
-    case 'checks': return <CheckRuns {...props} view={view} onViewChange={onViewChange} />
-    case 'statuses': return <CommitStatuses {...props} view={view} onViewChange={onViewChange} refreshSignal={props.statusRefreshSignal ?? props.refreshSignal} />
+    case 'checks': return <CheckRuns {...props} view={view} restoration={restoration} onViewChange={onViewChange} />
+    case 'statuses': return <CommitStatuses {...props} view={view} restoration={restoration} onViewChange={onViewChange} refreshSignal={props.statusRefreshSignal ?? props.refreshSignal} />
     case 'reviews': return <ReviewActivityPanel {...props} refreshSignal={props.reviewRefreshSignal ?? props.refreshSignal} />
     default: return null
   }
 }
 
 export function ExternalChecks(props: ExternalChecksProps) {
-  const { route, navigate } = useHashNavigation()
+  const { route, restoration, navigate } = useHashNavigation()
   const view = route.page === 'external-checks' ? route : externalView('checks')
   const source = view.source
   return (
@@ -555,7 +555,7 @@ export function ExternalChecks(props: ExternalChecksProps) {
           <button key={id} type="button" aria-pressed={source === id} className={`${buttonClass}${source === id ? ' bg-indigo-500/20' : ''}`} onClick={() => { if (source !== id) navigate(externalView(id)) }}>{label}</button>
         ))}
       </div>
-      <ActivityPanel view={view} props={props} onViewChange={navigate} />
+      <ActivityPanel view={view} props={props} restoration={restoration} onViewChange={navigate} />
     </div>
   )
 }

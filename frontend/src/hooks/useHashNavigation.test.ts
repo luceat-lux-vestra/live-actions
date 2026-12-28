@@ -14,6 +14,13 @@ describe('hash route contract', () => {
     expect(parseHashRoute(formatHashRoute(externalView('reviews')))).toEqual(externalView('reviews'))
   })
 
+  it('preserves question marks within raw and percent-encoded external filter values', () => {
+    const expected = { ...externalView('statuses'), contextName: 'quality?region?internal', stateFilter: 'pending' }
+    expect(parseHashRoute('#/external-checks?tab=statuses&context=quality?region?internal&state=pending')).toEqual(expected)
+    expect(parseHashRoute(formatHashRoute(expected))).toEqual(expected)
+    expect(parseHashRoute('#/external-checks?status=custom?state')).toEqual({ ...externalView('checks'), status: 'custom?state' })
+  })
+
   it('bounds and defaults invalid external filter parameters and unknown routes', () => {
     expect(parseHashRoute('#//invalid.example')).toEqual(routeForPage('dashboard'))
     expect(parseHashRoute('')).toEqual(routeForPage('dashboard'))

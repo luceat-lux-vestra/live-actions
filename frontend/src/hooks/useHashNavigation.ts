@@ -84,8 +84,9 @@ function parseExternal(params: URLSearchParams): ExternalView {
 // the server as navigation URLs. No pathname or network route is changed.
 export function parseHashRoute(hash: string): NavigationRoute {
   if (!hash.startsWith('#/') || hash.length > 12000) return routeForPage('dashboard')
-  const [page, query = '', extra] = hash.slice(2).split('?')
-  if (extra !== undefined) return routeForPage('dashboard')
+  const queryStart = hash.indexOf('?')
+  const page = queryStart === -1 ? hash.slice(2) : hash.slice(2, queryStart)
+  const query = queryStart === -1 ? '' : hash.slice(queryStart + 1)
   switch (page) {
     case 'dashboard': case 'failures': case 'labels': return { page }
     case 'external-checks': return parseExternal(new URLSearchParams(query))
@@ -126,11 +127,16 @@ export function formatHashRoute(route: NavigationRoute): string {
 }
 
 export function useHashNavigation() {
-  const [route, setRoute] = useState(() => parseHashRoute(window.location.hash))
+  const [navigation, setNavigation] = useState(() => ({
+    route: parseHashRoute(window.location.hash),
+    restoration: 0,
+  }))
   useEffect(() => {
     function readLocation() {
       const next = parseHashRoute(window.location.hash)
-      setRoute(previous => formatHashRoute(previous) === formatHashRoute(next) ? previous : next)
+      setNavigation(previous => formatHashRoute(previous.route) === formatHashRoute(next)
+        ? previous
+        : { route: next, restoration: previous.restoration + 1 })
     }
     window.addEventListener('hashchange', readLocation)
     window.addEventListener('popstate', readLocation)
@@ -144,8 +150,12 @@ export function useHashNavigation() {
   const navigate = useCallback((next: NavigationRoute) => {
     const canonical = parseHashRoute(formatHashRoute(next))
     const hash = formatHashRoute(canonical)
-    if (window.location.hash !== hash) window.location.hash = hash
-    setRoute(previous => formatHashRoute(previous) === hash ? previous : canonical)
+    // Enqueue the app-initiated route before updating the fragment so
+    // even a synchronous location event cannot count it as a restoration.
+    setNavigation(previous => formatHashRoute(previous.route) === hash
+      ? previous
+      : { ...previous, route: canonical })
+    if (formatHashRoute(parseHashRoute(window.location.hash)) !== hash) window.location.hash = hash
   }, [])
-  return { route, navigate }
+  return { ...navigation, navigate }
 }

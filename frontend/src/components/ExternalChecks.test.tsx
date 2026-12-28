@@ -67,7 +67,13 @@ describe('ExternalChecks', () => {
     await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(expect.objectContaining({ beforeId: '1' }), expect.any(AbortSignal)))
     unmount()
     render(<ExternalChecks ready refreshSignal={0} connected />)
-    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(expect.objectContaining({ repositoryId: '12', appId: '88', beforeId: '0' }), expect.any(AbortSignal)))
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ repositoryId: '12', appId: '88', status: 'completed', includeNative: true, beforeId: '0' }), expect.any(AbortSignal),
+    ))
+    expect(screen.getByLabelText('Repository')).toHaveValue('12')
+    expect(screen.getByLabelText('Provider')).toHaveValue('88')
+    expect(screen.getByLabelText('Native status')).toHaveValue('completed')
+    expect(screen.getByLabelText('Include native Actions')).toBeChecked()
   })
 
   it('restores subtab and applied filters from browser history', async () => {
@@ -90,7 +96,88 @@ describe('ExternalChecks', () => {
     window.history.forward()
     await waitFor(() => expect(screen.getByRole('button', { name: 'Commit statuses' })).toHaveAttribute('aria-pressed', 'true'))
     window.history.forward()
-    await waitFor(() => expect(screen.getByLabelText('Context')).toHaveValue('custom/quality'))
+    await waitFor(() => expect(getCommitStatusStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ context: 'custom/quality', state: 'success', beforeId: '0' }), expect.any(AbortSignal),
+    ))
+    expect(screen.getByLabelText('Context')).toHaveValue('custom/quality')
+    expect(screen.getByLabelText('Native state')).toHaveValue('success')
+  })
+
+  it('does not add history entries when an unchanged noncanonical filter is applied', async () => {
+    const fragment = '#/external-checks?status=completed&repo=0'
+    window.history.replaceState(null, '', `/${fragment}`)
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ status: 'completed', repositoryId: '0' }), expect.any(AbortSignal),
+    ))
+    expect(screen.getByLabelText('Native status')).toHaveValue('completed')
+    const historyLength = window.history.length
+    fireEvent.click(screen.getByRole('button', { name: 'Apply status' }))
+    expect(window.history.length).toBe(historyLength)
+    expect(window.location.hash).toBe(fragment)
+  })
+
+  it('discards an unapplied check status draft on Back and Forward but retains it during ordinary filter changes', async () => {
+    window.history.replaceState(null, '', '/#/external-checks?status=in_progress')
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await screen.findByText('Quality Gate')
+    const status = screen.getByLabelText('Native status')
+    const repository = screen.getByLabelText('Repository')
+    fireEvent.change(status, { target: { value: 'unsubmitted' } })
+    fireEvent.change(repository, { target: { value: '12' } })
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ repositoryId: '12', status: 'in_progress' }), expect.any(AbortSignal),
+    ))
+    expect(status).toHaveValue('unsubmitted')
+    window.history.back()
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ repositoryId: '0', status: 'in_progress' }), expect.any(AbortSignal),
+    ))
+    expect(status).toHaveValue('in_progress')
+    fireEvent.change(status, { target: { value: 'another draft' } })
+    window.history.forward()
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ repositoryId: '12', status: 'in_progress' }), expect.any(AbortSignal),
+    ))
+    expect(status).toHaveValue('in_progress')
+  })
+
+  it('discards unchanged applied commit-status drafts on Back and Forward without losing ordinary in-page input', async () => {
+    window.history.replaceState(null, '', '/#/external-checks?tab=statuses&context=quality&state=pending')
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await waitFor(() => expect(getCommitStatusStates).toHaveBeenCalled())
+    const context = screen.getByLabelText('Context')
+    const state = screen.getByLabelText('Native state')
+    fireEvent.change(state, { target: { value: 'success' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }))
+    await waitFor(() => expect(getCommitStatusStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ context: 'quality', state: 'success' }), expect.any(AbortSignal),
+    ))
+    fireEvent.change(context, { target: { value: 'unsubmitted' } })
+    fireEvent.change(screen.getByLabelText('Repository'), { target: { value: '12' } })
+    await waitFor(() => expect(getCommitStatusStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ repositoryId: '12', context: 'quality', state: 'success' }), expect.any(AbortSignal),
+    ))
+    expect(context).toHaveValue('unsubmitted')
+    fireEvent.change(state, { target: { value: 'draft state' } })
+    window.history.back()
+    await waitFor(() => expect(getCommitStatusStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ repositoryId: '0', context: 'quality', state: 'success' }), expect.any(AbortSignal),
+    ))
+    expect(context).toHaveValue('quality')
+    expect(state).toHaveValue('success')
+    fireEvent.change(context, { target: { value: 'another context draft' } })
+    window.history.back()
+    await waitFor(() => expect(getCommitStatusStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ context: 'quality', state: 'pending' }), expect.any(AbortSignal),
+    ))
+    expect(context).toHaveValue('quality')
+    fireEvent.change(context, { target: { value: 'forward context draft' } })
+    window.history.forward()
+    await waitFor(() => expect(getCommitStatusStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ context: 'quality', state: 'success' }), expect.any(AbortSignal),
+    ))
+    expect(context).toHaveValue('quality')
   })
 
   it('resets a history cursor before requesting a restored same-tab filter', async () => {

@@ -2,14 +2,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import App from './App'
 
-const { getRepositories, getMetrics, initCsrf, useSSE } = vi.hoisted(() => ({
+const { getRepositories, getMetrics, initCsrf, useSSE, getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary } = vi.hoisted(() => ({
   getRepositories: vi.fn(),
   getMetrics: vi.fn(),
   initCsrf: vi.fn(),
   useSSE: vi.fn(),
+  getCheckRunOptions: vi.fn(),
+  getCheckRunStates: vi.fn(),
+  getCommitStatusStates: vi.fn(),
+  getExternalCheckSummary: vi.fn(),
 }))
 
-vi.mock('./api/client', () => ({ getRepositories, getMetrics, initCsrf }))
+vi.mock('./api/client', () => ({ getRepositories, getMetrics, initCsrf, getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary }))
 vi.mock('./hooks/useSSE', () => ({ useSSE }))
 vi.mock('./components/Sidebar', () => ({
   Sidebar: ({ onNavigate }: { onNavigate: (page: 'dashboard' | 'external-checks' | 'failures' | 'labels') => void }) =>
@@ -32,7 +36,8 @@ vi.mock('./components/DemandChart', () => ({
 vi.mock('./components/WorkflowTable', () => ({ WorkflowTable: () => null }))
 vi.mock('./components/FailureAnalytics', () => ({ FailureAnalytics: () => null }))
 vi.mock('./components/LabelDemand', () => ({ LabelDemand: () => null }))
-vi.mock('./components/ExternalChecks', () => ({ ExternalChecks: () => null }))
+vi.mock('./components/ExternalEvidenceOverview', () => ({ CommitStatusOverview: () => null }))
+vi.mock('./components/ExternalActivityChart', () => ({ ExternalActivityChart: () => null }))
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -50,6 +55,10 @@ describe('URL navigation', () => {
     initCsrf.mockResolvedValue(undefined)
     getRepositories.mockResolvedValue({ repositories: [] })
     getMetrics.mockResolvedValue({})
+    getCheckRunOptions.mockResolvedValue({ repositories: [], providers: [], truncated: false })
+    getCheckRunStates.mockResolvedValue({ checks: [], next_before_id: 0 })
+    getCommitStatusStates.mockResolvedValue({ statuses: [], next_before_id: 0 })
+    getExternalCheckSummary.mockResolvedValue({ running: 0, pending: 0, stale: 0, unknown: 0, completed: 0, active: [] })
     useSSE.mockReturnValue({ connected: true })
   })
   afterEach(() => {
@@ -59,15 +68,24 @@ describe('URL navigation', () => {
   })
 
   it('opens a bookmarked page and restores the page on Back and Forward', async () => {
-    window.history.replaceState(null, '', '/#/external-checks?tab=statuses')
+    window.history.replaceState(null, '', '/#/external-checks?tab=statuses&context=quality&state=pending')
     render(<App />)
     expect(screen.getByRole('heading', { name: 'External Dashboard' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Commit statuses' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByLabelText('Context')).toHaveValue('quality')
+    expect(screen.getByLabelText('Native state')).toHaveValue('pending')
+    await waitFor(() => expect(getCommitStatusStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ context: 'quality', state: 'pending' }), expect.any(AbortSignal),
+    ))
     fireEvent.click(screen.getByRole('button', { name: 'Navigate Failures' }))
     expect(window.location.hash).toBe('#/failures')
     expect(screen.getByRole('heading', { name: 'Failure Analytics' })).toBeInTheDocument()
     window.history.back()
     await waitFor(() => expect(screen.getByRole('heading', { name: 'External Dashboard' })).toBeInTheDocument())
-    expect(window.location.hash).toBe('#/external-checks?tab=statuses')
+    expect(window.location.hash).toBe('#/external-checks?tab=statuses&context=quality&state=pending')
+    expect(screen.getByRole('button', { name: 'Commit statuses' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByLabelText('Context')).toHaveValue('quality')
+    expect(screen.getByLabelText('Native state')).toHaveValue('pending')
     window.history.forward()
     await waitFor(() => expect(screen.getByRole('heading', { name: 'Failure Analytics' })).toBeInTheDocument())
   })
