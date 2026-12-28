@@ -255,23 +255,10 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 func (r *RunReconciler) runCurrentProjectionTurn(ctx context.Context, e *externalCheckReconciler, s externalSweepScope) bool {
 	p := e.current
 	deferred := e.priorityDeferred != nil || e.historyDeferred != nil
-	if s.upper > 0 && deferred && p.historyWideNext {
-		p.historyWideNext = false
-		// The regular existing deferred path receives the full physical
-		// allowance on this turn, not a nested current-lane tail.
-		return false
-	}
 	tiny := s.fullBudget < 6
-	if s.upper > 0 && tiny && p.tinyHistoryNext {
-		p.tinyHistoryNext = false
+	reserve, run := p.allocateTurn(s.upper > 0, deferred, tiny)
+	if !run {
 		return false
-	}
-	if s.upper > 0 && tiny {
-		p.tinyHistoryNext = true
-	}
-	reserve := 0
-	if s.upper > 0 && !tiny {
-		reserve = 4
 	}
 	used, err := p.advance(ctx, r.currentGraphQLReader(s.client, s.shared), s.shared.remaining, reserve)
 	if e.refreshView != nil && (used > 0 || err == nil) {
@@ -283,6 +270,10 @@ func (r *RunReconciler) runCurrentProjectionTurn(ctx context.Context, e *externa
 	// A legacy deferral may also arise after ordinary current work: the
 	// next sweep detects it and reserves a whole opportunity.
 	logger.Logger.Info("Current PR projection turn", zap.Int("allowance_used", used), zap.Bool("completed_without_refusal", err == nil))
+	return r.stopAfterCurrentTurn(ctx, err, s.upper == 0, tiny, used)
+}
+
+func (r *RunReconciler) stopAfterCurrentTurn(ctx context.Context, err error, historyEmpty, tiny bool, used int) bool {
 	if errors.Is(err, currentpr.ErrSharedBackoff) {
 		r.applyCurrentGraphQLBodyBackoff()
 		return true
@@ -290,13 +281,7 @@ func (r *RunReconciler) runCurrentProjectionTurn(ctx context.Context, e *externa
 	if errors.Is(err, currentpr.ErrInvalidDispatchAccounting) || ctx.Err() != nil || r.externalTime().Before(r.retryAt) {
 		return true
 	}
-	if s.upper == 0 {
-		return true
-	}
-	if tiny && used > 0 {
-		return true
-	}
-	return false
+	return historyEmpty || (tiny && used > 0)
 }
 
 // runExternalTwoRequestTurn alternates whole ordinary allowances only at

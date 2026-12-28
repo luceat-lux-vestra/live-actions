@@ -57,7 +57,9 @@ func (db *DBWrapper) ListCurrentPRRepositoryInventory(ctx context.Context, confi
 	if err != nil {
 		return inventory, err
 	}
-	defer tx.Rollback()
+	// Best-effort cleanup for a read-only transaction; after Commit,
+	// Rollback returns sql.ErrTxDone. The primary query/commit error wins.
+	defer func() { _ = tx.Rollback() }()
 	rows, err := tx.QueryContext(ctx, identities, currentPRInventoryLimit+1)
 	if err != nil {
 		return inventory, fmt.Errorf("discover current PR repositories: %w", err)

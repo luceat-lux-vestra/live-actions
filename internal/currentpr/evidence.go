@@ -1,6 +1,6 @@
-// Offline-only GraphQL shape experiment. No network, credentials, source
-// integration, or mutation API. Official schema shape is a design input;
-// these synthetic fixtures do not establish live schema/permission parity.
+// Typed GraphQL evidence validation. This package has no network client,
+// credentials or mutation API; transport and authority are caller-owned.
+// Synthetic fixtures do not establish deployment schema/permission parity.
 package currentpr
 
 import (
@@ -138,21 +138,26 @@ func (c *cursor) validate(total *int, info *PageInfo, n int, after string) error
 	if c.seenCount > c.total {
 		return unverified
 	}
+	return c.acceptPageBoundary(info, n)
+}
+
+func (c *cursor) acceptPageBoundary(info *PageInfo, n int) error {
 	if *info.HasNextPage {
 		if c.pages >= 5 || n == 0 || info.EndCursor == nil || *info.EndCursor == "" || c.previous[*info.EndCursor] || c.seenCount >= c.total {
 			return unverified
 		}
 		c.next = *info.EndCursor
 		c.previous[c.next] = true
-	} else {
-		if c.seenCount != c.total {
-			return unverified
-		}
-		c.done = true
-		c.next = ""
+		return nil
 	}
+	if c.seenCount != c.total {
+		return unverified
+	}
+	c.done = true
+	c.next = ""
 	return nil
 }
+
 func validSHA(sha string) bool { _, err := hex.DecodeString(sha); return len(sha) == 40 && err == nil }
 
 type Pull struct {
@@ -182,36 +187,51 @@ func (i *Inventory) add(raw []byte, after string) (err error) {
 	if i.Failed {
 		return unverified
 	}
-	var res PRResult
-	if json.Unmarshal(raw, &res) != nil || res.ID == "" || res.FullDatabaseID <= 0 || res.FullDatabaseID != i.Want.FullDatabaseID ||
-		!strings.EqualFold(res.NameWithOwner, i.Want.NameWithOwner) || res.PullRequests == nil || res.PullRequests.Nodes == nil {
-		return unverified
+	page, err := i.decodePage(raw)
+	if err != nil {
+		return err
 	}
-	if i.Want.ID == "" {
-		i.Want.ID = res.ID
-	}
-	if !res.Repo.exact(i.Want) {
-		return unverified
-	}
-	if err = i.pages.validate(res.PullRequests.TotalCount, res.PullRequests.PageInfo, len(res.PullRequests.Nodes), after); err != nil {
+	if err = i.pages.validate(page.TotalCount, page.PageInfo, len(page.Nodes), after); err != nil {
 		return err
 	}
 	if i.Numbers == nil {
 		i.Numbers = map[int]bool{}
 		i.Heads = map[string][]int{}
 	}
-	for _, pr := range res.PullRequests.Nodes {
-		if pr.Number <= 0 || i.Numbers[pr.Number] || pr.State != "OPEN" || !validSHA(pr.HeadRefOid) || pr.BaseRepository == nil || !pr.BaseRepository.exact(i.Want) {
-			return unverified
+	for _, pr := range page.Nodes {
+		if err = i.recordPull(pr); err != nil {
+			return err
 		}
-		i.Numbers[pr.Number] = true
-		if pr.HeadRepository == nil || !pr.HeadRepository.exact(i.Want) {
-			i.UnknownAssociations++
-			continue
-		}
-		sha := strings.ToLower(pr.HeadRefOid)
-		i.Heads[sha] = append(i.Heads[sha], pr.Number)
 	}
+	return nil
+}
+
+func (i *Inventory) decodePage(raw []byte) (*Connection[Pull], error) {
+	var res PRResult
+	if json.Unmarshal(raw, &res) != nil || res.ID == "" || res.FullDatabaseID <= 0 || res.FullDatabaseID != i.Want.FullDatabaseID ||
+		!strings.EqualFold(res.NameWithOwner, i.Want.NameWithOwner) || res.PullRequests == nil || res.PullRequests.Nodes == nil {
+		return nil, unverified
+	}
+	if i.Want.ID == "" {
+		i.Want.ID = res.ID
+	}
+	if !res.Repo.exact(i.Want) {
+		return nil, unverified
+	}
+	return res.PullRequests, nil
+}
+
+func (i *Inventory) recordPull(pr Pull) error {
+	if pr.Number <= 0 || i.Numbers[pr.Number] || pr.State != "OPEN" || !validSHA(pr.HeadRefOid) || pr.BaseRepository == nil || !pr.BaseRepository.exact(i.Want) {
+		return unverified
+	}
+	i.Numbers[pr.Number] = true
+	if pr.HeadRepository == nil || !pr.HeadRepository.exact(i.Want) {
+		i.UnknownAssociations++
+		return nil
+	}
+	sha := strings.ToLower(pr.HeadRefOid)
+	i.Heads[sha] = append(i.Heads[sha], pr.Number)
 	return nil
 }
 func (i Inventory) complete() bool { return !i.Failed && i.pages.done && i.UnknownAssociations == 0 }
@@ -337,16 +357,46 @@ func (h *Head) add(raw []byte, after string, receipts map[string]AppReceipt) (er
 	if h.Failed {
 		return unverified
 	}
+	ctx, err := h.decodePage(raw)
+	if err != nil {
+		return err
+	}
+	if err = h.acceptContextCounts(ctx); err != nil {
+		return err
+	}
+	if err = h.pages.validate(ctx.TotalCount, ctx.PageInfo, len(ctx.Nodes), after); err != nil {
+		return err
+	}
+	if h.nodeIDs == nil {
+		h.nodeIDs = map[string]bool{}
+		h.contexts = map[string]bool{}
+	}
+	for _, row := range ctx.Nodes {
+		if err = h.recordNode(row, receipts); err != nil {
+			return err
+		}
+	}
+	if h.checks > h.totalChecks || h.statuses > h.totalStatuses ||
+		(h.pages.done && (h.checks != h.totalChecks || h.statuses != h.totalStatuses)) {
+		return unverified
+	}
+	return nil
+}
+
+func (h *Head) decodePage(raw []byte) (*Contexts, error) {
 	var res HeadResult
 	if json.Unmarshal(raw, &res) != nil || !res.Repo.exact(h.Want) || !strings.EqualFold(res.NameWithOwner, h.Want.NameWithOwner) || res.Object == nil || res.Object.Type != "Commit" ||
 		!res.Object.Commit.matches(h.Want, h.SHA) || res.Object.StatusCheckRollup == nil {
-		return unverified
+		return nil, unverified
 	}
 	roll := res.Object.StatusCheckRollup
 	if roll.Commit == nil || !roll.Commit.matches(h.Want, h.SHA) || roll.Contexts == nil {
-		return unverified
+		return nil, unverified
 	}
-	ctx := roll.Contexts
+	return roll.Contexts, nil
+}
+
+func (h *Head) acceptContextCounts(ctx *Contexts) error {
 	if ctx.Nodes == nil || ctx.TotalCount == nil || ctx.CheckRunCount == nil || ctx.StatusContextCount == nil || *ctx.CheckRunCount < 0 || *ctx.StatusContextCount < 0 ||
 		*ctx.CheckRunCount > *ctx.TotalCount || *ctx.StatusContextCount != *ctx.TotalCount-*ctx.CheckRunCount {
 		return unverified
@@ -356,102 +406,120 @@ func (h *Head) add(raw []byte, after string, receipts map[string]AppReceipt) (er
 	}
 	h.totalChecks = *ctx.CheckRunCount
 	h.totalStatuses = *ctx.StatusContextCount
-	if err = h.pages.validate(ctx.TotalCount, ctx.PageInfo, len(ctx.Nodes), after); err != nil {
-		return err
-	}
-	if h.nodeIDs == nil {
-		h.nodeIDs = map[string]bool{}
-		h.contexts = map[string]bool{}
-	}
-	for _, row := range ctx.Nodes {
-		if row.ID == "" || h.nodeIDs[row.ID] {
-			return unverified
-		}
-		h.nodeIDs[row.ID] = true // opaque node ID; never decode or truncate
-		switch row.Type {
-		case "CheckRun":
-			if row.Repository == nil || !row.Repository.exact(h.Want) || row.CheckSuite == nil || !row.CheckSuite.Repository.exact(h.Want) || !row.CheckSuite.Commit.matches(h.Want, h.SHA) {
-				return unverified
-			}
-			h.checks++
-			native, unknown, appID := row.CheckSuite.App.classify(receipts)
-			label := "Unidentified provider"
-			if app := row.CheckSuite.App; app != nil && appID > 0 {
-				label = app.Name
-				if label == "" {
-					label = app.Slug
-				}
-				if label == "" {
-					label = "App " + strconv.FormatInt(appID, 10)
-				}
-			}
-			timingUnavailable := false
-			h.NativeUnknown = h.NativeUnknown || unknown
-			if row.Status != "COMPLETED" && (row.Conclusion != nil || row.CompletedAt != nil) {
-				return unverified
-			}
-			switch row.Status {
-			case "IN_PROGRESS":
-				h.Running++
-				if native {
-					h.NativeRunning++
-				}
-			case "QUEUED", "WAITING", "REQUESTED", "PENDING":
-				h.Pending++
-				if native {
-					h.NativePending++
-				}
-			case "COMPLETED":
-				if row.Conclusion == nil || row.CompletedAt == nil || row.CompletedAt.IsZero() {
-					return unverified
-				}
-				if row.StartedAt != nil && row.CompletedAt.Before(*row.StartedAt) {
-					if !(native && *row.Conclusion == "SKIPPED") {
-						return unverified
-					}
-					h.TimingUnavailable++ // verified native terminal status only; no duration
-					timingUnavailable = true
-				}
-				switch *row.Conclusion {
-				case "ACTION_REQUIRED", "CANCELLED", "FAILURE", "NEUTRAL", "SUCCESS", "SKIPPED", "STALE", "TIMED_OUT", "STARTUP_FAILURE":
-				default:
-					return unverified
-				}
-				h.Completed++
-				if native {
-					h.NativeCompleted++
-				}
-			default:
-				return unverified
-			}
-			h.Rows = append(h.Rows, CheckSample{row.ID, boundedLabel(row.Name), boundedLabel(label), row.Status, appID, native, unknown, timingUnavailable})
-		case "StatusContext":
-			context := strings.ToLower(row.Context)
-			if strings.TrimSpace(context) == "" || h.contexts[context] || row.Commit == nil || !row.Commit.matches(h.Want, h.SHA) {
-				return unverified
-			}
-			h.contexts[context] = true
-			h.statuses++
-			switch row.State {
-			case "PENDING":
-				h.StatusPending++
-			case "ERROR", "FAILURE", "SUCCESS":
-				h.StatusTerminal++
-			// EXPECTED is not proof of a published pending status.
-			default:
-				return unverified
-			}
-			h.StatusRows = append(h.StatusRows, StatusSample{row.ID, boundedLabel(row.Context), row.State})
-		default:
-			return unverified
-		}
-	}
-	if h.checks > h.totalChecks || h.statuses > h.totalStatuses ||
-		(h.pages.done && (h.checks != h.totalChecks || h.statuses != h.totalStatuses)) {
-		return unverified
-	}
 	return nil
 }
+
+func (h *Head) recordNode(row ContextNode, receipts map[string]AppReceipt) error {
+	if row.ID == "" || h.nodeIDs[row.ID] {
+		return unverified
+	}
+	h.nodeIDs[row.ID] = true // opaque node ID; never decode or truncate
+	switch row.Type {
+	case "CheckRun":
+		return h.recordCheckRun(row, receipts)
+	case "StatusContext":
+		return h.recordStatusContext(row)
+	default:
+		return unverified
+	}
+}
+
+func providerLabel(app *App, id int64) string {
+	if app == nil || id <= 0 {
+		return "Unidentified provider"
+	}
+	if app.Name != "" {
+		return app.Name
+	}
+	if app.Slug != "" {
+		return app.Slug
+	}
+	return "App " + strconv.FormatInt(id, 10)
+}
+
+func (h *Head) recordCheckRun(row ContextNode, receipts map[string]AppReceipt) error {
+	if row.Repository == nil || !row.Repository.exact(h.Want) || row.CheckSuite == nil || !row.CheckSuite.Repository.exact(h.Want) || !row.CheckSuite.Commit.matches(h.Want, h.SHA) {
+		return unverified
+	}
+	h.checks++
+	native, unknown, appID := row.CheckSuite.App.classify(receipts)
+	label := providerLabel(row.CheckSuite.App, appID)
+	h.NativeUnknown = h.NativeUnknown || unknown
+	timingUnavailable, err := h.recordCheckLifecycle(row, native)
+	if err != nil {
+		return err
+	}
+	h.Rows = append(h.Rows, CheckSample{row.ID, boundedLabel(row.Name), boundedLabel(label), row.Status, appID, native, unknown, timingUnavailable})
+	return nil
+}
+
+func (h *Head) recordCheckLifecycle(row ContextNode, native bool) (bool, error) {
+	if row.Status != "COMPLETED" && (row.Conclusion != nil || row.CompletedAt != nil) {
+		return false, unverified
+	}
+	switch row.Status {
+	case "IN_PROGRESS":
+		h.Running++
+		if native {
+			h.NativeRunning++
+		}
+	case "QUEUED", "WAITING", "REQUESTED", "PENDING":
+		h.Pending++
+		if native {
+			h.NativePending++
+		}
+	case "COMPLETED":
+		return h.recordCompletedCheck(row, native)
+	default:
+		return false, unverified
+	}
+	return false, nil
+}
+
+func (h *Head) recordCompletedCheck(row ContextNode, native bool) (bool, error) {
+	if row.Conclusion == nil || row.CompletedAt == nil || row.CompletedAt.IsZero() {
+		return false, unverified
+	}
+	timingUnavailable := false
+	if row.StartedAt != nil && row.CompletedAt.Before(*row.StartedAt) {
+		if !(native && *row.Conclusion == "SKIPPED") {
+			return false, unverified
+		}
+		h.TimingUnavailable++ // verified native terminal status only; no duration
+		timingUnavailable = true
+	}
+	switch *row.Conclusion {
+	case "ACTION_REQUIRED", "CANCELLED", "FAILURE", "NEUTRAL", "SUCCESS", "SKIPPED", "STALE", "TIMED_OUT", "STARTUP_FAILURE":
+	default:
+		return false, unverified
+	}
+	h.Completed++
+	if native {
+		h.NativeCompleted++
+	}
+	return timingUnavailable, nil
+}
+
+func (h *Head) recordStatusContext(row ContextNode) error {
+	context := strings.ToLower(row.Context)
+	if strings.TrimSpace(context) == "" || h.contexts[context] || row.Commit == nil || !row.Commit.matches(h.Want, h.SHA) {
+		return unverified
+	}
+	h.contexts[context] = true
+	h.statuses++
+	switch row.State {
+	case "PENDING":
+		h.StatusPending++
+	case "ERROR", "FAILURE", "SUCCESS":
+		h.StatusTerminal++
+	// EXPECTED is not proof of a published pending status.
+	default:
+		return unverified
+	}
+	h.StatusRows = append(h.StatusRows, StatusSample{row.ID, boundedLabel(row.Context), row.State})
+	return nil
+}
+
 func (h Head) complete(excludeNative bool) bool {
 	return !h.Failed && h.pages.done && (!excludeNative || !h.NativeUnknown)
 }

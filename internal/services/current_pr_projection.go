@@ -34,6 +34,28 @@ type CurrentPRProjection struct {
 	// alternate without making the new current projection starve it.
 	historyWideNext, tinyHistoryNext bool
 }
+
+// Allocate the current lane without displacing a deferred full history
+// opportunity or splitting a tiny allowance.
+func (p *CurrentPRProjection) allocateTurn(hasHistory, deferred, tiny bool) (int, bool) {
+	if hasHistory && deferred && p.historyWideNext {
+		p.historyWideNext = false
+		// Existing deferred history receives the whole physical allowance.
+		return 0, false
+	}
+	if hasHistory && tiny && p.tinyHistoryNext {
+		p.tinyHistoryNext = false
+		return 0, false
+	}
+	if hasHistory && tiny {
+		p.tinyHistoryNext = true
+	}
+	if hasHistory && !tiny {
+		return 4, true
+	}
+	return 0, true
+}
+
 type currentPRPublished struct {
 	view      *currentpr.View
 	ownership [32]byte

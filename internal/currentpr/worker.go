@@ -233,44 +233,73 @@ func sortedIDs[T any](m map[int64]T) []int64 {
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	return ids
 }
-func (w *Worker) selectTasks(repos map[int64]database.CurrentPRRepository, now time.Time, ttl time.Duration, max int, done map[int64]bool) ([]task, bool) {
+func (w *Worker) selectTasks(repos map[int64]database.CurrentPRRepository, now time.Time, ttl time.Duration, limit int, done map[int64]bool) ([]task, bool) {
 	// Complete HEAD work already discovered before opening more repositories.
-	tasks := []task{}
-	for _, id := range sortedIDs(w.pending) {
-		g := w.pending[id]
-		shas := []string{}
-		for sha, h := range g.heads {
-			if !h.Failed && !h.pages.done {
-				shas = append(shas, sha)
-			}
-		}
-		sort.Strings(shas)
-		for _, sha := range shas {
-			tasks = append(tasks, task{g.record, g, g.heads[sha]})
-			if len(tasks) == max {
-				return tasks, true
-			}
-		}
-	}
+	tasks := w.pendingHeadTasks(limit)
 	if len(tasks) > 0 {
 		return tasks, true
 	}
+	tasks = w.pendingInventoryTasks(limit)
+	if len(tasks) == limit {
+		return tasks, false
+	}
+	return w.newInventoryTasks(repos, now, ttl, limit, done, tasks), false
+}
+
+func (w *Worker) pendingHeadTasks(limit int) []task {
+	tasks := []task{}
+	for _, id := range sortedIDs(w.pending) {
+		g := w.pending[id]
+		for _, sha := range sortedHeadSHAs(g.heads) {
+			h := g.heads[sha]
+			if h.Failed || h.pages.done {
+				continue
+			}
+			tasks = append(tasks, task{g.record, g, h})
+			if len(tasks) == limit {
+				return tasks
+			}
+		}
+	}
+	return tasks
+}
+
+func (w *Worker) pendingInventoryTasks(limit int) []task {
+	tasks := []task{}
 	for _, id := range sortedIDs(w.pending) {
 		g := w.pending[id]
 		if !g.inventoryDone {
 			tasks = append(tasks, task{g.record, g, nil})
-			if len(tasks) == max {
-				return tasks, false
+			if len(tasks) == limit {
+				return tasks
 			}
 		}
 	}
+	return tasks
+}
+
+func sortedHeadSHAs(heads map[string]*Head) []string {
+	shas := make([]string, 0, len(heads))
+	for sha := range heads {
+		shas = append(shas, sha)
+	}
+	sort.Strings(shas)
+	return shas
+}
+
+func (w *Worker) roundRobinIDs(repos map[int64]database.CurrentPRRepository) []int64 {
 	ids := sortedIDs(repos)
-	// Round-robin starting after last completed/expired generation. Missing
-	// scope first, then proactive refresh with otherwise spare capacity.
+	// Round-robin starting after last completed/expired generation.
 	rotate := sort.Search(len(ids), func(i int) bool { return ids[i] > w.cursor })
 	if rotate < len(ids) {
 		ids = append(append([]int64{}, ids[rotate:]...), ids[:rotate]...)
 	}
+	return ids
+}
+
+func (w *Worker) newInventoryTasks(repos map[int64]database.CurrentPRRepository, now time.Time, ttl time.Duration, limit int, done map[int64]bool, tasks []task) []task {
+	ids := w.roundRobinIDs(repos)
+	// Missing scope first, then proactive refresh with otherwise spare capacity.
 	for phase := 0; phase < 2; phase++ {
 		for _, id := range ids {
 			if done[id] || w.pending[id] != nil {
@@ -288,15 +317,15 @@ func (w *Worker) selectTasks(repos map[int64]database.CurrentPRRepository, now t
 			g = newGeneration(r, now)
 			w.pending[id] = g
 			tasks = append(tasks, task{r, g, nil})
-			if len(tasks) == max {
-				return tasks, false
+			if len(tasks) == limit {
+				return tasks
 			}
 		}
 		if len(tasks) > 0 {
-			return tasks, false
+			return tasks
 		}
 	}
-	return tasks, false
+	return tasks
 }
 func (g *generation) enforceEvidenceCap() {
 	total := 0
@@ -372,8 +401,8 @@ func (w *Worker) observeRate(body []byte, now time.Time) bool {
 // Advance operates on one owner's single shared wire turn with caller-held
 // age/cadence and read-only authority. The reader MUST enforce remaining
 // physical dispatches before delegating, not discover a breach afterward.
-// Reserve leaves existing history capacity for the caller; no independent
-// worker, real client or automatic API invocation is supplied by this slice.
+// Reserve leaves existing history capacity for the caller. This worker has
+// no independent HTTP client, credentials, or automatic polling loop.
 func (w *Worker) Advance(ctx context.Context, inv database.CurrentPRRepositoryInventory, read BoundedReader, clock func() time.Time, ttl time.Duration, wireBudget, reserve int, receipts map[string]AppReceipt) (int, error) {
 	if read == nil || clock == nil || ttl <= 0 || wireBudget < 0 || wireBudget > maxWireTurn || reserve < 0 || reserve > wireBudget {
 		return 0, unverified
@@ -387,25 +416,9 @@ func (w *Worker) Advance(ctx context.Context, inv database.CurrentPRRepositoryIn
 		}
 		now := clock().UTC()
 		w.reconcileScope(repos, now, ttl)
-		aliasLimit := maxAliases
-		if w.rate.valid(now) && !w.rate.reserveAvailable(now) {
+		aliasLimit := w.aliasAllowance(now, used)
+		if aliasLimit < 1 {
 			return used, nil
-		}
-		if !w.rateTrusted || !w.rate.valid(now) {
-			// A cold, bounded, single-alias query obtains rate evidence. No
-			// subsequent query is allowed on missing/low/malformed evidence.
-			if used > 0 {
-				return used, nil
-			}
-			aliasLimit = 1
-		} else {
-			available := w.rate.Remaining - max(100, w.rate.Limit/5)
-			// This is a conservative planning allowance from actual sampled
-			// cost, not a promise of future provider charging.
-			aliasLimit = min(aliasLimit, available/max(1, w.rateCostCeiling))
-			if aliasLimit < 1 {
-				return used, nil
-			}
 		}
 		tasks, heads := w.selectTasks(repos, now, ttl, aliasLimit, done)
 		if len(tasks) == 0 {
@@ -416,65 +429,96 @@ func (w *Worker) Advance(ctx context.Context, inv database.CurrentPRRepositoryIn
 			w.rateTrusted = false
 			return used, err
 		}
-		remaining := wireBudget - reserve - used
-		page, err := read(ctx, request, remaining)
-		if page.ActualDispatches < 0 || page.ActualDispatches > remaining {
-			// Report the entire caller turn unavailable, not a trustworthy
-			// observed count. Never let a caller reuse the history reserve
-			// after the reader reports impossible physical accounting.
-			w.rateTrusted = false
-			return wireBudget, ErrInvalidDispatchAccounting
-		}
-		used += page.ActualDispatches
-		if err != nil || ctx.Err() != nil {
-			w.rateTrusted = false
-			if ctx.Err() != nil {
-				return used, ctx.Err()
-			}
-			// Transport/shared backoff consumes actual dispatch but does not
-			// turn an unfinished alias into a negative repository result.
-			return used, err
-		}
-		if page.ActualDispatches <= 0 {
-			w.rateTrusted = false
-			return wireBudget, ErrInvalidDispatchAccounting
-		}
-		if len(page.Body) > maxBody {
-			w.rateTrusted = false
-			return used, unverified
-		}
-		canContinue := w.observeRate(page.Body, clock().UTC())
-		qualified, err := qualifiedAliases(page.Body, request.Aliases)
+		var qualified map[string]json.RawMessage
+		var canContinue bool
+		used, qualified, canContinue, err = w.readQualifiedBatch(ctx, read, request, wireBudget, reserve, used, clock)
 		if err != nil {
-			w.rateTrusted = false
 			return used, err
 		}
-		for i, t := range tasks {
-			data := qualified[request.Aliases[i]]
-			if heads {
-				if len(data) == 0 {
-					t.head.Failed = true
-				} else {
-					_ = t.head.add(data, t.head.pages.next, receipts)
-				}
-				t.repo.enforceEvidenceCap()
-			} else {
-				if len(data) == 0 {
-					t.repo.inventory.Failed = true
-				} else {
-					_ = t.repo.inventory.add(data, t.repo.inventory.pages.next)
-				}
-				if t.repo.inventory.Failed || t.repo.inventory.pages.done {
-					t.repo.setupHeads()
-				}
-			}
-		}
+		applyQualifiedBatch(tasks, heads, request, qualified, receipts)
 		w.finish(clock().UTC(), done)
 		if !canContinue {
 			return used, nil
 		}
 	}
 	return used, nil
+}
+
+func (w *Worker) aliasAllowance(now time.Time, used int) int {
+	if w.rate.valid(now) && !w.rate.reserveAvailable(now) {
+		return 0
+	}
+	if !w.rateTrusted || !w.rate.valid(now) {
+		// A cold, bounded single-alias query obtains rate evidence. No
+		// subsequent query is allowed on missing/low/malformed evidence.
+		if used > 0 {
+			return 0
+		}
+		return 1
+	}
+	available := w.rate.Remaining - max(100, w.rate.Limit/5)
+	// Conservative planning allowance from actual sampled cost, not a
+	// promise of future provider charging.
+	return min(maxAliases, available/max(1, w.rateCostCeiling))
+}
+
+func (w *Worker) readQualifiedBatch(ctx context.Context, read BoundedReader, request BatchRequest, wireBudget, reserve, used int, clock func() time.Time) (int, map[string]json.RawMessage, bool, error) {
+	remaining := wireBudget - reserve - used
+	page, err := read(ctx, request, remaining)
+	if page.ActualDispatches < 0 || page.ActualDispatches > remaining {
+		// An impossible physical accounting report invalidates the whole
+		// caller turn, even its reserved history capacity.
+		w.rateTrusted = false
+		return wireBudget, nil, false, ErrInvalidDispatchAccounting
+	}
+	used += page.ActualDispatches
+	if err != nil || ctx.Err() != nil {
+		w.rateTrusted = false
+		if ctx.Err() != nil {
+			return used, nil, false, ctx.Err()
+		}
+		// Refusal consumes actual dispatch but does not make an unfinished
+		// alias a negative repository result.
+		return used, nil, false, err
+	}
+	if page.ActualDispatches <= 0 {
+		w.rateTrusted = false
+		return wireBudget, nil, false, ErrInvalidDispatchAccounting
+	}
+	if len(page.Body) > maxBody {
+		w.rateTrusted = false
+		return used, nil, false, unverified
+	}
+	canContinue := w.observeRate(page.Body, clock().UTC())
+	qualified, err := qualifiedAliases(page.Body, request.Aliases)
+	if err != nil {
+		w.rateTrusted = false
+		return used, nil, false, err
+	}
+	return used, qualified, canContinue, nil
+}
+
+func applyQualifiedBatch(tasks []task, heads bool, request BatchRequest, qualified map[string]json.RawMessage, receipts map[string]AppReceipt) {
+	for i, t := range tasks {
+		data := qualified[request.Aliases[i]]
+		if heads {
+			if len(data) == 0 {
+				t.head.Failed = true
+			} else {
+				_ = t.head.add(data, t.head.pages.next, receipts)
+			}
+			t.repo.enforceEvidenceCap()
+			continue
+		}
+		if len(data) == 0 {
+			t.repo.inventory.Failed = true
+		} else {
+			_ = t.repo.inventory.add(data, t.repo.inventory.pages.next)
+		}
+		if t.repo.inventory.Failed || t.repo.inventory.pages.done {
+			t.repo.setupHeads()
+		}
+	}
 }
 
 // Reset invalidates all samples when the trusted app-ownership evidence set
@@ -487,11 +531,11 @@ func (w *Worker) Reset() { w.pending = nil; w.finished = nil; w.cursor = 0 }
 type View struct{ finished map[int64]*generation }
 
 func (w *Worker) View() *View {
-	copy := map[int64]*generation{}
+	finished := map[int64]*generation{}
 	for id, g := range w.finished {
-		copy[id] = g
+		finished[id] = g
 	}
-	return &View{finished: copy}
+	return &View{finished: finished}
 }
 
 type Coverage struct {
@@ -552,6 +596,37 @@ func (w *Worker) Summary(inv database.CurrentPRRepositoryInventory, now time.Tim
 	return w.View().Summary(inv, now, ttl, 0, 0, excludeNative, true)
 }
 func (v *View) Summary(inv database.CurrentPRRepositoryInventory, now time.Time, ttl time.Duration, repoID, appID int64, excludeNative, appOwnershipCurrent bool) Summary {
+	repos, cov, options := summaryScope(inv, repoID)
+	s := Summary{Checks: cov, Statuses: cov, Active: []CheckPreview{}, PendingStatuses: []StatusPreview{}, Providers: []ProviderOption{}, RepositoryOptions: options, AppOwnershipCurrent: appOwnershipCurrent}
+	opts := map[int64]string{}
+	for _, id := range sortedIDs(repos) {
+		r := repos[id]
+		var g *generation
+		if v != nil {
+			g = v.finished[id]
+		}
+		if g == nil || !g.fresh(r, now, ttl) {
+			s.Checks.Complete = false
+			s.Statuses.Complete = false
+			s.Checks.UnknownRepositories++
+			s.Statuses.UnknownRepositories++
+			continue
+		}
+		s.appendRepositorySummary(r, g, appID, excludeNative, appOwnershipCurrent, opts)
+	}
+	if !appOwnershipCurrent {
+		s.Checks.Complete = false
+	}
+	for _, id := range sortedIDs(opts) {
+		if len(s.Providers) >= providerOptionLimit {
+			break
+		}
+		s.Providers = append(s.Providers, ProviderOption{id, opts[id]})
+	}
+	return s
+}
+
+func summaryScope(inv database.CurrentPRRepositoryInventory, repoID int64) (map[int64]database.CurrentPRRepository, Coverage, []RepositoryOption) {
 	repos, unknown, valid := repoScope(inv)
 	// Numeric options come from the entire admitted identity scope, not
 	// historical check runs or the currently selected repository/app.
@@ -574,103 +649,95 @@ func (v *View) Summary(inv database.CurrentPRRepositoryInventory, now time.Time,
 		valid = ok
 		truncated = false
 	}
-	cov := Coverage{Repositories: count, UnknownRepositories: unknown, Complete: valid, Truncated: truncated}
-	s := Summary{Checks: cov, Statuses: cov, Active: []CheckPreview{}, PendingStatuses: []StatusPreview{}, Providers: []ProviderOption{}, RepositoryOptions: options, AppOwnershipCurrent: appOwnershipCurrent}
-	opts := map[int64]string{}
-	for _, id := range sortedIDs(repos) {
-		r := repos[id]
-		var g *generation
-		if v != nil {
-			g = v.finished[id]
-		}
-		if g == nil || !g.fresh(r, now, ttl) {
-			s.Checks.Complete = false
-			s.Statuses.Complete = false
-			s.Checks.UnknownRepositories++
-			s.Statuses.UnknownRepositories++
-			continue
-		}
-		cOK, stOK := g.inventory.complete() && appOwnershipCurrent, g.inventory.complete()
-		shas := []string{}
-		for sha := range g.heads {
-			shas = append(shas, sha)
-		}
-		sort.Strings(shas)
-		for _, sha := range shas {
-			h := g.heads[sha]
-			s.Checks.Heads++
-			s.Statuses.Heads++
-			ok := h.complete(false) && appOwnershipCurrent
-			sok := h.complete(false)
-			selected := []CheckSample{}
-			if ok {
-				for _, row := range h.Rows {
-					if excludeNative && row.NativeUnknown && (appID == 0 || appID == row.AppID) {
-						ok = false
-					}
-					if !row.NativeUnknown || !excludeNative {
-						if _, exists := opts[row.AppID]; !exists {
-							opts[row.AppID] = row.Provider
-						}
-					}
-					if (appID == 0 || appID == row.AppID) && (!excludeNative || !row.Native) {
-						selected = append(selected, row)
-					}
-				}
-			}
-			cOK = cOK && ok
-			stOK = stOK && sok
-			if ok {
-				s.Checks.FreshHeads++
-				for _, row := range h.Rows {
-					if row.TimingUnavailable && (appID == 0 || appID == row.AppID) {
-						s.Checks.TimingUnavailable++
-					}
-				}
-				for _, row := range selected {
-					switch row.Status {
-					case "IN_PROGRESS":
-						s.Checks.Running++
-					case "COMPLETED":
-						s.Checks.Terminal++
-					default:
-						s.Checks.Pending++
-					}
-					if row.Status != "COMPLETED" && len(s.Active) < previewLimit {
-						numbers := append([]int(nil), g.inventory.Heads[sha]...)
-						sort.Ints(numbers)
-						s.Active = append(s.Active, CheckPreview{id, r.Name, sha, numbers, row.NodeID, row.Name, row.AppID, row.Provider, row.Status})
-					}
-				}
-			}
-			if sok {
-				s.Statuses.FreshHeads++
-				for _, row := range h.StatusRows {
-					if row.State == "PENDING" {
-						s.Statuses.Pending++
-						if len(s.PendingStatuses) < previewLimit {
-							s.PendingStatuses = append(s.PendingStatuses, StatusPreview{id, r.Name, sha, row.NodeID, row.Context, row.State})
-						}
-					} else {
-						s.Statuses.Terminal++
-					}
-				}
-			}
-		}
-		update(&s.Checks, cOK, g.started)
-		update(&s.Statuses, stOK, g.started)
-	}
-	if !appOwnershipCurrent {
-		s.Checks.Complete = false
-	}
-	for _, id := range sortedIDs(opts) {
-		if len(s.Providers) >= providerOptionLimit {
-			break
-		}
-		s.Providers = append(s.Providers, ProviderOption{id, opts[id]})
-	}
-	return s
+	return repos, Coverage{Repositories: count, UnknownRepositories: unknown, Complete: valid, Truncated: truncated}, options
 }
+
+func (s *Summary) appendRepositorySummary(r database.CurrentPRRepository, g *generation, appID int64, excludeNative, appOwnershipCurrent bool, opts map[int64]string) {
+	cOK, stOK := g.inventory.complete() && appOwnershipCurrent, g.inventory.complete()
+	for _, sha := range sortedHeadSHAs(g.heads) {
+		h := g.heads[sha]
+		s.Checks.Heads++
+		s.Statuses.Heads++
+		ok := s.appendCheckSummary(r, sha, g, h, appID, excludeNative, appOwnershipCurrent, opts)
+		sok := s.appendStatusSummary(r, sha, h)
+		cOK = cOK && ok
+		stOK = stOK && sok
+	}
+	update(&s.Checks, cOK, g.started)
+	update(&s.Statuses, stOK, g.started)
+}
+
+// Selection preserves provider options from the qualified source, even
+// when an unknown native owner makes the selected check scope unverified.
+func selectCheckRows(h *Head, appID int64, excludeNative bool, opts map[int64]string) ([]CheckSample, bool) {
+	selected := []CheckSample{}
+	ok := true
+	for _, row := range h.Rows {
+		if excludeNative && row.NativeUnknown && (appID == 0 || appID == row.AppID) {
+			ok = false
+		}
+		if !row.NativeUnknown || !excludeNative {
+			if _, exists := opts[row.AppID]; !exists {
+				opts[row.AppID] = row.Provider
+			}
+		}
+		if (appID == 0 || appID == row.AppID) && (!excludeNative || !row.Native) {
+			selected = append(selected, row)
+		}
+	}
+	return selected, ok
+}
+
+func (s *Summary) appendCheckSummary(r database.CurrentPRRepository, sha string, g *generation, h *Head, appID int64, excludeNative, appOwnershipCurrent bool, opts map[int64]string) bool {
+	if !h.complete(false) || !appOwnershipCurrent {
+		return false
+	}
+	selected, ok := selectCheckRows(h, appID, excludeNative, opts)
+	if !ok {
+		return false
+	}
+	s.Checks.FreshHeads++
+	for _, row := range h.Rows {
+		if row.TimingUnavailable && (appID == 0 || appID == row.AppID) {
+			s.Checks.TimingUnavailable++
+		}
+	}
+	for _, row := range selected {
+		switch row.Status {
+		case "IN_PROGRESS":
+			s.Checks.Running++
+		case "COMPLETED":
+			s.Checks.Terminal++
+		default:
+			s.Checks.Pending++
+		}
+		if row.Status != "COMPLETED" && len(s.Active) < previewLimit {
+			numbers := append([]int(nil), g.inventory.Heads[sha]...)
+			sort.Ints(numbers)
+			s.Active = append(s.Active, CheckPreview{r.ID, r.Name, sha, numbers, row.NodeID, row.Name, row.AppID, row.Provider, row.Status})
+		}
+	}
+	return true
+}
+
+func (s *Summary) appendStatusSummary(r database.CurrentPRRepository, sha string, h *Head) bool {
+	if !h.complete(false) {
+		return false
+	}
+	s.Statuses.FreshHeads++
+	for _, row := range h.StatusRows {
+		if row.State == "PENDING" {
+			s.Statuses.Pending++
+			if len(s.PendingStatuses) < previewLimit {
+				s.PendingStatuses = append(s.PendingStatuses, StatusPreview{r.ID, r.Name, sha, row.NodeID, row.Context, row.State})
+			}
+		} else {
+			s.Statuses.Terminal++
+		}
+	}
+	return true
+}
+
 func update(c *Coverage, ok bool, oldest time.Time) {
 	if c.Oldest == nil || oldest.Before(*c.Oldest) {
 		sample := oldest

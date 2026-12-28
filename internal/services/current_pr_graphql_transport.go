@@ -28,23 +28,12 @@ func (r *RunReconciler) currentGraphQLReader(client *http.Client, shared *capped
 		if r.externalTime().Before(r.retryAt) {
 			return page, currentpr.ErrSharedBackoff
 		}
-		if remaining <= 0 || remaining > shared.remaining || len(request.Aliases) < 1 || len(request.Aliases) > 5 ||
-			!strings.HasPrefix(request.Query, "query CurrentPRInventory(") || strings.Contains(request.Query, "mutation") {
-			return page, fmt.Errorf("invalid internal current PR query envelope")
+		req, err := r.currentGraphQLRequest(ctx, request, remaining, shared.remaining)
+		if err != nil {
+			return page, err
 		}
-		encoded, err := json.Marshal(map[string]any{"query": request.Query, "variables": request.Variables})
-		if err != nil || len(encoded) > 64<<10 {
-			return page, fmt.Errorf("invalid current PR query body")
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.apiBase+"/graphql", bytes.NewReader(encoded))
-		if err != nil || !r.isCurrentGraphQLDispatch(req) {
-			return page, fmt.Errorf("invalid fixed GraphQL route")
-		}
-		req.Header.Set("Authorization", "Bearer "+r.token)
-		req.Header.Set("Accept", "application/vnd.github+json")
-		req.Header.Set("Content-Type", "application/json")
-		// Keep exact physical dispatch accounting and reserve on the shared
-		// transport. GraphQL's fixed POST never follows a redirect.
+		// Exact physical dispatch accounting and reserve remain shared.
+		// GraphQL's fixed POST never follows a redirect.
 		c := *client
 		c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		c.Transport = &cappedExternalCheckTransport{next: shared, remaining: remaining}
@@ -64,31 +53,55 @@ func (r *RunReconciler) currentGraphQLReader(client *http.Client, shared *capped
 			}
 			return page, fmt.Errorf("current PR lookup transport unavailable")
 		}
-		defer resp.Body.Close()
-		// Explicit provider retry guidance is shared across current and
-		// historical lookups, even on non-rate-specific HTTP responses.
-		if resp.Header.Get("Retry-After") != "" {
+		return r.readCurrentGraphQLResponse(resp, page)
+	}
+}
+
+func (r *RunReconciler) currentGraphQLRequest(ctx context.Context, request currentpr.BatchRequest, remaining, sharedRemaining int) (*http.Request, error) {
+	if remaining <= 0 || remaining > sharedRemaining || len(request.Aliases) < 1 || len(request.Aliases) > 5 ||
+		!strings.HasPrefix(request.Query, "query CurrentPRInventory(") || strings.Contains(request.Query, "mutation") {
+		return nil, fmt.Errorf("invalid internal current PR query envelope")
+	}
+	encoded, err := json.Marshal(map[string]any{"query": request.Query, "variables": request.Variables})
+	if err != nil || len(encoded) > 64<<10 {
+		return nil, fmt.Errorf("invalid current PR query body")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.apiBase+"/graphql", bytes.NewReader(encoded))
+	if err != nil || !r.isCurrentGraphQLDispatch(req) {
+		return nil, fmt.Errorf("invalid fixed GraphQL route")
+	}
+	req.Header.Set("Authorization", "Bearer "+r.token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Content-Type", "application/json")
+	return req, nil
+}
+
+func (r *RunReconciler) readCurrentGraphQLResponse(resp *http.Response, page currentpr.BatchPage) (currentpr.BatchPage, error) {
+	defer resp.Body.Close()
+	// Explicit provider retry guidance is shared across current and
+	// historical lookups, even on non-rate-specific HTTP responses.
+	if resp.Header.Get("Retry-After") != "" {
+		r.applyReconciliationRateBackoff(resp)
+		return page, currentpr.ErrSharedBackoff
+	}
+	if resp.StatusCode != http.StatusOK {
+		if isReconciliationRateLimited(resp) {
 			r.applyReconciliationRateBackoff(resp)
 			return page, currentpr.ErrSharedBackoff
 		}
-		if resp.StatusCode != http.StatusOK {
-			if isReconciliationRateLimited(resp) {
-				r.applyReconciliationRateBackoff(resp)
-				return page, currentpr.ErrSharedBackoff
-			}
-			return page, fmt.Errorf("current PR lookup HTTP %d", resp.StatusCode)
-		}
-		if resource := resp.Header.Get("X-RateLimit-Resource"); len(resp.Header.Values("X-RateLimit-Resource")) > 1 || (resource != "" && resource != "graphql") {
-			return page, fmt.Errorf("current PR lookup rate category unverified")
-		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, maxReconciliationResponseBytes+1))
-		if err != nil || len(body) > maxReconciliationResponseBytes {
-			return page, fmt.Errorf("current PR response unavailable or oversized")
-		}
-		page.Body = body
-		return page, nil
+		return page, fmt.Errorf("current PR lookup HTTP %d", resp.StatusCode)
 	}
+	if resource := resp.Header.Get("X-RateLimit-Resource"); len(resp.Header.Values("X-RateLimit-Resource")) > 1 || (resource != "" && resource != "graphql") {
+		return page, fmt.Errorf("current PR lookup rate category unverified")
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReconciliationResponseBytes+1))
+	if err != nil || len(body) > maxReconciliationResponseBytes {
+		return page, fmt.Errorf("current PR response unavailable or oversized")
+	}
+	page.Body = body
+	return page, nil
 }
+
 func (r *RunReconciler) applyCurrentGraphQLBodyBackoff() {
 	// HTTP 200 GraphQL shared rate errors may lack Retry-After. Use the
 	// existing minimum backoff cadence and never shorten a stronger one.

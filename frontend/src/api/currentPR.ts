@@ -11,18 +11,26 @@ export function currentIdentity(v: unknown, unclassified = false): v is string {
   return typeof v === 'string' && ((unclassified && v === '-1') || (/^[1-9][0-9]{0,18}$/.test(v) && BigInt(v) <= maxID))
 }
 
-function coverage(v: unknown, at: number, ttl: number): v is CurrentPRCoverage {
-  if (!isObj(v)) return false
-  const keys = ['running', 'pending', 'terminal', 'repositories', 'fresh_repositories', 'unknown_repositories', 'known_heads', 'fresh_heads', 'timing_unavailable'] as const
-  if (!keys.every(k => nonnegative(v[k])) || typeof v.complete !== 'boolean' || typeof v.truncated !== 'boolean') return false
-  const c = v as unknown as CurrentPRCoverage
-  if (c.fresh_repositories + c.unknown_repositories !== c.repositories || c.fresh_heads > c.known_heads) return false
-  if (c.fresh_heads === 0 && (c.running > 0 || c.pending > 0 || c.terminal > 0 || c.timing_unavailable > 0)) return false
-  if (c.complete && (c.truncated || c.unknown_repositories !== 0 || c.fresh_heads !== c.known_heads || c.repositories === 0)) return false
-  if (c.oldest_sample === null) return !c.complete && c.fresh_repositories === 0 && c.fresh_heads === 0 && c.running === 0 && c.pending === 0 && c.terminal === 0
-  if (!time(c.oldest_sample)) return false
-  const age = at - Date.parse(c.oldest_sample)
+const coverageCountKeys = ['running', 'pending', 'terminal', 'repositories', 'fresh_repositories', 'unknown_repositories', 'known_heads', 'fresh_heads', 'timing_unavailable'] as const
+
+function coverageCountsMatch(sample: CurrentPRCoverage): boolean {
+  if (sample.fresh_repositories + sample.unknown_repositories !== sample.repositories || sample.fresh_heads > sample.known_heads) return false
+  if (sample.fresh_heads === 0 && (sample.running > 0 || sample.pending > 0 || sample.terminal > 0 || sample.timing_unavailable > 0)) return false
+  return !sample.complete || (!sample.truncated && sample.unknown_repositories === 0 && sample.fresh_heads === sample.known_heads && sample.repositories !== 0)
+}
+
+function coverageAgeQualified(sample: CurrentPRCoverage, at: number, ttl: number): boolean {
+  if (sample.oldest_sample === null) return !sample.complete && sample.fresh_repositories === 0 && sample.fresh_heads === 0 && sample.running === 0 && sample.pending === 0 && sample.terminal === 0
+  if (!time(sample.oldest_sample)) return false
+  const age = at - Date.parse(sample.oldest_sample)
   return age >= 0 && age < ttl
+}
+
+function coverage(value: unknown, at: number, ttl: number): value is CurrentPRCoverage {
+  if (!isObj(value)) return false
+  if (!coverageCountKeys.every(key => nonnegative(value[key])) || typeof value.complete !== 'boolean' || typeof value.truncated !== 'boolean') return false
+  const sample = value as unknown as CurrentPRCoverage
+  return coverageCountsMatch(sample) && coverageAgeQualified(sample, at, ttl)
 }
 
 function option(v: unknown, provider: boolean): v is CurrentIdentityOption {
@@ -51,20 +59,32 @@ function matchesCheckPreview(coverage: CurrentPRCoverage, preview: CurrentCheckP
       : running <= coverage.running && pending <= coverage.pending)
 }
 
+type CurrentHeader = Record<string, unknown> & { enabled: true; as_of: string; freshness_seconds: number; app_ownership_current: boolean }
+
+function currentHeader(value: unknown): value is CurrentHeader {
+  return isObj(value) && value.enabled === true && time(value.as_of) && nonnegative(value.freshness_seconds) &&
+    value.freshness_seconds !== 0 && typeof value.app_ownership_current === 'boolean'
+}
+
+function qualifiedCheckRows(sample: CurrentPRCoverage, rows: unknown): boolean {
+  return Array.isArray(rows) && rows.length <= 25 && rows.every(check) && matchesCheckPreview(sample, rows)
+}
+
+function qualifiedStatusRows(sample: CurrentPRCoverage, rows: unknown): boolean {
+  return Array.isArray(rows) && rows.length <= 25 && rows.every(status) &&
+    sample.running === 0 && sample.timing_unavailable === 0 && rows.length === Math.min(25, sample.pending)
+}
+
 // Never let an older/incomplete/malformed wire response turn into a
 // qualified zero. Disabled servers need not expose the new schema.
-export function decodeCurrentPR(v: unknown): CurrentPRSummary {
-  if (isObj(v) && v.enabled === false) return { enabled: false }
-  if (!isObj(v) || v.enabled !== true || !time(v.as_of) || !nonnegative(v.freshness_seconds) || v.freshness_seconds === 0 ||
-      typeof v.app_ownership_current !== 'boolean' ||
-      !coverage(v.checks, Date.parse(v.as_of), v.freshness_seconds * 1000) ||
-      !coverage(v.commit_statuses, Date.parse(v.as_of), v.freshness_seconds * 1000) ||
-      !options(v.providers, true) || !options(v.repository_options, false) ||
-      !Array.isArray(v.active_checks) || v.active_checks.length > 25 || !v.active_checks.every(check) ||
-      !Array.isArray(v.pending_statuses) || v.pending_statuses.length > 25 || !v.pending_statuses.every(status) ||
-      !matchesCheckPreview(v.checks, v.active_checks) ||
-      v.commit_statuses.running !== 0 || v.commit_statuses.timing_unavailable !== 0 ||
-      v.pending_statuses.length !== Math.min(25, v.commit_statuses.pending) ||
-      (!v.app_ownership_current && v.checks.complete)) throw new Error('Current PR projection evidence unavailable.')
-  return v as CurrentPRSummary
+export function decodeCurrentPR(value: unknown): CurrentPRSummary {
+  if (isObj(value) && value.enabled === false) return { enabled: false }
+  if (!currentHeader(value)) throw new Error('Current PR projection evidence unavailable.')
+  const at = Date.parse(value.as_of)
+  const ttl = value.freshness_seconds * 1000
+  if (!coverage(value.checks, at, ttl) || !coverage(value.commit_statuses, at, ttl) ||
+      !options(value.providers, true) || !options(value.repository_options, false) ||
+      !qualifiedCheckRows(value.checks, value.active_checks) || !qualifiedStatusRows(value.commit_statuses, value.pending_statuses) ||
+      (!value.app_ownership_current && value.checks.complete)) throw new Error('Current PR projection evidence unavailable.')
+  return value as CurrentPRSummary
 }
