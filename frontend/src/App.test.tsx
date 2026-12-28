@@ -11,7 +11,15 @@ const { getRepositories, getMetrics, initCsrf, useSSE } = vi.hoisted(() => ({
 
 vi.mock('./api/client', () => ({ getRepositories, getMetrics, initCsrf }))
 vi.mock('./hooks/useSSE', () => ({ useSSE }))
-vi.mock('./components/Sidebar', () => ({ Sidebar: () => null }))
+vi.mock('./components/Sidebar', () => ({
+  Sidebar: ({ onNavigate }: { onNavigate: (page: 'dashboard' | 'external-checks' | 'failures' | 'labels') => void }) =>
+    <nav>
+      <button onClick={() => onNavigate('dashboard')}>Navigate Dashboard</button>
+      <button onClick={() => onNavigate('external-checks')}>Navigate External Dashboard</button>
+      <button onClick={() => onNavigate('failures')}>Navigate Failures</button>
+      <button onClick={() => onNavigate('labels')}>Navigate Labels</button>
+    </nav>,
+}))
 vi.mock('./components/MetricsCards', () => ({
   MetricsCards: ({ running, queued, runningRuns, queuedRuns }: {
     running: number | null; queued: number | null; runningRuns: number | null; queuedRuns: number | null
@@ -35,6 +43,51 @@ function deferred<T>() {
   })
   return { promise, resolve, reject }
 }
+
+describe('URL navigation', () => {
+  beforeEach(() => {
+    window.history.replaceState(null, '', '/')
+    initCsrf.mockResolvedValue(undefined)
+    getRepositories.mockResolvedValue({ repositories: [] })
+    getMetrics.mockResolvedValue({})
+    useSSE.mockReturnValue({ connected: true })
+  })
+  afterEach(() => {
+    cleanup()
+    window.history.replaceState(null, '', '/')
+    vi.resetAllMocks()
+  })
+
+  it('opens a bookmarked page and restores the page on Back and Forward', async () => {
+    window.history.replaceState(null, '', '/#/external-checks?tab=statuses')
+    render(<App />)
+    expect(screen.getByRole('heading', { name: 'External Dashboard' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Navigate Failures' }))
+    expect(window.location.hash).toBe('#/failures')
+    expect(screen.getByRole('heading', { name: 'Failure Analytics' })).toBeInTheDocument()
+    window.history.back()
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'External Dashboard' })).toBeInTheDocument())
+    expect(window.location.hash).toBe('#/external-checks?tab=statuses')
+    window.history.forward()
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Failure Analytics' })).toBeInTheDocument())
+  })
+
+  it('keeps navigation on the allowed internal page when the fragment is invalid', async () => {
+    window.history.replaceState(null, '', '/#//invalid.example')
+    render(<App />)
+    await waitFor(() => expect(getRepositories).toHaveBeenCalledOnce())
+    expect(screen.getByRole('heading', { name: 'Dashboard' })).toBeInTheDocument()
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Navigate External Dashboard' }))
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    expect(window.location.hash).toBe('#/external-checks')
+    expect(screen.getByRole('heading', { name: 'External Dashboard' })).toBeInTheDocument()
+    const length = window.history.length
+    fireEvent.click(screen.getByRole('button', { name: 'Navigate External Dashboard' }))
+    expect(window.history.length).toBe(length)
+  })
+})
 
 describe('repository picker', () => {
   beforeEach(() => {

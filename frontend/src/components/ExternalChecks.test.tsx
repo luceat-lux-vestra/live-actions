@@ -31,6 +31,7 @@ const state: CheckRunState = {
 
 describe('ExternalChecks', () => {
   beforeEach(() => {
+    window.history.replaceState(null, '', '/')
     getExternalCheckSummary.mockResolvedValue({ running: 3, pending: 2, stale: 1, unknown: 0, completed: 120, active: [] })
     getCheckRunOptions.mockResolvedValue({
       repositories: [{ id: 12, label: 'owner/repo' }],
@@ -47,9 +48,69 @@ describe('ExternalChecks', () => {
   })
   afterEach(() => {
     cleanup()
+    window.history.replaceState(null, '', '/')
     vi.resetAllMocks()
   })
 
+
+  it('restores applied check filters on a fresh mount and resets transient pagination', async () => {
+    window.history.replaceState(null, '', '/#/external-checks?repo=12&app=88&status=completed&native=1')
+    const { unmount } = render(<ExternalChecks ready refreshSignal={0} connected />)
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ repositoryId: '12', appId: '88', status: 'completed', includeNative: true, beforeId: '0' }), expect.any(AbortSignal),
+    ))
+    expect(screen.getByLabelText('Repository')).toHaveValue('12')
+    expect(screen.getByLabelText('Provider')).toHaveValue('88')
+    expect(screen.getByLabelText('Native status')).toHaveValue('completed')
+    expect(screen.getByLabelText('Include native Actions')).toBeChecked()
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(expect.objectContaining({ beforeId: '1' }), expect.any(AbortSignal)))
+    unmount()
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(expect.objectContaining({ repositoryId: '12', appId: '88', beforeId: '0' }), expect.any(AbortSignal)))
+  })
+
+  it('restores subtab and applied filters from browser history', async () => {
+    window.history.replaceState(null, '', '/#/external-checks?repo=12')
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(expect.objectContaining({ repositoryId: '12' }), expect.any(AbortSignal)))
+    fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    await screen.findByLabelText('Context')
+    fireEvent.change(screen.getByLabelText('Context'), { target: { value: 'custom/quality' } })
+    fireEvent.change(screen.getByLabelText('Native state'), { target: { value: 'success' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }))
+    await waitFor(() => expect(getCommitStatusStates).toHaveBeenLastCalledWith(expect.objectContaining({ context: 'custom/quality', state: 'success' }), expect.any(AbortSignal)))
+    expect(new URLSearchParams(window.location.hash.split('?')[1]).get('tab')).toBe('statuses')
+    expect(new URLSearchParams(window.location.hash.split('?')[1]).get('context')).toBe('custom/quality')
+    window.history.back()
+    await waitFor(() => expect(screen.getByLabelText('Context')).toHaveValue(''))
+    window.history.back()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Check runs' })).toHaveAttribute('aria-pressed', 'true'))
+    expect(screen.getByLabelText('Repository')).toHaveValue('12')
+    window.history.forward()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Commit statuses' })).toHaveAttribute('aria-pressed', 'true'))
+    window.history.forward()
+    await waitFor(() => expect(screen.getByLabelText('Context')).toHaveValue('custom/quality'))
+  })
+
+  it('resets a history cursor before requesting a restored same-tab filter', async () => {
+    window.history.replaceState(null, '', '/#/external-checks?repo=12')
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await screen.findByText('120')
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(expect.objectContaining({ repositoryId: '12', status: '', beforeId: '0' }), expect.any(AbortSignal)))
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(expect.objectContaining({ beforeId: '1' }), expect.any(AbortSignal)))
+    fireEvent.change(screen.getByLabelText('Native status'), { target: { value: 'completed' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Apply status' }))
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'completed', beforeId: '0' }), expect.any(AbortSignal)))
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'completed', beforeId: '1' }), expect.any(AbortSignal)))
+    const previousRequests = getCheckRunStates.mock.calls.length
+    window.history.back()
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(expect.objectContaining({ repositoryId: '12', status: '', beforeId: '0' }), expect.any(AbortSignal)))
+    expect(getCheckRunStates.mock.calls.slice(previousRequests).every(([filters]) => filters.beforeId === '0')).toBe(true)
+    expect(getExternalCheckSummary).toHaveBeenCalledTimes(1)
+  })
 
   it('shows a separate reconciled current partition without changing observed history', async () => {
     getExternalCheckSummary.mockResolvedValue({

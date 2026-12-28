@@ -6,7 +6,7 @@ import {
   Zap,
 } from 'lucide-react'
 
-type Page = 'dashboard' | 'failures' | 'labels' | 'external-checks'
+import type { Page } from '../hooks/useHashNavigation'
 
 interface SidebarProps {
   activePage: Page

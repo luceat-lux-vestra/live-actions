@@ -14,8 +14,8 @@ import { useQueuedRefresh } from './hooks/useQueuedRefresh'
 import { getMetrics, getRepositories, initCsrf } from './api/client'
 import type { MetricsResponse, Period } from './api/types'
 import { useLiveJobCounts } from './hooks/useLiveJobCounts'
-
-type Page = 'dashboard' | 'failures' | 'labels' | 'external-checks'
+import { routeForPage, useHashNavigation } from './hooks/useHashNavigation'
+import type { Page } from './hooks/useHashNavigation'
 
 const PAGE_TITLES: Record<Page, string> = {
   dashboard: 'Dashboard',
@@ -37,7 +37,8 @@ const STATUS_OPTIONS = [
 ]
 
 export default function App() {
-  const [activePage, setActivePage] = useState<Page>('dashboard')
+  const { route, navigate } = useHashNavigation()
+  const activePage = route.page
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [period, setPeriod] = useState<Period>('day')
   const [metricsSnapshot, setMetricsSnapshot] = useState<{ period: Period; data: MetricsResponse } | null>(null)
@@ -142,7 +143,7 @@ export default function App() {
     <div className="flex min-h-screen">
       <Sidebar
         activePage={activePage}
-        onNavigate={setActivePage}
+        onNavigate={page => { if (page !== activePage) navigate(routeForPage(page)) }}
         connected={connected}
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
