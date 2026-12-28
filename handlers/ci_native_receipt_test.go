@@ -22,12 +22,17 @@ func nativeGUID(n int) string {
 
 func nativeReceiptFixture(t *testing.T, canary string, expected map[string]string) *ciFixture {
 	t.Helper()
+	return nativeReceiptFixtureWithActivation(t, canary, expected, time.Minute)
+}
+
+func nativeReceiptFixtureWithActivation(t *testing.T, canary string, expected map[string]string, activationAge time.Duration) *ciFixture {
+	t.Helper()
 	router, cfg := setupWebhookTest()
 	w, r, err := database.InitDB(filepath.Join(t.TempDir(), "native-ci.db"))
 	require.NoError(t, err)
 	db := database.NewDBWrapper(w, r)
 	f := &ciFixture{router: router, cfg: cfg, db: db, w: w, r: r, calls: make(chan CICompletionCandidate, 16), proofs: make(chan CICompletionOrigin, 16), at: time.Now().UTC().Truncate(time.Second)}
-	opts := CICompletionOptions{Owner: "owner", ActivatedAt: f.at.Add(-time.Minute), NativeReceiptOnly: true, CanaryRepositoryID: canary}
+	opts := CICompletionOptions{Owner: "owner", ActivatedAt: f.at.Add(-activationAge), NativeReceiptOnly: true, CanaryRepositoryID: canary}
 	if canary == "" {
 		opts.Deliver = func(ctx context.Context, c CICompletionCandidate) error {
 			// A rejected candidate still represents an attempted handoff.
@@ -215,6 +220,114 @@ func TestNativeReceiptSuppressionRetainsOrdinaryIntake(t *testing.T) {
 	f.noNotify(t)
 	require.Equal(t, ambiguous+2, ciObservationValue(t, "native_enabled", "ambiguous_headers"))
 	require.Equal(t, malformed, ciObservationValue(t, "native_enabled", "malformed_delivery"))
+}
+
+func TestNativeExcessClockLeadObservationDoesNotReserveOrNotify(t *testing.T) {
+	f := nativeReceiptFixtureWithActivation(t, "", map[string]string{}, 10*time.Minute)
+	// Keep the expired fixture inside activation so it is refused by expiry,
+	// rather than by an earlier activation check.
+	expiredCompletion := f.at.Add(-6 * time.Minute)
+	activated := f.h.ciCompletion.options.ActivatedAt
+	require.True(t, ciClockInActivationWindow(expiredCompletion, f.at, activated, f.at))
+	require.False(t, f.at.Before(expiredCompletion.Add(ciCompletionAge)))
+	expired := ciTestEvent(93, 1, nativeGUID(93), "completed", "completed", "success", expiredCompletion)
+	candidate, projection := ciCompletionProjection([]byte(expired.payload), "owner", activated, f.at, f.at, CIClockNativeReceipt)
+	require.Equal(t, ciProjectionRejected, projection)
+	require.Equal(t, CICompletionCandidate{RepositoryID: nativeTestRepoID}, candidate)
+	lead := "provider_clock_lead_exceeded"
+	reserved := ciObservationValue(t, "native_enabled", "reserved")
+	future := f.at.Add(time.Minute)
+	for _, tc := range []struct {
+		name  string
+		e     admissionFixture
+		delta float64
+	}{
+		{"valid completion exceeds lead", ciTestEvent(90, 1, nativeGUID(90), "completed", "completed", "success", future), 1},
+		{"nonterminal", ciTestEvent(91, 1, nativeGUID(91), "in_progress", "in_progress", "", future), 0},
+		{"malformed delivery", ciTestEvent(92, 1, "not-canonical-guid", "completed", "completed", "success", future), 0},
+		{"expired", expired, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := ciObservationValue(t, "native_enabled", lead)
+			nativeHTTP(t, f, tc.e, http.StatusAccepted)
+			f.apply(t, tc.e.delivery)
+			f.receipt(t, tc.e.delivery, "processed", 1)
+			f.noNotify(t)
+			require.Equal(t, base+tc.delta, ciObservationValue(t, "native_enabled", lead))
+			require.Equal(t, reserved, ciObservationValue(t, "native_enabled", "reserved"))
+		})
+	}
+	// The parent may execute only an independently selected subtest.
+	before := ciObservationValue(t, "native_enabled", lead)
+	e := ciTestEvent(94, 1, nativeGUID(94), "completed", "completed", "success", future)
+	nativeHTTPWithDuplicateHeader(t, f, e, GitHubEventHeader)
+	f.apply(t, e.delivery)
+	f.receipt(t, e.delivery, "processed", 1)
+	f.noNotify(t)
+	require.Equal(t, before, ciObservationValue(t, "native_enabled", lead))
+	e = ciTestEvent(95, 1, nativeGUID(95), "completed", "completed", "success", future)
+	f.h.SetCICompletionRecoveryMode(true)
+	nativeHTTP(t, f, e, http.StatusAccepted)
+	f.h.SetCICompletionRecoveryMode(false)
+	f.apply(t, e.delivery)
+	f.receipt(t, e.delivery, "processed", 1)
+	f.noNotify(t)
+	require.Equal(t, before, ciObservationValue(t, "native_enabled", lead))
+	e = ciTestEvent(96, 1, nativeGUID(96), "completed", "completed", "success", future)
+	require.Equal(t, http.StatusAccepted, f.h.Ingest(context.Background(), e.eventType, e.delivery, []byte(e.payload)).Status)
+	f.apply(t, e.delivery)
+	f.receipt(t, e.delivery, "processed", 1)
+	f.noNotify(t)
+	require.Equal(t, before, ciObservationValue(t, "native_enabled", lead))
+	e = ciTestEvent(101, 1, nativeGUID(101), "completed", "completed", "success", future)
+	req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(e.payload))
+	req.Header.Set(GitHubEventHeader, e.eventType)
+	req.Header.Set(GitHubDeliveryHeader, e.delivery)
+	w := httptest.NewRecorder()
+	f.router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+	var count int
+	require.NoError(t, f.r.QueryRow("SELECT COUNT(*) FROM webhook_admission_receipts WHERE delivery_id=?", e.delivery).Scan(&count))
+	require.Zero(t, count)
+	f.noNotify(t)
+	require.Equal(t, before, ciObservationValue(t, "native_enabled", lead))
+	require.Equal(t, reserved, ciObservationValue(t, "native_enabled", "reserved"))
+}
+
+func TestNativeCanaryExcessClockLeadDoesNotConsumeOrObserveWrongTarget(t *testing.T) {
+	f := nativeReceiptFixture(t, nativeTestRepoID, nil)
+	lead := "provider_clock_lead_exceeded"
+	before := ciObservationValue(t, "native_attest", lead)
+	reserved := ciObservationValue(t, "native_attest", "reserved")
+	validated := ciObservationValue(t, "native_attest", "native_receipt_validated")
+	other := ciTestEvent(97, 1, nativeGUID(97), "completed", "completed", "success", f.at.Add(time.Minute))
+	other.payload = strings.ReplaceAll(other.payload, nativeTestRepoID, "123")
+	nativeHTTP(t, f, other, http.StatusAccepted)
+	f.apply(t, other.delivery)
+	f.receipt(t, other.delivery, "processed", 1)
+	require.Equal(t, before, ciObservationValue(t, "native_attest", lead))
+	e := ciTestEvent(98, 1, nativeGUID(98), "completed", "completed", "success", f.at.Add(time.Minute))
+	nativeHTTP(t, f, e, http.StatusAccepted)
+	f.apply(t, e.delivery)
+	f.receipt(t, e.delivery, "processed", 1)
+	require.Equal(t, before+1, ciObservationValue(t, "native_attest", lead))
+	require.Equal(t, reserved, ciObservationValue(t, "native_attest", "reserved"))
+	e = ciTestEvent(99, 1, nativeGUID(99), "completed", "completed", "success", f.at)
+	nativeHTTP(t, f, e, http.StatusAccepted)
+	f.apply(t, e.delivery)
+	f.receipt(t, e.delivery, "processed", 1)
+	require.Eventually(t, func() bool {
+		v, err := readCIObservation("native_attest", "native_receipt_validated")
+		return err == nil && v == validated+1
+	}, time.Second, 10*time.Millisecond)
+	require.Equal(t, reserved+1, ciObservationValue(t, "native_attest", "reserved"))
+	e = ciTestEvent(100, 1, nativeGUID(100), "completed", "completed", "success", f.at.Add(time.Minute))
+	nativeHTTP(t, f, e, http.StatusAccepted)
+	f.apply(t, e.delivery)
+	f.receipt(t, e.delivery, "processed", 1)
+	require.Equal(t, before+1, ciObservationValue(t, "native_attest", lead))
+	require.Equal(t, reserved+1, ciObservationValue(t, "native_attest", "reserved"))
+	f.noNotify(t)
 }
 
 func TestNativeReceiptCanaryHasNoSinkOneTargetOneReservation(t *testing.T) {

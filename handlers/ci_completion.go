@@ -25,6 +25,7 @@ import (
 
 const (
 	ciCompletionAge           = 5 * time.Minute
+	ciNativeProviderClockSkew = 3 * time.Second
 	ciCompletionPendingCap    = 256
 	ciCompletionQueueCap      = 64
 	ciCompletionDedupCap      = 1024
@@ -116,7 +117,7 @@ type CICompletionOptions struct {
 }
 
 func validCIName(s string) bool {
-	if len(s) == 0 || len(s) > 256 || !utf8.ValidString(s) ||
+	if s == "" || len(s) > 256 || !utf8.ValidString(s) ||
 		utf8.RuneCountInString(s) > 128 || strings.TrimSpace(s) != s {
 		return false
 	}
@@ -218,68 +219,199 @@ func ciObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
 	return out, true
 }
 
-// The narrow projection is evaluated both at admission and at the first
-// persisted processing attempt; it is not by itself authority to notify.
-func projectCICompletion(raw []byte, owner string, activated, received, now time.Time) (CICompletionCandidate, bool) {
-	var zero CICompletionCandidate
-	if len(raw) == 0 || !utf8.Valid(raw) || !ciOwnerRE.MatchString(owner) ||
-		activated.IsZero() || received.IsZero() || now.IsZero() {
-		return zero, false
+// CICompletionClockPolicy identifies the source provenance mode explicitly.
+// Unknown policy values are refused; only native receipts permit clock lead.
+type CICompletionClockPolicy uint8
+
+const (
+	CIClockStrict CICompletionClockPolicy = iota
+	CIClockNativeReceipt
+)
+
+// ClockPolicy derives timestamp tolerance from the explicit source mode.
+func (o CICompletionOptions) ClockPolicy() CICompletionClockPolicy {
+	if o.NativeReceiptOnly {
+		return CIClockNativeReceipt
 	}
-	root, ok := ciObject(raw)
-	if !ok || ciString(root["action"]) != "completed" {
-		return zero, false
+	return CIClockStrict
+}
+
+type ciProjectionStatus uint8
+
+const (
+	ciProjectionRejected ciProjectionStatus = iota
+	ciProjectionAccepted
+	ciProjectionProviderClockLead
+)
+
+// CICompletionExpiry validates the event clocks at native projection and
+// private signing. The explicitly native receipt policy permits at most
+// three seconds of provider clock lead; the optional provider-attested policy
+// retains strict ordering. Never rewrite either timestamp or extend freshness
+// beyond five minutes from the earlier completion and receipt timestamp.
+func CICompletionExpiry(completed, received, activated, now time.Time, policy CICompletionClockPolicy) (time.Time, bool) {
+	expiry, status := evaluateCICompletionClocks(completed, received, activated, now, policy)
+	return expiry, status == ciProjectionAccepted
+}
+
+func ciClockInActivationWindow(completed, received, activated, now time.Time) bool {
+	return !completed.IsZero() && !received.IsZero() && !activated.IsZero() && !now.IsZero() &&
+		!completed.Before(activated) && !received.Before(activated) && !received.After(now)
+}
+
+func ciClockLeadStatus(completed, received time.Time, policy CICompletionClockPolicy) ciProjectionStatus {
+	switch policy {
+	case CIClockStrict:
+		if completed.After(received) {
+			return ciProjectionRejected
+		}
+	case CIClockNativeReceipt:
+		if completed.After(received.Add(ciNativeProviderClockSkew)) {
+			return ciProjectionProviderClockLead
+		}
+	default:
+		return ciProjectionRejected
 	}
-	repo, ok := ciObject(root["repository"])
-	if !ok {
-		return zero, false
+	return ciProjectionAccepted
+}
+
+func evaluateCICompletionClocks(completed, received, activated, now time.Time, policy CICompletionClockPolicy) (time.Time, ciProjectionStatus) {
+	var zero time.Time
+	if !ciClockInActivationWindow(completed, received, activated, now) {
+		return zero, ciProjectionRejected
 	}
-	run, ok := ciObject(root["workflow_run"])
-	if !ok {
-		return zero, false
+	base := completed
+	if received.Before(base) {
+		base = received
 	}
+	expiry := base.Add(ciCompletionAge)
+	if !now.Before(expiry) || expiry.Year() > 9999 {
+		return zero, ciProjectionRejected
+	}
+	if status := ciClockLeadStatus(completed, received, policy); status != ciProjectionAccepted {
+		return zero, status
+	}
+	return expiry, ciProjectionAccepted
+}
+
+// ciRepositoryIdentity checks the canonical repository name, bare name and
+// positive ID before any role or timing observation.
+func ciRepositoryIdentity(repo map[string]json.RawMessage, owner string) (string, string, bool) {
 	repository := ciString(repo["full_name"])
 	if len(repository) > 200 || !ciRepoRE.MatchString(repository) || !strings.HasPrefix(repository, owner+"/") {
-		return zero, false
+		return "", "", false
 	}
 	bare := strings.TrimPrefix(repository, owner+"/")
 	if bare == "." || bare == ".." || ciString(repo["name"]) != bare {
-		return zero, false
+		return "", "", false
 	}
-	repositoryID, runID, attempt := ciDecimal(repo["id"]), ciDecimal(run["id"]), ciDecimal(run["run_attempt"])
-	if repositoryID == "" || runID == "" || attempt == "" {
-		return zero, false
+	repositoryID := ciDecimal(repo["id"])
+	return repository, repositoryID, repositoryID != ""
+}
+
+// ciRunIdentity checks numeric identity and any nested repository evidence.
+func ciRunIdentity(run map[string]json.RawMessage, repository, repositoryID string) (string, string, bool) {
+	runID, attempt := ciDecimal(run["id"]), ciDecimal(run["run_attempt"])
+	if runID == "" || attempt == "" {
+		return "", "", false
 	}
 	if nested, present := run["repository"]; present {
 		r, ok := ciObject(nested)
 		if !ok || ciDecimal(r["id"]) != repositoryID || ciString(r["full_name"]) != repository {
-			return zero, false
+			return "", "", false
 		}
 	}
+	return runID, attempt, true
+}
+
+func ciWorkflowMetadata(run map[string]json.RawMessage) (string, string, string, time.Time, bool) {
 	workflowName, head, conclusion := ciString(run["name"]), ciString(run["head_sha"]), ciString(run["conclusion"])
 	if ciString(run["status"]) != "completed" || !validCIName(workflowName) || !ciSHA.MatchString(head) || !validCIConclusion(conclusion) {
-		return zero, false
+		return "", "", "", time.Time{}, false
 	}
 	completed, ok := ciStamp(ciString(run["updated_at"]))
-	if !ok {
-		return zero, false
+	return workflowName, head, conclusion, completed, ok
+}
+
+// ciCompletionObjects rejects invalid JSON and nonterminal actions before the
+// identity and lifecycle projection.
+func ciCompletionObjects(raw []byte, owner string) (map[string]json.RawMessage, map[string]json.RawMessage, bool) {
+	if len(raw) == 0 || !utf8.Valid(raw) || !ciOwnerRE.MatchString(owner) {
+		return nil, nil, false
 	}
+	root, ok := ciObject(raw)
+	if !ok || ciString(root["action"]) != "completed" {
+		return nil, nil, false
+	}
+	repo, ok := ciObject(root["repository"])
+	if !ok {
+		return nil, nil, false
+	}
+	run, ok := ciObject(root["workflow_run"])
+	return repo, run, ok
+}
+
+// ciCompletionIdentity projects only validated repository, run and workflow
+// identity; timing remains a separate gate.
+func ciCompletionIdentity(raw []byte, owner string) (CICompletionCandidate, time.Time, bool) {
+	var zero CICompletionCandidate
+	repo, run, ok := ciCompletionObjects(raw, owner)
+	if !ok {
+		return zero, time.Time{}, false
+	}
+	repository, repositoryID, ok := ciRepositoryIdentity(repo, owner)
+	if !ok {
+		return zero, time.Time{}, false
+	}
+	runID, attempt, ok := ciRunIdentity(run, repository, repositoryID)
+	if !ok {
+		return zero, time.Time{}, false
+	}
+	workflowName, head, conclusion, completed, ok := ciWorkflowMetadata(run)
+	if !ok {
+		return zero, time.Time{}, false
+	}
+	return CICompletionCandidate{RepositoryID: repositoryID, Repository: repository,
+		RunID: runID, Attempt: attempt, WorkflowName: workflowName, Head: head, Conclusion: conclusion}, completed, true
+}
+
+// ciCompletionProjection keeps only the stable repository ID for the
+// distinct pre-reservation clock-lead refusal. It never yields a candidate
+// authority unless every identity and timing gate passed.
+func ciCompletionProjection(raw []byte, owner string, activated, received, now time.Time, policy CICompletionClockPolicy) (CICompletionCandidate, ciProjectionStatus) {
+	var zero CICompletionCandidate
+	c, completed, ok := ciCompletionIdentity(raw, owner)
+	if !ok {
+		return zero, ciProjectionRejected
+	}
+	// Provider stamps are canonical integral milliseconds. Flooring receipt
+	// to canonical milliseconds cannot exclude an actual <=3s provider lead:
+	// an integral-ms completed stamp and integral-ms inclusive limit preserve
+	// the same boundary. The original receipt remains exact in native storage.
 	received = received.UTC().Truncate(time.Millisecond)
 	now = now.UTC().Truncate(time.Millisecond)
 	activated = activated.UTC()
-	if completed.Before(activated) || received.Before(activated) || completed.After(received) || received.After(now) {
-		return zero, false
+	expiry, status := evaluateCICompletionClocks(completed, received, activated, now, policy)
+	if status != ciProjectionAccepted {
+		return CICompletionCandidate{RepositoryID: c.RepositoryID}, status
 	}
-	expiry := completed.Add(ciCompletionAge)
-	if !now.Before(expiry) || expiry.Year() > 9999 {
-		return zero, false
-	}
-	key, _ := json.Marshal([]string{repositoryID, runID, attempt})
+	key, _ := json.Marshal([]string{c.RepositoryID, c.RunID, c.Attempt})
 	sum := sha256.Sum256(append([]byte("EP-CI-COMPLETION-V1\n"), key...))
-	return CICompletionCandidate{Tag: hex.EncodeToString(sum[:]), RepositoryID: repositoryID, Repository: repository,
-		RunID: runID, Attempt: attempt, WorkflowName: workflowName, Head: head, Conclusion: conclusion,
-		CompletedAt: completed.UTC().Format(ciCompletionTimeLayout), ReceivedAt: received.Format(ciCompletionTimeLayout),
-		ValidUntil: expiry.UTC().Format(ciCompletionTimeLayout), URL: "https://github.com/" + repository + "/actions/runs/" + runID}, true
+	c.Tag = hex.EncodeToString(sum[:])
+	c.CompletedAt, c.ReceivedAt = completed.UTC().Format(ciCompletionTimeLayout), received.Format(ciCompletionTimeLayout)
+	c.ValidUntil = expiry.UTC().Format(ciCompletionTimeLayout)
+	c.URL = "https://github.com/" + c.Repository + "/actions/runs/" + c.RunID
+	return c, ciProjectionAccepted
+}
+
+// projectCICompletion is evaluated at the first persisted processing attempt;
+// only a complete accepted projection may be compared with a reserved marker.
+func projectCICompletion(raw []byte, owner string, activated, received, now time.Time, policy CICompletionClockPolicy) (CICompletionCandidate, bool) {
+	c, status := ciCompletionProjection(raw, owner, activated, received, now, policy)
+	if status != ciProjectionAccepted {
+		return CICompletionCandidate{}, false
+	}
+	return c, true
 }
 
 // These are a finite vocabulary of process-local operational observations,
@@ -290,6 +422,7 @@ const (
 	ciObsDuplicate           = "duplicate"
 	ciObsMalformedDelivery   = "malformed_delivery"
 	ciObsAmbiguousHeaders    = "ambiguous_headers"
+	ciObsProviderClockLead   = "provider_clock_lead_exceeded"
 	ciObsAdmissionFailed     = "admission_failed"
 	ciObsNotNew              = "not_new_admission"
 	ciObsProvisionalRace     = "provisional_race"
@@ -336,14 +469,36 @@ type ciCompletionDispatcher struct {
 	queue          chan *ciAdmission
 }
 
-func newCICompletionDispatcher(opts CICompletionOptions, now func() time.Time) (*ciCompletionDispatcher, error) {
+// Source identity and activation are common to every receipt mode.
+func validCICompletionSourceIdentity(opts CICompletionOptions, now func() time.Time) bool {
+	return now != nil && ciOwnerRE.MatchString(opts.Owner) && !opts.ActivatedAt.IsZero() &&
+		opts.ActivatedAt.UnixMilli() >= 0 && !opts.ActivatedAt.After(now())
+}
+
+// A receipt mode controls its proof adapter; a canary controls whether a
+// delivery adapter is required. These two contracts must agree.
+func validCICompletionSourceMode(opts CICompletionOptions) bool {
+	if opts.NativeReceiptOnly {
+		if opts.RequireProviderReceipt || opts.ProveLiveDelivery != nil {
+			return false
+		}
+	} else if opts.ProveLiveDelivery == nil {
+		return false
+	}
 	nativeCanary := opts.NativeReceiptOnly && opts.CanaryRepositoryID != ""
-	if now == nil || !ciOwnerRE.MatchString(opts.Owner) || opts.ActivatedAt.IsZero() || opts.ActivatedAt.UnixMilli() < 0 ||
-		opts.ActivatedAt.After(now()) ||
-		(opts.NativeReceiptOnly && (opts.RequireProviderReceipt || opts.ProveLiveDelivery != nil)) ||
-		(!opts.NativeReceiptOnly && opts.ProveLiveDelivery == nil) ||
-		(nativeCanary && opts.Deliver != nil) || (!nativeCanary && opts.Deliver == nil) ||
-		(opts.CanaryRepositoryID != "" && ((!opts.RequireProviderReceipt && !opts.NativeReceiptOnly) || !ciDigits.MatchString(opts.CanaryRepositoryID))) {
+	if nativeCanary {
+		if opts.Deliver != nil {
+			return false
+		}
+	} else if opts.Deliver == nil {
+		return false
+	}
+	return opts.CanaryRepositoryID == "" ||
+		((opts.RequireProviderReceipt || opts.NativeReceiptOnly) && ciDigits.MatchString(opts.CanaryRepositoryID))
+}
+
+func newCICompletionDispatcher(opts CICompletionOptions, now func() time.Time) (*ciCompletionDispatcher, error) {
+	if !validCICompletionSourceIdentity(opts, now) || !validCICompletionSourceMode(opts) {
 		return nil, errors.New("incomplete CI completion source options")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -418,6 +573,78 @@ func (d *ciCompletionDispatcher) ingressGeneration() ciIngressGeneration {
 	return ciIngressGeneration{epoch: d.epoch, allowed: !d.paused && d.ctx.Err() == nil}
 }
 
+// canPrepareEvent checks source provenance boundaries before projection.
+func (d *ciCompletionDispatcher) canPrepareEvent(event *models.OrderedEvent, generation ciIngressGeneration, request *ciHTTPAttempt) bool {
+	return !(d.options.RequireProviderReceipt && request == nil) &&
+		generation.allowed && event.EventType == "workflow_run" && event.Sequence.DeliveryID != "" &&
+		!(d.options.NativeReceiptOnly && request != nil)
+}
+
+// observeClockRefusal is called with the dispatcher lock held and after the
+// recovery epoch and target-specific one-shot gates. It records only a fixed
+// pre-reservation observation, never reserves or cleans up an unrelated marker.
+func (d *ciCompletionDispatcher) observeClockRefusal(projection ciProjectionStatus, generation ciIngressGeneration, id string) {
+	if projection == ciProjectionProviderClockLead && d.options.NativeReceiptOnly &&
+		!generation.ambiguousNativeHeaders && ciDeliveryGUID.MatchString(id) {
+		// This counts attempts, not a successful admission or unique run.
+		// Do not observe malformed/ambiguous headers or consume a canary.
+		d.observe(ciObsProviderClockLead)
+	}
+}
+
+func (d *ciCompletionDispatcher) canaryAllows(c CICompletionCandidate) bool {
+	return d.options.CanaryRepositoryID == "" || (!d.canaryConsumed && c.RepositoryID == d.options.CanaryRepositoryID)
+}
+
+func (d *ciCompletionDispatcher) acceptsNativeHeaders(generation ciIngressGeneration, id string) bool {
+	if !d.options.NativeReceiptOnly {
+		return true
+	}
+	// Count only a fresh, strictly projected eligible completion, before
+	// any optional reservation. Header values are never observed or logged.
+	if generation.ambiguousNativeHeaders {
+		d.observe(ciObsAmbiguousHeaders)
+		return false
+	}
+	if !ciDeliveryGUID.MatchString(id) {
+		d.observe(ciObsMalformedDelivery)
+		return false
+	}
+	return true
+}
+
+// mayReserve is called with the dispatcher lock held. Preserve expiry cleanup,
+// canary target, native header controls, capacity and dedup ordering.
+func (d *ciCompletionDispatcher) mayReserve(c CICompletionCandidate, projection ciProjectionStatus, generation ciIngressGeneration, id string, now time.Time) bool {
+	if d.paused || d.ctx.Err() != nil || d.epoch != generation.epoch {
+		return false
+	}
+	if projection != ciProjectionAccepted {
+		if d.canaryAllows(c) {
+			d.observeClockRefusal(projection, generation, id)
+		}
+		return false
+	}
+	for key, a := range d.pending {
+		if !now.Before(a.expiry) {
+			delete(d.pending, key)
+			d.recordTerminal(a, ciObsInvalidated)
+		}
+	}
+	if !d.canaryAllows(c) || !d.acceptsNativeHeaders(generation, id) {
+		return false
+	}
+	if len(d.pending) >= ciCompletionPendingCap {
+		d.observe(ciObsPendingCapacity)
+		return false
+	}
+	if d.pending[id] != nil {
+		d.observe(ciObsDuplicate)
+		return false
+	}
+	return true
+}
+
 // Prepare a provisional in-process marker BEFORE admission. If the periodic
 // worker sees the committed DB row before the result callback, it consumes
 // this provisional marker without notifying. A recovery-mode transition also
@@ -429,54 +656,21 @@ func (d *ciCompletionDispatcher) prepare(event *models.OrderedEvent, generation 
 	if len(attempts) == 1 {
 		request = attempts[0]
 	}
-	if d.options.RequireProviderReceipt && request == nil {
-		return nil
-	}
-	if !generation.allowed || event.EventType != "workflow_run" || event.Sequence.DeliveryID == "" ||
-		(d.options.NativeReceiptOnly && request != nil) {
+	if !d.canPrepareEvent(event, generation, request) {
 		return nil
 	}
 	now := d.now()
-	c, ok := projectCICompletion(event.RawPayload, d.options.Owner, d.options.ActivatedAt, event.Sequence.ReceivedAt, now)
-	if !ok {
+	c, projection := ciCompletionProjection(event.RawPayload, d.options.Owner, d.options.ActivatedAt, event.Sequence.ReceivedAt, now, d.options.ClockPolicy())
+	if projection == ciProjectionRejected {
+		return nil
+	}
+	id := event.Sequence.DeliveryID
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.mayReserve(c, projection, generation, id, now) {
 		return nil
 	}
 	expiry, _ := ciStamp(c.ValidUntil)
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.paused || d.ctx.Err() != nil || d.epoch != generation.epoch {
-		return nil
-	}
-	for key, a := range d.pending {
-		if !now.Before(a.expiry) {
-			delete(d.pending, key)
-			d.recordTerminal(a, ciObsInvalidated)
-		}
-	}
-	id := event.Sequence.DeliveryID
-	if d.options.CanaryRepositoryID != "" && (d.canaryConsumed || c.RepositoryID != d.options.CanaryRepositoryID) {
-		return nil
-	}
-	if d.options.NativeReceiptOnly {
-		// Count only a fresh, strictly projected eligible completion, before
-		// any optional reservation. Header values are never observed or logged.
-		if generation.ambiguousNativeHeaders {
-			d.observe(ciObsAmbiguousHeaders)
-			return nil
-		}
-		if !ciDeliveryGUID.MatchString(id) {
-			d.observe(ciObsMalformedDelivery)
-			return nil
-		}
-	}
-	if len(d.pending) >= ciCompletionPendingCap {
-		d.observe(ciObsPendingCapacity)
-		return nil
-	}
-	if d.pending[id] != nil {
-		d.observe(ciObsDuplicate)
-		return nil
-	}
 	a := &ciAdmission{origin: CICompletionOrigin{DeliveryID: id, Candidate: c}, received: event.Sequence.ReceivedAt, expiry: expiry, epoch: d.epoch, httpAttempt: request}
 	if request != nil {
 		a.origin.HookID = request.hookID
@@ -548,7 +742,7 @@ func (d *ciCompletionDispatcher) claim(event *models.OrderedEvent) *ciAdmission 
 		d.recordTerminal(a, ciObsInvalidated)
 		return nil
 	}
-	c, ok := projectCICompletion(event.RawPayload, d.options.Owner, d.options.ActivatedAt, event.Sequence.ReceivedAt, now)
+	c, ok := projectCICompletion(event.RawPayload, d.options.Owner, d.options.ActivatedAt, event.Sequence.ReceivedAt, now, d.options.ClockPolicy())
 	if !ok || c != a.origin.Candidate {
 		d.recordTerminal(a, ciObsIdentityMismatch)
 		return nil
@@ -634,85 +828,93 @@ func (d *ciCompletionDispatcher) dispatch(a *ciAdmission) {
 		d.recordTerminal(a, ciObsInvalidated)
 		return
 	}
-	if d.options.NativeReceiptOnly {
-		// This branch is reachable only after AdmissionNew, the first exact
-		// process-local marker, tracked terminal commit and MarkEventProcessed.
-		// An authentic fresh redelivery never previously admitted is not
-		// distinguishable from an original delivery; dedupe protects the run.
-		if d.options.CanaryRepositoryID != "" {
-			d.recordTerminal(a, ciObsNativeValidated)
-			return
-		}
-		deadline := time.Now().Add(ciCompletionNativeBudget)
-		if a.expiry.Before(deadline) {
-			deadline = a.expiry
-		}
-		ctx, cancel := context.WithDeadline(d.ctx, deadline)
-		defer cancel()
-		if ctx.Err() != nil || !d.stillEligible(a) {
-			d.recordTerminal(a, ciObsInvalidated)
-			return
-		}
-		d.deliver(ctx, a)
-		return
+	switch {
+	case d.options.NativeReceiptOnly:
+		d.dispatchNative(a)
+	case d.options.RequireProviderReceipt:
+		d.dispatchProvider(a)
+	default:
+		d.dispatchDirect(a)
 	}
-	if d.options.RequireProviderReceipt {
-		// Native DB/HTTP lifecycles do not wait on this optional worker. Only
-		// the actual response writer releases the correlation; wait briefly
-		// for provider delivery recording, then one bounded proof (no polling)
-		// and separate send budget. Unknown/lagged proofs drop rather than retry.
-		if a.httpAttempt == nil {
-			d.recordTerminal(a, ciObsIdentityMismatch)
-			return
-		}
-		deadline := time.Now().Add(20 * time.Second)
-		if a.expiry.Before(deadline) {
-			deadline = a.expiry
-		}
-		ctx, cancel := context.WithDeadline(d.ctx, deadline)
-		defer cancel()
-		responseWait := time.NewTimer(2 * time.Second)
-		defer responseWait.Stop()
-		select {
-		case <-a.httpAttempt.responseReady:
-		case <-responseWait.C:
-			d.recordTerminal(a, ciObsResponseTimeout)
-			return
-		case <-ctx.Done():
-			d.recordTerminal(a, ciObsInvalidated)
-			return
-		}
-		delay := time.NewTimer(2 * time.Second)
-		defer delay.Stop()
-		select {
-		case <-delay.C:
-		case <-ctx.Done():
-			d.recordTerminal(a, ciObsInvalidated)
-			return
-		}
-		if !d.stillEligible(a) {
-			d.recordTerminal(a, ciObsInvalidated)
-			return
-		}
-		proofCtx, stopProof := context.WithTimeout(ctx, 4*time.Second)
-		proven := d.options.ProveLiveDelivery(proofCtx, a.origin) && proofCtx.Err() == nil
-		stopProof()
-		if !proven {
-			d.recordTerminal(a, ciObsProofRefused)
-			return
-		}
-		if ctx.Err() != nil || !d.stillEligible(a) {
-			d.recordTerminal(a, ciObsInvalidated)
-			return
-		}
-		d.deliver(ctx, a)
-		return
-	}
-	deadline := time.Now().Add(ciCompletionAdapterBudget)
+}
+
+// Every adapter budget is capped by the immutable admission deadline.
+func (d *ciCompletionDispatcher) admissionContext(a *ciAdmission, budget time.Duration) (context.Context, context.CancelFunc) {
+	deadline := time.Now().Add(budget)
 	if a.expiry.Before(deadline) {
 		deadline = a.expiry
 	}
-	ctx, cancel := context.WithDeadline(d.ctx, deadline)
+	return context.WithDeadline(d.ctx, deadline)
+}
+
+func (d *ciCompletionDispatcher) dispatchNative(a *ciAdmission) {
+	// This branch is reachable only after AdmissionNew, the first exact
+	// process-local marker, tracked terminal commit and MarkEventProcessed.
+	// An authentic fresh redelivery never previously admitted is not
+	// distinguishable from an original delivery; dedupe protects the run.
+	if d.options.CanaryRepositoryID != "" {
+		d.recordTerminal(a, ciObsNativeValidated)
+		return
+	}
+	ctx, cancel := d.admissionContext(a, ciCompletionNativeBudget)
+	defer cancel()
+	if ctx.Err() != nil || !d.stillEligible(a) {
+		d.recordTerminal(a, ciObsInvalidated)
+		return
+	}
+	d.deliver(ctx, a)
+}
+
+func (d *ciCompletionDispatcher) dispatchProvider(a *ciAdmission) {
+	// Native DB/HTTP lifecycles do not wait on this optional worker. Only
+	// the actual response writer releases the correlation; wait briefly
+	// for provider delivery recording, then one bounded proof (no polling)
+	// and separate send budget. Unknown/lagged proofs drop rather than retry.
+	if a.httpAttempt == nil {
+		d.recordTerminal(a, ciObsIdentityMismatch)
+		return
+	}
+	ctx, cancel := d.admissionContext(a, 20*time.Second)
+	defer cancel()
+	responseWait := time.NewTimer(2 * time.Second)
+	defer responseWait.Stop()
+	select {
+	case <-a.httpAttempt.responseReady:
+	case <-responseWait.C:
+		d.recordTerminal(a, ciObsResponseTimeout)
+		return
+	case <-ctx.Done():
+		d.recordTerminal(a, ciObsInvalidated)
+		return
+	}
+	delay := time.NewTimer(2 * time.Second)
+	defer delay.Stop()
+	select {
+	case <-delay.C:
+	case <-ctx.Done():
+		d.recordTerminal(a, ciObsInvalidated)
+		return
+	}
+	if !d.stillEligible(a) {
+		d.recordTerminal(a, ciObsInvalidated)
+		return
+	}
+	proofCtx, stopProof := context.WithTimeout(ctx, 4*time.Second)
+	proven := d.options.ProveLiveDelivery(proofCtx, a.origin) && proofCtx.Err() == nil
+	stopProof()
+	if !proven {
+		d.recordTerminal(a, ciObsProofRefused)
+		return
+	}
+	if ctx.Err() != nil || !d.stillEligible(a) {
+		d.recordTerminal(a, ciObsInvalidated)
+		return
+	}
+	d.deliver(ctx, a)
+}
+
+func (d *ciCompletionDispatcher) dispatchDirect(a *ciAdmission) {
+	ctx, cancel := d.admissionContext(a, ciCompletionAdapterBudget)
 	defer cancel()
 	if ctx.Err() != nil {
 		d.recordTerminal(a, ciObsInvalidated)
