@@ -30,7 +30,7 @@ func (s *externalCheckTestStore) ExternalCheckVerificationUpperID(context.Contex
 }
 func (s *externalCheckTestStore) ListExternalCheckScheduledCandidates(_ context.Context, _, _ time.Time, after, upper int64, limit int, _ bool, policy database.ExternalCheckVerificationSchedule) ([]database.ExternalCheckVerificationCandidate, error) {
 	var result []database.ExternalCheckVerificationCandidate
-	if !policy.PrioritySince.IsZero() {
+	if !policy.PrioritySince.IsZero() || policy.OnlyTerminalRefresh {
 		return result, nil
 	}
 	for _, c := range s.candidates {
@@ -74,27 +74,7 @@ func TestExternalCheckSweepBoundsRedirectsAndResumesPartiallyCheckedIdentity(t *
 	calls := 0
 	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
 		calls++
-		if req.Method != http.MethodGet || req.URL.Host != "api.github.com" {
-			t.Fatal("unexpected nonread or foreign request")
-		}
-		header := make(http.Header)
-		code := http.StatusOK
-		body := ""
-		switch {
-		case calls == 1:
-			code = http.StatusFound
-			header.Set("Location", "https://api.github.com/repos/owner/repo?redirected=1")
-		case req.URL.Path == "/repos/owner/repo":
-			body = `{"id":9,"full_name":"owner/repo"}`
-		case strings.HasPrefix(req.URL.Path, "/repos/owner/repo/check-runs/"):
-			id, _ := strconv.ParseInt(strings.TrimPrefix(req.URL.Path, "/repos/owner/repo/check-runs/"), 10, 64)
-			body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/%d","id":%d,"app":{"id":12},"head_sha":"%s","status":"in_progress"}`, id, id, externalCheckTestHead)
-		case strings.HasPrefix(req.URL.Path, "/repos/owner/repo/commits/"):
-			body = fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":"%s"}}]`, externalCheckTestHead)
-		default:
-			t.Fatalf("unexpected path: %s", req.URL.Path)
-		}
-		return &http.Response{StatusCode: code, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
+		return externalCheckRedirectSweepResponse(t, req, calls == 1)
 	})
 	r.sweepExternalChecks(context.Background())
 	if calls != 0 {
@@ -104,11 +84,11 @@ func TestExternalCheckSweepBoundsRedirectsAndResumesPartiallyCheckedIdentity(t *
 		t.Fatal(err)
 	}
 	r.sweepExternalChecks(context.Background())
-	if calls != externalCheckRequestBudget || len(store.verified) != 3 || r.external.cursor != 9 {
+	if calls != 9 || len(store.verified) != 5 || r.external.cursor != 15 {
 		t.Fatalf("first sweep calls=%d verified=%d cursor=%d", calls, len(store.verified), r.external.cursor)
 	}
 	r.sweepExternalChecks(context.Background())
-	if calls != 19 || len(store.verified) != 6 || r.external.cursor != 0 || r.external.upperID != 0 {
+	if calls != 12 || len(store.verified) != 6 || r.external.cursor != 0 || r.external.upperID != 0 {
 		t.Fatalf("second sweep calls=%d verified=%d cursor=%d upper=%d", calls, len(store.verified), r.external.cursor, r.external.upperID)
 	}
 	for i, verified := range store.verified {
@@ -116,6 +96,31 @@ func TestExternalCheckSweepBoundsRedirectsAndResumesPartiallyCheckedIdentity(t *
 			t.Fatalf("skipped or duplicated identity: %+v", verified)
 		}
 	}
+}
+
+func externalCheckRedirectSweepResponse(t *testing.T, req *http.Request, first bool) (*http.Response, error) {
+	t.Helper()
+	if req.Method != http.MethodGet || req.URL.Host != "api.github.com" {
+		t.Fatal("unexpected nonread or foreign request")
+	}
+	header := make(http.Header)
+	code := http.StatusOK
+	body := ""
+	switch {
+	case first:
+		code = http.StatusFound
+		header.Set("Location", "https://api.github.com/repos/owner/repo?redirected=1")
+	case req.URL.Path == "/repos/owner/repo":
+		body = `{"id":9,"full_name":"owner/repo"}`
+	case strings.HasPrefix(req.URL.Path, "/repos/owner/repo/check-runs/"):
+		id, _ := strconv.ParseInt(strings.TrimPrefix(req.URL.Path, "/repos/owner/repo/check-runs/"), 10, 64)
+		body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/%d","id":%d,"app":{"id":12},"head_sha":%q,"status":"in_progress"}`, id, id, externalCheckTestHead)
+	case strings.HasPrefix(req.URL.Path, "/repos/owner/repo/commits/"):
+		body = fmt.Sprintf(`[{"number":1,"state":"open","base":{"repo":{"id":9}},"head":{"sha":%q}}]`, externalCheckTestHead)
+	default:
+		t.Fatalf("unexpected path: %s", req.URL.Path)
+	}
+	return &http.Response{StatusCode: code, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
 }
 
 func TestExternalCheckSweepSharesRateLimitAndCoolsOnlyFailedRevision(t *testing.T) {
@@ -131,7 +136,7 @@ func TestExternalCheckSweepSharesRateLimitAndCoolsOnlyFailedRevision(t *testing.
 				t.Fatal(err)
 			}
 			calls := 0
-			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+			r.client.Transport = externalCheckMockTransport(func(_ *http.Request) (*http.Response, error) {
 				calls++
 				return &http.Response{StatusCode: code, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
 			})
@@ -200,7 +205,7 @@ func TestExternalCheckSweepPersistsSeparateEvidenceThroughActualScheduler(t *tes
 		case "/repos/owner/repo":
 			body = `{"id":9,"full_name":"owner/repo"}`
 		case "/repos/owner/repo/check-runs/42":
-			body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/42","id":42,"head_sha":"%s","app":{"id":12},"status":"completed","conclusion":"failure","started_at":"%s","completed_at":"%s"}`, externalCheckTestHead, oldStart.Format(time.RFC3339Nano), oldStart.Add(time.Minute).Format(time.RFC3339Nano))
+			body = fmt.Sprintf(`{"url":"https://api.github.com/repos/owner/repo/check-runs/42","id":42,"head_sha":%q,"app":{"id":12},"status":"completed","conclusion":"failure","started_at":%q,"completed_at":%q}`, externalCheckTestHead, oldStart.Format(time.RFC3339Nano), oldStart.Add(time.Minute).Format(time.RFC3339Nano))
 		default:
 			t.Fatalf("unexpected request: %s", req.URL.Path)
 		}
@@ -214,6 +219,15 @@ func TestExternalCheckSweepPersistsSeparateEvidenceThroughActualScheduler(t *tes
 		t.Fatal(err)
 	}
 	r.sweepAll(ctx)
+	assertExternalSchedulerEvidence(ctx, t, db, r, calls)
+	r.sweepAll(ctx)
+	if calls != 2 {
+		t.Fatal("fresh verification should not be immediately fetched again")
+	}
+}
+
+func assertExternalSchedulerEvidence(ctx context.Context, t *testing.T, db database.DatabaseInterface, r *RunReconciler, calls int) {
+	t.Helper()
 	verified, err := db.GetExternalCheckVerification(ctx, 9, 42)
 	if err != nil || verified.Status != "completed" || verified.Conclusion != "failure" || calls != 2 {
 		t.Fatalf("separate verification failed: %+v, calls=%d, err=%v", verified, calls, err)
@@ -232,9 +246,5 @@ func TestExternalCheckSweepPersistsSeparateEvidenceThroughActualScheduler(t *tes
 	running, queued, err := db.GetCurrentJobCounts(ctx)
 	if err != nil || running != 0 || queued != 0 {
 		t.Fatal("native runner metrics changed")
-	}
-	r.sweepAll(ctx)
-	if calls != 2 {
-		t.Fatal("fresh verification should not be immediately fetched again")
 	}
 }

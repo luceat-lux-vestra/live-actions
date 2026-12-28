@@ -78,9 +78,11 @@ Open `http://localhost:8080` in your browser to access the dashboard.
 
 ### Option 2: Docker
 
+Set `WEBHOOK_SECRET` in your shell first, as described in the webhook configuration below. Pass the existing environment variable to the container:
+
 ```bash
 docker run -p 8080:8080 \
-  -e WEBHOOK_SECRET=your_secret_here \
+  -e WEBHOOK_SECRET \
   -v live-actions-data:/app/data \
   ghcr.io/gateixeira/live-actions:latest
 ```
@@ -199,8 +201,15 @@ broaden existing permissions without operator review.
 The same worker checks nonterminal, unambiguous external observations without
 waiting for the native run minimum age, after the native run/job sweeps, sharing
 API origin validation and rate-limit
-backoff. Each external sweep allows at most ten delegated HTTP transport
-dispatches, including allowed same-origin redirects. The budget counts calls
+backoff. Each external sweep defaults to at most ten delegated HTTP transport
+dispatches, including allowed same-origin redirects. Trusted, current REST
+core rate-limit headers from ordinary reconciliation responses can permit up
+to 40 sequential dispatches for a cadence of at least 15 minutes. The expanded
+sweep is limited to a 55-second context and one dispatch/second, reserves at
+least 100 requests or 20% of reported core quota, and spreads remaining quota
+across the reset window. Missing, invalid, expired or non-core headers revoke
+expansion; incompatible limits in the same reset window also revoke expansion until reset. Each delegated response or no-response failure is charged once. Lower quota evidence tightens the started sweep’s effective cap without ever adding capacity; a no-response failure revokes expansion for that sweep; a known lower reserve may reduce the bound to zero. No separate
+quota probe, provider invocation or increased credentials are needed. The budget counts calls
 to the underlying `http.RoundTripper`, not individual wire attempts: Go may
 transparently retry a refused HTTP/2 stream or a graceful connection shutdown
 within the original request timeout. A positive response must match the
@@ -211,24 +220,30 @@ Failed or inaccessible lookups do not invent a result. Non-rate-limited failures
 bounded (1,024 entries), process-local one-hour cooldown for the unchanged
 observation revision; restarting the service clears it. Diagnostic logs
 identify the lookup stage, safe reason and HTTP status when available without raw transport
-messages, including non-rate-limited PR-scope denials that preserve a valid check snapshot. Each ordinary sweep reserves at least five of the ten transport
-dispatches for the historical cursor, using a separate bounded priority lane for recently received
+messages, including non-rate-limited PR-scope denials that preserve a valid check snapshot.
+Within one sweep, successful exact repository-ID/name validation and bounded
+PR pages are reused; multiple candidate IDs for the same repository/head
+can share a single bounded commit check-runs page with filter=all. Only exact
+positive ID/app/head/link matches with valid status evidence can use the batch;
+missing, duplicate or malformed entries use individual GETs, never inferred
+absence. Each ordinary sweep reserves approximately half of the transport
+dispatches for the historical cursor, using a separate priority lane that ranks at most a four-times-cap eligible shortlist across repositories (the independent historical cursor covers identities beyond it), for recently received
 or previously current/open-head checks; the priority lane sees newer arrivals
 even while historical pagination is in progress. Fresh current snapshots are
 eligible after the reconciliation interval; API terminal and obsolete,
-unassociated or unknown-scope snapshots are rechecked after at least 24 hours and one hour respectively. Expired
+unassociated or unknown-scope snapshots are rechecked after at least 24 hours and one hour respectively. Confirmed terminal rechecks use a separate cursor, at most one from idle capacity, not the active priority/history lanes. They may remain last-confirmed during sustained active load. Expired
 terminal/obsolete evidence remains visible as last-confirmed only, not current
 absence of activity. Any identity exhausting a partial slice, including
 leftover historical budget, is assigned a full-width opportunity in one of two bounded
 lane-specific exact-revision deferral slots. A slot is revalidated before any
 full attempt and is cleared on newer revision, completion, retention/eligibility
-expiry or a fresh verification. Oldest pending slot gets the whole ten-request
+expiry or a fresh verification. Oldest pending slot gets the whole current sweep
 cap; it cannot be overwritten or duplicated by a later arrival. A wide sweep
 ends after that one attempt, and history-only wide turns alternate with a
 normal recent/current priority opportunity (if priority consumes zero requests,
 history can use the otherwise idle full cap). Of budget-exhaustion outcomes,
 only actual full-cap exhaustion cools the revision and allows subsequent
-identities to progress. The first bounded commit-associated PR page (at most
+identities to progress. A partial wall-clock deadline gets the same exact wide opportunity; a full-width wall-clock deadline has a separate short cooldown and does not claim the transport dispatch budget was reached. For repositories with several candidate heads, a shared open-PR page can provide an exact positive current-head match first. Incomplete or negative results still require the same association checks. The first bounded commit-associated PR page (at most
 ten entries) supplies base repository ID, PR number, open/closed state and
 current head SHA, and merge-state evidence when available. Only a positive current open head match is eligible for
 running/pending; closed/superseded requires a complete nonempty associated page
@@ -261,15 +276,11 @@ Webhook history, observed check counters, historical samples, native run/job
 metrics, commit statuses and review evidence are
 unchanged. A verification timestamp is not a provider heartbeat.
 
-The overview has a separate **Current open-PR checks (GitHub API)** partition of
+The overview has a separate **Reconciled checks (GitHub API)** partition of
 retained nonterminal observations when verification is explicitly enabled.
 Only exact current-revision API snapshots at most two reconciliation intervals
-old contribute to current categories; expired terminal/obsolete snapshots are
-retained and labeled separately. API-completed checks and checks whose only associated PRs are
-closed/superseded do not count toward running or pending. An unassociated,
-ambiguous, expired or not yet scanned identity is unverified. Counts are
-partial (checks never observed locally are not included; the fixed ten HTTP
-dispatches per sweep may cover only a few identities) and pending is never
+old contribute to current categories; expired terminal, nonterminal and obsolete snapshots are retained and labeled separately. API-completed checks and checks whose only associated PRs are
+closed/superseded do not count toward running or pending. A fresh exact API status with unproven PR scope has its own running/pending category, never open-PR activity. Missing or invalid exact-revision evidence, including legacy obsolete records without proven merge state, remains unverified; expired evidence does not count as current. Counts are partial (checks never observed locally are not included; bounded quota-aware dispatches may cover only some identities) and pending is never
 running. Disabled/failed summaries show unavailable, rather than a misleading
 zero. The older observed cards, retained history and native metrics are
 unchanged; API snapshots do not synthesize webhook receipts, CI-end events,
@@ -320,9 +331,10 @@ cleanup. The existing `DATA_RETENTION_DAYS` policy also applies to these records
    openssl rand -hex 32
    ```
 
-2. **Set the secret in your environment**:
+2. **Set the secret in your environment** (paste the generated value when the command is waiting for input, then press Enter):
    ```bash
-   export WEBHOOK_SECRET=your_generated_secret_here
+   read -r -s WEBHOOK_SECRET
+   export WEBHOOK_SECRET
    ```
 
 3. **Configure the GitHub webhook**:

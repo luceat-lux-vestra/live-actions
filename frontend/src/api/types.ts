@@ -281,7 +281,7 @@ export interface ExternalActiveCheck {
   provider: string
   native_status: string
   category: 'running' | 'pending' | 'stale' | 'unknown'
-  current_category?: 'running' | 'pending' | 'api_completed' | 'obsolete' | 'last_terminal' | 'last_obsolete' | 'unverified'
+  current_category?: 'running' | 'pending' | 'api_completed' | 'obsolete' | 'last_terminal' | 'last_nonterminal' | 'last_obsolete' | 'running_scope_unproven' | 'pending_scope_unproven' | 'unverified'
   current_verified_at?: string
   started_at: string | null
   observed_at: string
@@ -293,9 +293,12 @@ export interface ExternalActiveCheck {
 export interface ExternalCurrentCheckSummary {
   running: number
   pending: number
+  running_scope_unproven: number
+  pending_scope_unproven: number
   api_completed: number
   obsolete: number
   last_confirmed_terminal: number
+  last_confirmed_nonterminal: number
   last_confirmed_obsolete: number
   unverified: number
   freshness_seconds: number

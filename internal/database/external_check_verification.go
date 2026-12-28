@@ -37,23 +37,27 @@ func (db *DBWrapper) ListExternalCheckVerificationCandidates(ctx context.Context
 // rechecks from live candidates and allows a bounded recent/current priority
 // lane without advancing the historical first-observation cursor.
 type ExternalCheckVerificationSchedule struct {
-	TerminalBefore, ObsoleteBefore time.Time
-	PrioritySince                  time.Time
-	PreferActive                   bool
+	TerminalBefore, ObsoleteBefore           time.Time
+	PrioritySince                            time.Time
+	PreferActive                             bool
+	SkipTerminalRefresh, OnlyTerminalRefresh bool
 }
 
-func (db *DBWrapper) ListExternalCheckScheduledCandidates(ctx context.Context, cutoff, reverifyBefore time.Time, afterID, throughID int64, limit int, excludeNative bool, policy ExternalCheckVerificationSchedule) ([]ExternalCheckVerificationCandidate, error) {
+// externalCandidateQueryPlan keeps the historical and priority lane's SQL
+// shape separate from parameter binding and result decoding.
+type externalCandidateQueryPlan struct {
+	priority                                                                       bool
+	order, innerOrder, innerLimit, outerLimit, rankCTE, finalSource, prioritySeeds string
+}
 
-	if afterID < 0 || throughID < afterID || limit < 1 || limit > 100 || policy.TerminalBefore.IsZero() || policy.ObsoleteBefore.IsZero() {
-		return nil, fmt.Errorf("invalid verification candidate bounds")
-	}
+func planExternalCandidates(policy ExternalCheckVerificationSchedule) externalCandidateQueryPlan {
 	priority := !policy.PrioritySince.IsZero()
 	order := "first_id ASC"
 	if priority {
 		if policy.PreferActive {
-			order = "prior_active DESC, CASE WHEN prior_active THEN priority_time ELSE -priority_time END ASC, first_id ASC"
+			order = "prior_active DESC, CASE WHEN prior_active THEN priority_time ELSE -priority_time END ASC, CASE WHEN prior_active THEN first_id ELSE -first_id END ASC"
 		} else {
-			order = "prior_active ASC, CASE WHEN prior_active THEN priority_time ELSE -priority_time END ASC, first_id ASC"
+			order = "prior_active ASC, CASE WHEN prior_active THEN priority_time ELSE -priority_time END ASC, CASE WHEN prior_active THEN first_id ELSE -first_id END ASC"
 		}
 	}
 	// Historical pages use the first-observation ID index and stop at the
@@ -62,11 +66,22 @@ func (db *DBWrapper) ListExternalCheckScheduledCandidates(ctx context.Context, c
 	// (verification table), not from the entire retained observation history.
 	// The existing exact-revision join below still validates active evidence.
 	innerOrder := "first.id ASC"
+	innerLimit, outerLimit := "LIMIT ?", ""
+	finalSource := "eligible"
+	rankCTE := ""
 	if priority {
 		innerOrder = order
+		innerLimit, outerLimit = "LIMIT ?", "LIMIT ?"
+		// Order and materialize only a bounded 4x priority shortlist before
+		// repository ranking; never window-rank the whole eligible set.
+		// Recent arrivals and due active candidates retain their priority
+		// order within the shortlist. The independent historical cursor
+		// covers identities outside it without advancing priority state.
+		rankCTE = ", ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY repository_id ORDER BY " + order + ") AS repo_rank FROM eligible)"
+		finalSource = "ranked"
+		order = "repo_rank ASC, " + order
 	}
 	var prioritySeeds string
-	var args []any
 	if priority {
 		prioritySeeds = `JOIN (
 			SELECT (SELECT MIN(first_ob.id) FROM check_run_observations first_ob
@@ -82,9 +97,32 @@ func (db *DBWrapper) ListExternalCheckScheduledCandidates(ctx context.Context, c
 				AND prior.observation_revision=(SELECT MAX(other.id) FROM check_run_observations other
 					WHERE other.repository_id=prior.repository_id AND other.check_run_id=prior.check_run_id)
 		) seeds ON seeds.first_id=first.id`
+	}
+	return externalCandidateQueryPlan{priority: priority, order: order, innerOrder: innerOrder,
+		innerLimit: innerLimit, outerLimit: outerLimit, rankCTE: rankCTE, finalSource: finalSource, prioritySeeds: prioritySeeds}
+}
+
+func (p externalCandidateQueryPlan) args(policy ExternalCheckVerificationSchedule, cutoff, reverifyBefore time.Time, afterID, throughID int64, limit int, excludeNative bool) []any {
+	var args []any
+	if p.priority {
 		args = append(args, policy.PrioritySince.UnixMilli())
 	}
-	args = append(args, afterID, throughID, excludeNative, cutoff.UnixMilli(), policy.TerminalBefore.UnixMilli(), policy.ObsoleteBefore.UnixMilli(), reverifyBefore.UnixMilli(), limit)
+	args = append(args, afterID, throughID, excludeNative, cutoff.UnixMilli(), policy.SkipTerminalRefresh, policy.OnlyTerminalRefresh, policy.TerminalBefore.UnixMilli(), policy.ObsoleteBefore.UnixMilli(), reverifyBefore.UnixMilli())
+	if p.priority {
+		args = append(args, 4*limit, limit)
+	} else {
+		args = append(args, limit)
+	}
+	return args
+}
+
+func (db *DBWrapper) ListExternalCheckScheduledCandidates(ctx context.Context, cutoff, reverifyBefore time.Time, afterID, throughID int64, limit int, excludeNative bool, policy ExternalCheckVerificationSchedule) ([]ExternalCheckVerificationCandidate, error) {
+
+	if (policy.SkipTerminalRefresh && policy.OnlyTerminalRefresh) || afterID < 0 || throughID < afterID || limit < 1 || limit > 100 || policy.TerminalBefore.IsZero() || policy.ObsoleteBefore.IsZero() {
+		return nil, fmt.Errorf("invalid verification candidate bounds")
+	}
+	plan := planExternalCandidates(policy)
+	args := plan.args(policy, cutoff, reverifyBefore, afterID, throughID, limit, excludeNative)
 	rows, err := db.readDB.QueryContext(ctx, `
 		WITH evidence AS NOT MATERIALIZED (
 			SELECT `+checkEvidenceColumns+` FROM check_run_observations
@@ -98,7 +136,7 @@ func (db *DBWrapper) ListExternalCheckScheduledCandidates(ctx context.Context, c
                     AND json_extract(verified.snapshot,'$.status') IN ('queued','waiting','requested','pending','in_progress'),0) AS prior_active,
                 COALESCE(verified.verified_at_ms, chosen.received_at_ms) AS priority_time
 			FROM check_run_observations first
-            `+prioritySeeds+`
+            `+plan.prioritySeeds+`
 			JOIN evidence chosen ON chosen.id = (
 				SELECT candidate.id FROM evidence candidate
 				WHERE candidate.repository_id = first.repository_id AND candidate.check_run_id = first.check_run_id
@@ -122,17 +160,19 @@ func (db *DBWrapper) ListExternalCheckScheduledCandidates(ctx context.Context, c
 					AND COALESCE(json_extract(chosen.snapshot, '$.check_run.app.owner.login'), '') = 'github'))
 				AND (SELECT MAX(received_at_ms) FROM evidence other
 					WHERE other.repository_id = first.repository_id AND other.check_run_id = first.check_run_id) <= ?
+                AND (NOT ? OR verified.repository_id IS NULL OR json_extract(verified.snapshot,'$.status')<>'completed')
+                AND (NOT ? OR json_extract(verified.snapshot,'$.status')='completed')
                 AND (verified.repository_id IS NULL OR verified.verified_at_ms < CASE
                     WHEN json_extract(verified.snapshot,'$.status')='completed' THEN ?
                     WHEN json_extract(verified.snapshot,'$.pr_scope') IN ('obsolete','unknown','unassociated') THEN ?
                     ELSE ? END)
 				AND (`+checkUncertaintyQuery+`) = 0
-            ORDER BY `+innerOrder+` LIMIT ?
-        )
+            ORDER BY `+plan.innerOrder+" "+plan.innerLimit+`
+        )`+plan.rankCTE+`
         SELECT chosen.id, chosen.delivery_id, chosen.received_at_ms, chosen.snapshot,
 			chosen.last_received,
 			0, chosen.first_id, chosen.revision
-		FROM eligible chosen ORDER BY `+order, args...)
+		FROM `+plan.finalSource+` chosen ORDER BY `+plan.order+" "+plan.outerLimit, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -150,6 +190,27 @@ func (db *DBWrapper) ListExternalCheckScheduledCandidates(ctx context.Context, c
 	return candidates, rows.Err()
 }
 
+// Validate the observed candidate before dereferencing any optional identities.
+func validExternalVerificationCandidate(candidate ExternalCheckVerificationCandidate) bool {
+	state := candidate.State
+	event := state.Observation.Event
+	return !(candidate.Revision != state.ObservationRevision || candidate.Revision < state.Observation.ID || state.FirstObservationID <= 0 || state.Observation.ID <= 0 ||
+		state.OrderingUncertain || event.CheckRun.Status == "completed" ||
+		!models.ValidExternalCheckVerificationStatus(event.CheckRun.Status) || event.Repository.ID <= 0 || event.CheckRun.ID <= 0 || event.CheckRun.App == nil || event.CheckRun.App.ID <= 0)
+}
+
+// Bind a verification snapshot to the exact selected observation revision.
+// Call only after the candidate has passed validExternalVerificationCandidate.
+func externalVerificationMatches(candidate ExternalCheckVerificationCandidate, verification models.ExternalCheckVerification) bool {
+	state := candidate.State
+	event := state.Observation.Event
+	return !(verification.RepositoryID != event.Repository.ID || verification.CheckRunID != event.CheckRun.ID ||
+		verification.AppID != event.CheckRun.App.ID || !strings.EqualFold(verification.HeadSHA, event.CheckRun.HeadSHA) ||
+		verification.FirstObservation != state.FirstObservationID || verification.ObservationID != state.Observation.ID ||
+		verification.ObservationRevision != candidate.Revision || !verification.LastReceivedAt.Equal(state.LastReceivedAt) ||
+		verification.VerifiedAt.IsZero() || verification.VerifiedAt.Before(state.LastReceivedAt))
+}
+
 // StoreExternalCheckVerification persists only positive, typed API evidence.
 // The INSERT ... SELECT and monotonic conflict update run atomically on the
 // writer. Equal receipt timestamps cannot hide intervening new deliveries.
@@ -157,16 +218,7 @@ func (db *DBWrapper) StoreExternalCheckVerification(ctx context.Context, candida
 	if err := verification.Validate(); err != nil {
 		return false, err
 	}
-	state := candidate.State
-	event := state.Observation.Event
-	if candidate.Revision != state.ObservationRevision || candidate.Revision < state.Observation.ID || state.FirstObservationID <= 0 || state.Observation.ID <= 0 ||
-		state.OrderingUncertain || event.CheckRun.Status == "completed" ||
-		!models.ValidExternalCheckVerificationStatus(event.CheckRun.Status) || event.Repository.ID <= 0 || event.CheckRun.ID <= 0 || event.CheckRun.App == nil || event.CheckRun.App.ID <= 0 ||
-		verification.RepositoryID != event.Repository.ID || verification.CheckRunID != event.CheckRun.ID ||
-		verification.AppID != event.CheckRun.App.ID || !strings.EqualFold(verification.HeadSHA, event.CheckRun.HeadSHA) ||
-		verification.FirstObservation != state.FirstObservationID || verification.ObservationID != state.Observation.ID ||
-		verification.ObservationRevision != candidate.Revision || !verification.LastReceivedAt.Equal(state.LastReceivedAt) ||
-		verification.VerifiedAt.IsZero() || verification.VerifiedAt.Before(state.LastReceivedAt) {
+	if !validExternalVerificationCandidate(candidate) || !externalVerificationMatches(candidate, verification) {
 		return false, fmt.Errorf("verification does not match the selected observation revision")
 	}
 	snapshot, err := json.Marshal(verification)
