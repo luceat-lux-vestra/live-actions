@@ -31,9 +31,10 @@ export function externalView(source: 'reviews'): Extract<ExternalView, { source:
 export function externalView(source: ActivitySource): ExternalView
 export function externalView(source: ActivitySource): ExternalView {
   switch (source) {
-    case 'checks': return { page: 'external-checks', source, repositoryId: '0', appId: '0', status: '', includeNative: false }
     case 'statuses': return { page: 'external-checks', source, repositoryId: '0', contextName: '', stateFilter: '' }
     case 'reviews': return { page: 'external-checks', source }
+    case 'checks':
+    default: return { page: 'external-checks', source: 'checks', repositoryId: '0', appId: '0', status: '', includeNative: false }
   }
 }
 
@@ -92,23 +93,36 @@ export function parseHashRoute(hash: string): NavigationRoute {
   }
 }
 
+function appendFilter(params: URLSearchParams, key: string, value: string, defaultValue = '') {
+  if (value !== defaultValue) params.set(key, value)
+}
+
+function appendCheckFilters(params: URLSearchParams, view: CheckRunsView) {
+  appendFilter(params, 'repo', view.repositoryId, '0')
+  appendFilter(params, 'app', view.appId, '0')
+  appendFilter(params, 'status', view.status)
+  appendFilter(params, 'native', view.includeNative ? '1' : '')
+}
+
+function appendStatusFilters(params: URLSearchParams, view: CommitStatusesView) {
+  appendFilter(params, 'repo', view.repositoryId, '0')
+  appendFilter(params, 'context', view.contextName)
+  appendFilter(params, 'state', view.stateFilter)
+}
+
 export function formatHashRoute(route: NavigationRoute): string {
-  const path = '#/' + route.page
+  const path = `#/${route.page}`
   if (route.page !== 'external-checks') return path
   const params = new URLSearchParams()
-  if (route.source !== 'checks') params.set('tab', route.source)
-  if (route.source !== 'reviews' && route.repositoryId !== '0') params.set('repo', route.repositoryId)
-  if (route.source === 'checks') {
-    if (route.appId !== '0') params.set('app', route.appId)
-    if (route.status) params.set('status', route.status)
-    if (route.includeNative) params.set('native', '1')
-  }
-  if (route.source === 'statuses') {
-    if (route.contextName) params.set('context', route.contextName)
-    if (route.stateFilter) params.set('state', route.stateFilter)
+  appendFilter(params, 'tab', route.source, 'checks')
+  switch (route.source) {
+    case 'checks': appendCheckFilters(params, route); break
+    case 'statuses': appendStatusFilters(params, route); break
+    case 'reviews':
+    default: break
   }
   const query = params.toString()
-  return query ? path + '?' + query : path
+  return query ? `${path}?${query}` : path
 }
 
 export function useHashNavigation() {
