@@ -8,6 +8,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/x509"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -26,7 +27,9 @@ import (
 	"github.com/gateixeira/live-actions/internal/config"
 	"github.com/gateixeira/live-actions/internal/database"
 	"github.com/gateixeira/live-actions/pkg/logger"
+	"github.com/gateixeira/live-actions/pkg/metrics"
 	"github.com/gin-gonic/gin"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,6 +79,23 @@ func TestNativeOptionsNoProviderCredentialAndCanaryNoSink(t *testing.T) {
 }
 
 func TestNativeEnabledActualHMACFinalReceiptAndSignedPrivateHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		providerOffset time.Duration
+		wantHandoff    bool
+	}{
+		{"ordinary", -time.Second, true},
+		{"bounded provider clock ahead", 2 * time.Second, true},
+		{"over bound no notification", 10 * time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testNativeHMACFinalReceiptAndSignedPrivateHandoff(t, tc.providerOffset, tc.wantHandoff)
+		})
+	}
+}
+
+func testNativeHMACFinalReceiptAndSignedPrivateHandoff(t *testing.T, providerOffset time.Duration, wantHandoff bool) {
+	t.Helper()
 	dir := privateTestDirectory(t)
 	now := time.Now().UTC().Truncate(time.Second)
 	pub, key, err := ed25519.GenerateKey(nil)
@@ -89,7 +109,6 @@ func TestNativeEnabledActualHMACFinalReceiptAndSignedPrivateHandoff(t *testing.T
 	require.NoError(t, err)
 	defer listener.Close()
 	require.NoError(t, os.Chmod(socketPath, 0600))
-	require.NoError(t, listener.SetDeadline(time.Now().Add(5*time.Second)))
 	source := sourceConfig{Mode: "native-enabled", Owner: "owner", ActivatedAt: now.Add(-time.Minute).Format(time.RFC3339Nano), Audience: "https://ep.example.test", SigningKeyFile: keyPath, SocketPath: socketPath}
 	path := nativeConfig(t, dir, source)
 	opts, err := LoadOptions(path, time.Now, func(bool) { t.Error("provider callback invoked") })
@@ -126,41 +145,12 @@ func TestNativeEnabledActualHMACFinalReceiptAndSignedPrivateHandoff(t *testing.T
 	const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 	const runID = "9007199254740993"
 	const repoID = "9223372036854775807"
-	payload := fmt.Sprintf(`{"action":"completed","repository":{"name":"fixture","id":%s,"full_name":"owner/fixture","url":"https://api.github.com/repos/owner/fixture"},"workflow_run":{"id":%s,"name":"Build CI","status":"completed","run_attempt":2,"head_sha":"0123456789012345678901234567890123456789","html_url":"https://example.invalid/not-trusted","display_title":"ignored","created_at":%q,"run_started_at":%q,"updated_at":%q,"conclusion":"success","repository":{"id":%s,"full_name":"owner/fixture"}}}`, repoID, runID, now.Add(-time.Minute).Format(time.RFC3339), now.Add(-time.Second).Format(time.RFC3339), now.Format(time.RFC3339), repoID)
-	received := make(chan struct {
-		body envelope
-		err  error
-	}, 1)
-	go func() {
-		var result struct {
-			body envelope
-			err  error
-		}
-		defer func() { received <- result }()
-		c, err := listener.AcceptUnix()
-		if err != nil {
-			result.err = err
-			return
-		}
-		defer c.Close()
-		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-		raw, err := io.ReadAll(c)
-		if err != nil {
-			result.err = err
-			return
-		}
-		if err = json.Unmarshal(raw, &result.body); err != nil {
-			result.err = err
-			return
-		}
-		var outcome string
-		var committed int
-		if err = r.QueryRow("SELECT outcome,native_effect_committed FROM webhook_admission_receipts WHERE delivery_id=?", guid).Scan(&outcome, &committed); err != nil || outcome != "processed" || committed != 1 {
-			result.err = fmt.Errorf("handoff before exact finalized native receipt")
-			return
-		}
-		_, result.err = io.WriteString(c, "{\"ok\":true,\"result\":{\"status\":\"claimed\"}}\n")
-	}()
+	completed := time.Now().UTC().Truncate(time.Millisecond).Add(providerOffset)
+	payload := fmt.Sprintf(`{"action":"completed","repository":{"name":"fixture","id":%s,"full_name":"owner/fixture","url":"https://api.github.com/repos/owner/fixture"},"workflow_run":{"id":%s,"name":"Build CI","status":"completed","run_attempt":2,"head_sha":"0123456789012345678901234567890123456789","html_url":"https://example.invalid/not-trusted","display_title":"ignored","created_at":%q,"run_started_at":%q,"updated_at":%q,"conclusion":"success","repository":{"id":%s,"full_name":"owner/fixture"}}}`, repoID, runID, now.Add(-time.Minute).Format(time.RFC3339), now.Add(-time.Second).Format(time.RFC3339), completed.Format("2006-01-02T15:04:05.000Z"), repoID)
+	var received <-chan nativeHandoffResult
+	if wantHandoff {
+		received = listenNativeHandoff(t, listener, r, guid)
+	}
 	req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(payload))
 	mac := hmac.New(sha256.New, []byte(runtimeConfig.Vars.WebhookSecret))
 	_, _ = mac.Write([]byte(payload))
@@ -168,9 +158,89 @@ func TestNativeEnabledActualHMACFinalReceiptAndSignedPrivateHandoff(t *testing.T
 	req.Header.Set(handlers.GitHubEventHeader, "workflow_run")
 	req.Header.Set(handlers.GitHubDeliveryHeader, guid)
 	ack := httptest.NewRecorder()
+	leadBefore := nativeCIObservation(t, "provider_clock_lead_exceeded")
+	reservedBefore := nativeCIObservation(t, "reserved")
 	router.ServeHTTP(ack, req)
 	require.Equal(t, http.StatusAccepted, ack.Code)
 	require.Empty(t, ack.Result().Header.Get(handlers.CIReceiptHeader))
+	if !wantHandoff {
+		// Over-bound provider clock must not alter ordinary native ingestion.
+		require.Eventually(t, func() bool { return nativeReceiptCommitted(r, guid) }, 3*time.Second, 10*time.Millisecond)
+		// No socket is insufficient: a later projection or signer could
+		// refuse an event even if admission incorrectly reserved it.
+		require.Equal(t, leadBefore+1, nativeCIObservation(t, "provider_clock_lead_exceeded"))
+		require.Equal(t, reservedBefore, nativeCIObservation(t, "reserved"))
+		requireNoNativeSocketConnection(t, listener, 100*time.Millisecond, "over-bound native event handed off")
+		return
+	}
+	requireNativeHandoff(t, received, pub, repoID, runID, completed, providerOffset)
+	require.Equal(t, leadBefore, nativeCIObservation(t, "provider_clock_lead_exceeded"))
+	require.Equal(t, reservedBefore+1, nativeCIObservation(t, "reserved"))
+	// The receiver acknowledgement is a temporary local mock only, not
+	// evidence of subscriber delivery or actual Project membership.
+	requireNoNativeSocketConnection(t, listener, 40*time.Millisecond, "unexpected retry")
+}
+
+// nativeCIObservation reads the real fixed-label operational counter.
+// The literal expectations deliberately do not reuse admission's classifier.
+func nativeCIObservation(t *testing.T, outcome string) float64 {
+	t.Helper()
+	var m dto.Metric
+	require.NoError(t, metrics.GetRegistry().CICompletionObservationsTotal.WithLabelValues("native_enabled", outcome).Write(&m))
+	require.NotNil(t, m.Counter)
+	return m.GetCounter().GetValue()
+}
+
+type nativeHandoffResult struct {
+	body envelope
+	err  error
+}
+
+func nativeReceiptCommitted(r *sql.DB, guid string) bool {
+	var outcome string
+	var committed int
+	return r.QueryRow("SELECT outcome,native_effect_committed FROM webhook_admission_receipts WHERE delivery_id=?", guid).Scan(&outcome, &committed) == nil && outcome == "processed" && committed == 1
+}
+
+func listenNativeHandoff(t *testing.T, listener *net.UnixListener, r *sql.DB, guid string) <-chan nativeHandoffResult {
+	t.Helper()
+	received := make(chan nativeHandoffResult, 1)
+	require.NoError(t, listener.SetDeadline(time.Now().Add(5*time.Second)))
+	go func() { received <- receiveFinalizedNativeHandoff(listener, r, guid) }()
+	return received
+}
+
+func receiveFinalizedNativeHandoff(listener *net.UnixListener, r *sql.DB, guid string) nativeHandoffResult {
+	var result nativeHandoffResult
+	c, err := listener.AcceptUnix()
+	if err != nil {
+		result.err = err
+		return result
+	}
+	defer c.Close()
+	if err = c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		result.err = err
+		return result
+	}
+	raw, err := io.ReadAll(c)
+	if err != nil {
+		result.err = err
+		return result
+	}
+	if err = json.Unmarshal(raw, &result.body); err != nil {
+		result.err = err
+		return result
+	}
+	if !nativeReceiptCommitted(r, guid) {
+		result.err = fmt.Errorf("handoff before exact finalized native receipt")
+		return result
+	}
+	_, result.err = io.WriteString(c, "{\"ok\":true,\"result\":{\"status\":\"claimed\"}}\n")
+	return result
+}
+
+func requireNativeHandoff(t *testing.T, received <-chan nativeHandoffResult, pub ed25519.PublicKey, repoID, runID string, completed time.Time, providerOffset time.Duration) {
+	t.Helper()
 	select {
 	case got := <-received:
 		require.NoError(t, got.err)
@@ -178,19 +248,36 @@ func TestNativeEnabledActualHMACFinalReceiptAndSignedPrivateHandoff(t *testing.T
 		require.Equal(t, runID, got.body.Candidate.RunID)
 		require.Equal(t, "2", got.body.Candidate.Attempt)
 		require.Equal(t, "owner/fixture", got.body.Candidate.Repository)
+		require.Equal(t, completed.Format("2006-01-02T15:04:05.000Z"), got.body.Candidate.CompletedAt)
+		actualReceived, err := time.Parse(time.RFC3339Nano, got.body.Candidate.ReceivedAt)
+		require.NoError(t, err)
+		expiryBase := completed
+		if providerOffset > 0 {
+			// The wall-clock HMAC/receipt/socket fixture is valid only when
+			// receipt still precedes provider completion. A host stall beyond
+			// the intended lead must fail, not certify an ordinary completion
+			// as a bounded-skew pass. Deterministic projection/signing tests
+			// separately cover exact and fractional lead boundaries.
+			require.True(t, actualReceived.Before(completed), "fixture must actually exercise a future provider timestamp")
+			require.LessOrEqual(t, completed.Sub(actualReceived), 3*time.Second)
+			expiryBase = actualReceived
+		}
+		require.Equal(t, expiryBase.Add(5*time.Minute).Format("2006-01-02T15:04:05.000Z"), got.body.Candidate.ValidUntil)
 		sig, err := base64.RawURLEncoding.DecodeString(got.body.Signature)
 		require.NoError(t, err)
 		require.True(t, ed25519.Verify(pub, canonicalEnvelope(got.body), sig))
 	case <-time.After(6 * time.Second):
 		t.Fatal("native signed socket candidate missing")
 	}
-	// The receiver acknowledgement is a temporary local mock only, not
-	// evidence of subscriber delivery or actual Project membership.
-	require.NoError(t, listener.SetDeadline(time.Now().Add(40*time.Millisecond)))
+}
+
+func requireNoNativeSocketConnection(t *testing.T, listener *net.UnixListener, wait time.Duration, message string) {
+	t.Helper()
+	require.NoError(t, listener.SetDeadline(time.Now().Add(wait)))
 	c, err := listener.AcceptUnix()
 	if c != nil {
 		_ = c.Close()
-		t.Fatal("unexpected retry")
+		t.Fatal(message)
 	}
 	var timeout net.Error
 	require.ErrorAs(t, err, &timeout)
