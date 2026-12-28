@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 export type Page = 'dashboard' | 'failures' | 'labels' | 'external-checks'
 export type ActivitySource = 'checks' | 'statuses' | 'reviews'
@@ -22,6 +22,9 @@ export type CommitStatusesView = {
 
 export type ExternalView = CheckRunsView | CommitStatusesView | { page: 'external-checks'; source: 'reviews' }
 export type NavigationRoute = { page: Exclude<Page, 'external-checks'> } | ExternalView
+export type NavigationUpdate = NavigationRoute | ((current: NavigationRoute) => NavigationRoute)
+
+const appNavigationEvent = 'live-actions:hash-navigation'
 
 const maxInt64 = 9223372036854775807n
 
@@ -131,31 +134,56 @@ export function useHashNavigation() {
     route: parseHashRoute(window.location.hash),
     restoration: 0,
   }))
+  const observedFragment = useRef(window.location.hash)
+
   useEffect(() => {
-    function readLocation() {
-      const next = parseHashRoute(window.location.hash)
+    function restoreLocation() {
+      // A real traversal is a new restoration even when its applied route
+      // equals the previous one. Drafts belong to the observed history entry.
+      const fragment = window.location.hash
+      observedFragment.current = fragment
+      const next = parseHashRoute(fragment)
+      setNavigation(previous => ({ route: next, restoration: previous.restoration + 1 }))
+    }
+    function readHashChange() {
+      // Browser traversal dispatches popstate before the paired hashchange.
+      // A direct fragment edit without popstate still restores the view.
+      if (window.location.hash !== observedFragment.current) restoreLocation()
+    }
+    function readAppNavigation() {
+      const fragment = window.location.hash
+      observedFragment.current = fragment
+      const next = parseHashRoute(fragment)
       setNavigation(previous => formatHashRoute(previous.route) === formatHashRoute(next)
         ? previous
-        : { route: next, restoration: previous.restoration + 1 })
+        : { ...previous, route: next })
     }
-    window.addEventListener('hashchange', readLocation)
-    window.addEventListener('popstate', readLocation)
-    readLocation()
+    window.addEventListener('popstate', restoreLocation)
+    window.addEventListener('hashchange', readHashChange)
+    window.addEventListener(appNavigationEvent, readAppNavigation)
+    readHashChange()
     return () => {
-      window.removeEventListener('hashchange', readLocation)
-      window.removeEventListener('popstate', readLocation)
+      window.removeEventListener('popstate', restoreLocation)
+      window.removeEventListener('hashchange', readHashChange)
+      window.removeEventListener(appNavigationEvent, readAppNavigation)
     }
   }, [])
 
-  const navigate = useCallback((next: NavigationRoute) => {
+  const navigate = useCallback((update: NavigationUpdate) => {
+    // The URL is the synchronous source of truth even while React is
+    // scheduling a restoration. Derive partial updates from that route.
+    const current = parseHashRoute(window.location.hash)
+    const next = typeof update === 'function' ? update(current) : update
     const canonical = parseHashRoute(formatHashRoute(next))
     const hash = formatHashRoute(canonical)
-    // Enqueue the app-initiated route before updating the fragment so
-    // even a synchronous location event cannot count it as a restoration.
-    setNavigation(previous => formatHashRoute(previous.route) === hash
-      ? previous
-      : { ...previous, route: canonical })
-    if (formatHashRoute(parseHashRoute(window.location.hash)) !== hash) window.location.hash = hash
+    if (formatHashRoute(current) === hash) return
+
+    // pushState changes only this fragment and does not emit the native
+    // restoration events. Notify all mounted navigation consumers explicitly.
+    window.history.pushState(null, '', hash)
+    observedFragment.current = hash
+    setNavigation(previous => ({ ...previous, route: canonical }))
+    window.dispatchEvent(new Event(appNavigationEvent))
   }, [])
   return { ...navigation, navigate }
 }

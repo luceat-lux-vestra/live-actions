@@ -399,9 +399,14 @@ function useAppliedText(applied: string, restoration: number) {
   return [sameEntry ? draft.value : applied, (value: string) => setDraft({ applied, restoration, value })] as const
 }
 
-function CheckRuns(props: LiveCheckProps & { view: CheckRunsView; restoration: number; onViewChange: (view: ExternalView) => void }) {
+type ExternalViewUpdate = (current: ExternalView) => ExternalView
+type ChangeExternalView = (update: ExternalViewUpdate) => void
+
+function CheckRuns(props: LiveCheckProps & { view: CheckRunsView; restoration: number; onViewChange: ChangeExternalView }) {
   const { ready, refreshSignal, connected, view, onViewChange } = props
   const { repositoryId, appId, status, includeNative } = view
+  const changeView = (update: (current: CheckRunsView) => CheckRunsView) =>
+    onViewChange(current => current.source === 'checks' ? update(current) : current)
   const [statusInput, setStatusInput] = useAppliedText(status, props.restoration)
   const statusTooLong = exceedsCharacterLimit(statusInput, nativeStateCharacterLimit)
   const history = useScopedHistory(JSON.stringify([repositoryId, appId, status, includeNative]))
@@ -432,15 +437,15 @@ function CheckRuns(props: LiveCheckProps & { view: CheckRunsView; restoration: n
         e.preventDefault()
         if (statusTooLong) return
         history.reset()
-        onViewChange({ ...view, status: statusInput.trim() })
+        changeView(current => ({ ...current, status: statusInput.trim() }))
       }}>
         <FilterSelect label="Repository" value={repositoryId} options={options.repositories} onChange={(value) => {
           history.reset()
-          onViewChange({ ...view, repositoryId: value })
+          changeView(current => ({ ...current, repositoryId: value }))
         }} />
         <FilterSelect label="Provider" value={appId} options={options.providers} onChange={(value) => {
           history.reset()
-          onViewChange({ ...view, appId: value })
+          changeView(current => ({ ...current, appId: value }))
         }} />
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Native status
@@ -450,11 +455,11 @@ function CheckRuns(props: LiveCheckProps & { view: CheckRunsView; restoration: n
         {statusTooLong && <p role="alert" className="text-xs text-amber-400">Native status must contain at most {nativeStateCharacterLimit} characters.</p>}
         <label className="flex items-center gap-2 text-sm text-gray-400">
           <input type="checkbox" checked={includeNative} onChange={(e) => {
-            history.reset(); onViewChange({ ...view, includeNative: e.target.checked })
+            history.reset(); changeView(current => ({ ...current, includeNative: e.target.checked }))
           }} /> Include native Actions
         </label>
         <button type="button" className={buttonClass} onClick={() => {
-          setStatusInput(''); history.reset(); onViewChange(externalView('checks'))
+          setStatusInput(''); history.reset(); changeView(() => externalView('checks'))
         }}>Clear filters</button>
       </form>
       <ReconciledChecks summary={currentSummary} />
@@ -471,9 +476,11 @@ function CheckRuns(props: LiveCheckProps & { view: CheckRunsView; restoration: n
   )
 }
 
-function CommitStatuses(props: LiveCheckProps & { view: CommitStatusesView; restoration: number; onViewChange: (view: ExternalView) => void }) {
+function CommitStatuses(props: LiveCheckProps & { view: CommitStatusesView; restoration: number; onViewChange: ChangeExternalView }) {
   const { ready, refreshSignal, connected, view, onViewChange } = props
   const { repositoryId, contextName, stateFilter } = view
+  const changeView = (update: (current: CommitStatusesView) => CommitStatusesView) =>
+    onViewChange(current => current.source === 'statuses' ? update(current) : current)
   const [contextInput, setContextInput] = useAppliedText(contextName, props.restoration)
   const [stateInput, setStateInput] = useAppliedText(stateFilter, props.restoration)
   const contextTooLong = exceedsCharacterLimit(contextInput, contextCharacterLimit)
@@ -496,10 +503,10 @@ function CommitStatuses(props: LiveCheckProps & { view: CommitStatusesView; rest
       <form className="flex flex-wrap items-end gap-3" onSubmit={(e) => {
         e.preventDefault()
         if (filtersTooLong) return
-        history.reset(); onViewChange({ ...view, contextName: contextInput.trim() ? contextInput : '', stateFilter: stateInput.trim() })
+        history.reset(); changeView(current => ({ ...current, contextName: contextInput.trim() ? contextInput : '', stateFilter: stateInput.trim() }))
       }}>
         <FilterSelect label="Repository" value={repositoryId} options={options.repositories} onChange={(value) => {
-          history.reset(); onViewChange({ ...view, repositoryId: value })
+          history.reset(); changeView(current => ({ ...current, repositoryId: value }))
         }} />
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Context
@@ -513,7 +520,7 @@ function CommitStatuses(props: LiveCheckProps & { view: CommitStatusesView; rest
         {contextTooLong && <p role="alert" className="text-xs text-amber-400">Context must contain at most {contextCharacterLimit} characters.</p>}
         {stateTooLong && <p role="alert" className="text-xs text-amber-400">Native state must contain at most {nativeStateCharacterLimit} characters.</p>}
         <button type="button" className={buttonClass} onClick={() => {
-          setContextInput(''); setStateInput(''); history.reset(); onViewChange(externalView('statuses'))
+          setContextInput(''); setStateInput(''); history.reset(); changeView(() => externalView('statuses'))
         }}>Clear filters</button>
       </form>
       <CommitStatusOverview ready={ready} refreshSignal={refreshSignal} connected={connected} repositoryId={repositoryId} contextName={contextName} />
@@ -535,7 +542,7 @@ const activitySources: { id: ActivitySource; label: string }[] = [
   { id: 'reviews', label: 'Review activity' },
 ]
 
-function ActivityPanel({ view, props, restoration, onViewChange }: { view: ExternalView; props: ExternalChecksProps; restoration: number; onViewChange: (view: ExternalView) => void }) {
+function ActivityPanel({ view, props, restoration, onViewChange }: { view: ExternalView; props: ExternalChecksProps; restoration: number; onViewChange: ChangeExternalView }) {
   switch (view.source) {
     case 'checks': return <CheckRuns {...props} view={view} restoration={restoration} onViewChange={onViewChange} />
     case 'statuses': return <CommitStatuses {...props} view={view} restoration={restoration} onViewChange={onViewChange} refreshSignal={props.statusRefreshSignal ?? props.refreshSignal} />
@@ -548,14 +555,16 @@ export function ExternalChecks(props: ExternalChecksProps) {
   const { route, restoration, navigate } = useHashNavigation()
   const view = route.page === 'external-checks' ? route : externalView('checks')
   const source = view.source
+  const changeView: ChangeExternalView = update =>
+    navigate(current => current.page === 'external-checks' ? update(current) : current)
   return (
     <div className="space-y-4">
       <div role="group" aria-label="Activity source" className="flex flex-wrap gap-2">
         {activitySources.map(({ id, label }) => (
-          <button key={id} type="button" aria-pressed={source === id} className={`${buttonClass}${source === id ? ' bg-indigo-500/20' : ''}`} onClick={() => { if (source !== id) navigate(externalView(id)) }}>{label}</button>
+          <button key={id} type="button" aria-pressed={source === id} className={`${buttonClass}${source === id ? ' bg-indigo-500/20' : ''}`} onClick={() => changeView(current => current.source === id ? current : externalView(id))}>{label}</button>
         ))}
       </div>
-      <ActivityPanel view={view} props={props} restoration={restoration} onViewChange={navigate} />
+      <ActivityPanel view={view} props={props} restoration={restoration} onViewChange={changeView} />
     </div>
   )
 }

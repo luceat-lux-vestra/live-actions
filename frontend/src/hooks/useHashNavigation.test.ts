@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { externalView, formatHashRoute, parseHashRoute, routeForPage } from './useHashNavigation'
+import { act, renderHook } from '@testing-library/react'
+import { externalView, formatHashRoute, parseHashRoute, routeForPage, useHashNavigation } from './useHashNavigation'
 
 describe('hash route contract', () => {
   it('round-trips each allowed page and both applied filter types', () => {
@@ -29,5 +30,46 @@ describe('hash route contract', () => {
     expect(parseHashRoute(`#/external-checks?tab=statuses&context=${encodeURIComponent('x'.repeat(513))}`)).toEqual(externalView('statuses'))
     expect(parseHashRoute(`#/external-checks?status=${encodeURIComponent('😀'.repeat(128))}`)).toEqual({ ...externalView('checks'), status: '😀'.repeat(128) })
     expect(parseHashRoute(`#/external-checks?status=${encodeURIComponent('😀'.repeat(129))}`)).toEqual(externalView('checks'))
+  })
+})
+
+
+describe('hash navigation event ownership', () => {
+  it('synchronizes in-app routes without restoring drafts and deduplicates paired browser events', () => {
+    window.history.replaceState(null, '', '/#/external-checks')
+    const first = renderHook(() => useHashNavigation())
+    const second = renderHook(() => useHashNavigation())
+    try {
+      const route = { ...externalView('checks'), status: 'in_progress' }
+      act(() => first.result.current.navigate(route))
+      expect(first.result.current.route).toEqual(route)
+      expect(second.result.current.route).toEqual(route)
+      expect(first.result.current.restoration).toBe(0)
+      expect(second.result.current.restoration).toBe(0)
+
+      act(() => {
+        window.history.replaceState(null, '', '/#/external-checks?repo=0&status=in_progress')
+        window.dispatchEvent(new PopStateEvent('popstate'))
+        window.dispatchEvent(new HashChangeEvent('hashchange'))
+      })
+      expect(first.result.current.route).toEqual(route)
+      expect(second.result.current.route).toEqual(route)
+      expect(first.result.current.restoration).toBe(1)
+      expect(second.result.current.restoration).toBe(1)
+
+      // A direct fragment edit that has no paired popstate still restores.
+      act(() => {
+        window.history.replaceState(null, '', '/#/external-checks?status=queued')
+        window.dispatchEvent(new HashChangeEvent('hashchange'))
+      })
+      expect(first.result.current.route).toEqual({ ...route, status: 'queued' })
+      expect(second.result.current.route).toEqual({ ...route, status: 'queued' })
+      expect(first.result.current.restoration).toBe(2)
+      expect(second.result.current.restoration).toBe(2)
+    } finally {
+      first.unmount()
+      second.unmount()
+      window.history.replaceState(null, '', '/')
+    }
   })
 })

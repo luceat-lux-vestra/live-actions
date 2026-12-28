@@ -31,7 +31,7 @@ const state: CheckRunState = {
 
 describe('ExternalChecks', () => {
   beforeEach(() => {
-    window.history.replaceState(null, '', '/')
+    window.history.replaceState(null, '', '/#/external-checks')
     getExternalCheckSummary.mockResolvedValue({ running: 3, pending: 2, stale: 1, unknown: 0, completed: 120, active: [] })
     getCheckRunOptions.mockResolvedValue({
       repositories: [{ id: 12, label: 'owner/repo' }],
@@ -115,6 +115,64 @@ describe('ExternalChecks', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Apply status' }))
     expect(window.history.length).toBe(historyLength)
     expect(window.location.hash).toBe(fragment)
+  })
+
+  it('resets unapplied text on Back and Forward between equivalent noncanonical history fragments', async () => {
+    const earlier = '#/external-checks?repo=0&status=in_progress'
+    const later = '#/external-checks?status=in_progress'
+    window.history.replaceState(null, '', `/${earlier}`)
+    window.history.pushState(null, '', `/${later}`)
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await screen.findByText('Quality Gate')
+    const status = screen.getByLabelText('Native status')
+    fireEvent.change(status, { target: { value: 'draft before Back' } })
+    window.history.back()
+    await waitFor(() => expect(window.location.hash).toBe(earlier))
+    expect(status).toHaveValue('in_progress')
+    fireEvent.change(status, { target: { value: 'draft before Forward' } })
+    window.history.forward()
+    await waitFor(() => expect(window.location.hash).toBe(later))
+    expect(status).toHaveValue('in_progress')
+  })
+
+  it('applies the submitted status to the restored repository and provider even before React commits the restoration', async () => {
+    window.history.replaceState(null, '', '/#/external-checks?repo=12&app=88&status=completed')
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ repositoryId: '12', appId: '88', status: 'completed' }), expect.any(AbortSignal),
+    ))
+    fireEvent.change(screen.getByLabelText('Native status'), { target: { value: 'queued' } })
+    act(() => {
+      // Simulate the browser already restoring its location while the React
+      // update is queued. Dispatch Apply from the still-mounted old render.
+      window.history.replaceState(null, '', '/#/external-checks?status=in_progress')
+      window.dispatchEvent(new PopStateEvent('popstate'))
+      expect(screen.getByLabelText('Repository')).toHaveValue('12')
+      expect(screen.getByLabelText('Provider')).toHaveValue('88')
+      fireEvent.click(screen.getByRole('button', { name: 'Apply status' }))
+    })
+    await waitFor(() => expect(getCheckRunStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ repositoryId: '0', appId: '0', status: 'queued' }), expect.any(AbortSignal),
+    ))
+    expect(window.location.hash).toBe('#/external-checks?status=queued')
+  })
+
+  it('does not submit an obsolete check form after browser restoration switched to commit statuses', async () => {
+    window.history.replaceState(null, '', '/#/external-checks?repo=12&app=88&status=completed')
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await screen.findByText('Quality Gate')
+    fireEvent.change(screen.getByLabelText('Native status'), { target: { value: 'queued' } })
+    const restored = '#/external-checks?tab=statuses&context=quality&state=pending'
+    act(() => {
+      window.history.replaceState(null, '', `/${restored}`)
+      window.dispatchEvent(new PopStateEvent('popstate'))
+      fireEvent.click(screen.getByRole('button', { name: 'Apply status' }))
+    })
+    await waitFor(() => expect(getCommitStatusStates).toHaveBeenLastCalledWith(
+      expect.objectContaining({ context: 'quality', state: 'pending' }), expect.any(AbortSignal),
+    ))
+    expect(window.location.hash).toBe(restored)
+    expect(screen.getByRole('button', { name: 'Commit statuses' })).toHaveAttribute('aria-pressed', 'true')
   })
 
   it('discards an unapplied check status draft on Back and Forward but retains it during ordinary filter changes', async () => {
