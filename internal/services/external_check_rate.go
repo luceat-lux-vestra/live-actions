@@ -186,7 +186,7 @@ func (t *externalSweepTransport) tighten(now time.Time) {
 }
 
 func (t *externalSweepTransport) pace(ctx context.Context) error {
-	if t.dispatchLimit <= externalCheckRequestBudget || t.last.IsZero() {
+	if (t.dispatchLimit <= externalCheckRequestBudget && (t.r.external == nil || t.r.external.current == nil)) || t.last.IsZero() {
 		return ctx.Err()
 	}
 	wait := externalCheckDispatchSpacing - t.r.externalTime().Sub(t.last)
@@ -221,6 +221,13 @@ func (t *externalSweepTransport) RoundTrip(req *http.Request) (*http.Response, e
 		return nil, err
 	}
 	t.dispatched++
+	// The optional fixed GraphQL read shares the physical/wall/secondary
+	// transport budget, but is not a REST core request nor a REST-header
+	// observation. The GraphQL worker validates its own primary points.
+	if t.r.isCurrentGraphQLDispatch(req) {
+		t.last = now
+		return t.next.RoundTrip(req)
+	}
 	rate := t.r.externalCoreRate
 	if rate.reset.After(now) {
 		t.r.externalCoreRate.remaining = max(0, rate.remaining-1)

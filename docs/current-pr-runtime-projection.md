@@ -1,0 +1,126 @@
+# Current open-PR projection: optional backend integration
+
+The current-PR GraphQL worker is wired to the existing single reconciler in
+this candidate. It does not add a production data migration, a new service, a
+parallel poller, credentials, or automatic enablement.
+
+## Activation boundary
+
+EXTERNAL_CURRENT_PR_GRAPHQL_ENABLED defaults to false. A deliberate true
+requires the existing EXTERNAL_CHECK_RECONCILIATION_ENABLED and explicitly
+configured read-only reconciliation token, and only the already configured
+github.com origin. Other hosts retain legacy behavior until independently
+qualified. The actual production token's GraphQL/Checks/Pull requests/Commit
+statuses read coverage and mixed/rerun semantics must be qualified before
+enabling the feature. The backend publishes a locally sampled GitHub API
+projection, not proof of a provider review process heartbeat. No actual
+production endpoint or token has been used in this candidate.
+
+The new mode uses the existing physical wire cap, sequential pacing, wall
+deadline, native-first order and shared secondary backoff. Exactly the fixed
+read-only GraphQL POST to the trusted GitHub endpoint is admitted by the
+optional adapter, with generated query/variables and no redirect following.
+Actual GraphQL dispatches count against the same physical turn cap but do not
+debit or change REST core quota observations. GraphQL primary point evidence
+and same-window low-water reserve remain separate. Shared HTTP 403/429
+rate-limit evidence, explicit Retry-After or GraphQL HTTP 200 rate errors
+stop the shared turn. Unusable response evidence revokes expansion; impossible
+physical accounting invalidates the whole turn. An unknown or exhausted
+GraphQL quota never leads to a new token or unconstrained extra worker.
+
+Current open-HEAD work precedes ordinary retained-history work. Keep a
+bounded four-request history reservation (when the total can reasonably
+support it), and preserve full-width opportunities for deferred exact legacy
+work; very small allowances alternate whole current/history turns. This may
+reduce complete current coverage and is reported as unknown/incomplete.
+The current inventory also runs when zero legacy check identities are
+retained. The legacy and native paths are unchanged in meaning: no current
+API row is written as a synthetic observed event, completion, workflow metric
+or EP notification.
+
+App owner classification uses recent admitted local numeric app-ID evidence
+with nonconflicting slug and owner. The only owner metadata used for native
+exclusion is the existing native GitHub Actions predicate; no provider
+roster, guessed slug-only ownership or new app API calls. The GraphQL app
+numeric ID and exact slug must match admitted ownership. Unrelated app
+metadata changes do not invalidate native ownership proof. Changed or
+expired native ownership evidence invalidates the prior completed view;
+until reacquired, affected check coverage is unverified. Exact terminal
+native skipped row timing exception is as in the independently reviewed
+source prototype: identity/lifecycle only, timing unavailable, no duration.
+
+## Read API and filters
+
+GET /api/external-checks/current-prs uses the same origin/CSRF middleware as
+existing dashboard read APIs. Existing summary/history/verification formats
+are untouched. It accepts repository_id (0 all), app_id (0 all, -1
+unidentified), and include_native (default false). The app ID filter applies
+to CheckRuns, not to APIs with status context names. The response includes:
+
+- enabled, as_of and freshness_seconds;
+- independent checks and commit_statuses coverage: running/pending/terminal
+  counts, expected/fresh/unknown repository counts, known/fresh HEAD counts,
+  truncated scope and oldest sample (null until known), and complete;
+- bounded active check and pending-status preview rows; current provider
+  choices observed in qualified sources, not a static list;
+- current numeric repository choices from the entire admitted scope, including
+  review-only identities absent from legacy options. New projection option and
+  preview database IDs are exact decimal strings; opaque node IDs stay opaque.
+
+Complete=false means the displayed sample is not proof of absence; even a
+numeric zero is unknown/partial, and the UI must not represent it as an exact
+live current count. A real empty repo is an explicit complete inventory
+sample. Coverage is within the admitted/configured numeric repository scope;
+it is not an exhaustive organization inventory. The status contexts partition
+is independent of check-native exclusion and app filtering. The API cannot
+request GitHub: it reads an immutable completed-generation publication and
+fresh bounded local inventory revision/ownership read-back. A newly admitted
+observation invalidates the affected sample on the next API read; the age
+is the original request start, not the most recent page. There is no new raw
+webhook storage. The new read query has the same per-request five-second
+deadline; actual deployed database load should be measured before enabling
+frequent UI refresh. Browser reads must not cause provider polling.
+
+The frontend composes with the integrated navigation contract without
+changing routing, including functional URL-derived updates and transient
+history restoration. A primary Current open-PR panel renders
+qualified sampled counts only while complete and fresh; partial nonzero counts
+are lower bounds and partial zero/disabled/refusal/expiry are unknown. Current
+checks and commit statuses remain separate, with the latter never assigning a
+review provider or running state. The existing retained reconciliation, raw
+history and observed preview stay explicitly labeled and unchanged in meaning.
+Repository/app/native filters retain exact fragment identities; native check
+status and status-context/native state text filters apply to retained history.
+Current app and repository options are combined by exact ID with legacy choices;
+unsafe legacy numbers are not promoted to a new identity. Existing local refresh
+coordination aborts superseded requests and expiry is also enforced locally
+without any provider polling. Only the local current projection endpoint is
+read; old or malformed API responses do not substitute a live zero.
+
+## Actual local qualification
+
+Integrated mock HTTP transport and real temporary SQLite use the same
+reconciler sweep method as runtime. A synthetic 19-repo/278-historical-HEAD
+history with 290 retained nonterminal rows (93 running, 197 stale) produces
+five independent current API-running heads and one status-context pending.
+Seven actual GraphQL mock POSTs + 32 legacy REST GETs remain within one
+39-dispatch shared turn. REST core is debited only for the 32 actual GETs.
+Exact raw summary/active preview unchanged, no added retained observations,
+legacy verifications, native runs or admission receipts in the denied-history
+fixture. API reads dispatch zero additional provider requests. A newly
+admitted revision immediately invalidates selected repo sample while another
+repository stays qualified. Native readable empty repository remains covered
+even when legacy check population is absent.
+
+Additional actual integrated tests: HTTP 200 no-data rate error, HTTP429,
+fixed GraphQL POST redirect refusal, two-dispatch current/history whole-turn
+alternation with one exact independently stored legacy verification and no
+raw alteration, dynamic admitted owner conflict invalidating check coverage
+without erasing independent status context sample, optional config rejection
+and endpoint response validation. Existing legacy/native affected package
+regression is required and unchanged when feature disabled. Tests use no real
+API calls or credentials.
+
+This is an opt-in local implementation, not an activation approval. Actual
+multi-HEAD provider parity and deployment authority/read scope, ordinary
+review and native CI are remaining gates. The normal default remains OFF.

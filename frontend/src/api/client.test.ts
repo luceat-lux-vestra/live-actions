@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { currentFixture } from './currentPR.fixture'
 
 let client: typeof import('./client')
 
@@ -34,6 +35,21 @@ describe('CSRF refresh coordination', () => {
     expect(fetchMock).toHaveBeenCalledExactlyOnceWith('/api/external-checks/12/41/verification', expect.objectContaining({ credentials: 'same-origin' }))
     await expect(client.getExternalCheckVerification(12, Number.MAX_SAFE_INTEGER + 1)).rejects.toThrow('Invalid check identity')
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('reads only the local current projection with exact decimal query ids and fails old/incomplete responses', async () => {
+    const fixture = currentFixture()
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => fixture })
+      .mockResolvedValueOnce({ ok: false, status: 404, statusText: 'Not Found' })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ enabled: true }) })
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(client.getCurrentPRSummary('9007199254740993', '9223372036854775807', false)).resolves.toEqual(fixture)
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith('/api/external-checks/current-prs?repository_id=9007199254740993&app_id=9223372036854775807&include_native=false', expect.objectContaining({ credentials: 'same-origin' }))
+    await expect(client.getCurrentPRSummary('0', '0', true)).rejects.toThrow('404 Not Found')
+    await expect(client.getCurrentPRSummary('0', '0', true)).rejects.toThrow('evidence unavailable')
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(fetchMock.mock.calls.every(([url]) => url.startsWith('/api/external-checks/current-prs?'))).toBe(true)
   })
 
   it('cancels an in-flight CSRF refresh when its only waiter leaves', async () => {

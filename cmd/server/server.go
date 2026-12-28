@@ -155,6 +155,21 @@ func SetupAndRun(staticFS embed.FS) {
 				logger.Logger.Fatal("Invalid external check verification configuration", zap.Error(err))
 			}
 		}
+		if cfg.Vars.ExternalCurrentPRGraphQLEnabled {
+			store, ok := db.(services.CurrentPRStore)
+			if !ok {
+				logger.Logger.Fatal("Current PR inventory store unavailable")
+			}
+			configured := append([]string{cfg.Vars.GitHubRepo}, strings.Split(cfg.Vars.GitHubRepos, ",")...)
+			projection, err := services.NewCurrentPRProjection(store, configured, time.Now, cfg.GetExternalCheckVerificationFreshness(), cfg.GetExternalCheckStaleThreshold())
+			if err != nil {
+				logger.Logger.Fatal("Invalid current PR projection configuration", zap.Error(err))
+			}
+			if err := reconciler.EnableCurrentPRProjection(projection); err != nil {
+				logger.Logger.Fatal("Invalid current PR GraphQL enablement", zap.Error(err))
+			}
+			apiHandler.SetCurrentPRProjection(projection)
+		}
 		reconcileWG.Add(1)
 		go func() {
 			defer reconcileWG.Done()
@@ -238,6 +253,7 @@ func SetupAndRun(staticFS embed.FS) {
 	r.GET("/api/review-activity", handlers.ValidateOrigin(), apiHandler.ListReviewActivity())
 	r.GET("/api/commit-statuses", handlers.ValidateOrigin(), apiHandler.ListCommitStatusStates())
 	r.GET("/api/external-checks/summary", handlers.ValidateOrigin(), apiHandler.GetExternalCheckSummary())
+	r.GET("/api/external-checks/current-prs", handlers.ValidateOrigin(), apiHandler.GetCurrentPRSummary())
 	r.GET("/api/external-checks/history", handlers.ValidateOrigin(), apiHandler.GetExternalCheckHistory())
 	r.GET("/api/external-checks/options", handlers.ValidateOrigin(), apiHandler.GetCheckRunOptions())
 	r.GET("/api/external-checks/:repository_id/:check_run_id", handlers.ValidateOrigin(), apiHandler.GetCheckRunState())

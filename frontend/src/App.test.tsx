@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import App from './App'
 
-const { getRepositories, getMetrics, initCsrf, useSSE, getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary } = vi.hoisted(() => ({
+const { getRepositories, getMetrics, initCsrf, useSSE, getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary, getCurrentPRSummary } = vi.hoisted(() => ({
   getRepositories: vi.fn(),
   getMetrics: vi.fn(),
   initCsrf: vi.fn(),
@@ -11,9 +11,10 @@ const { getRepositories, getMetrics, initCsrf, useSSE, getCheckRunOptions, getCh
   getCheckRunStates: vi.fn(),
   getCommitStatusStates: vi.fn(),
   getExternalCheckSummary: vi.fn(),
+  getCurrentPRSummary: vi.fn(),
 }))
 
-vi.mock('./api/client', () => ({ getRepositories, getMetrics, initCsrf, getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary }))
+vi.mock('./api/client', () => ({ getRepositories, getMetrics, initCsrf, getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary, getCurrentPRSummary }))
 vi.mock('./hooks/useSSE', () => ({ useSSE }))
 vi.mock('./components/Sidebar', () => ({
   Sidebar: ({ onNavigate }: { onNavigate: (page: 'dashboard' | 'external-checks' | 'failures' | 'labels') => void }) =>
@@ -58,6 +59,7 @@ describe('URL navigation', () => {
     getCheckRunOptions.mockResolvedValue({ repositories: [], providers: [], truncated: false })
     getCheckRunStates.mockResolvedValue({ checks: [], next_before_id: 0 })
     getCommitStatusStates.mockResolvedValue({ statuses: [], next_before_id: 0 })
+    getCurrentPRSummary.mockResolvedValue({ enabled: false })
     getExternalCheckSummary.mockResolvedValue({ running: 0, pending: 0, stale: 0, unknown: 0, completed: 0, active: [] })
     useSSE.mockReturnValue({ connected: true })
   })

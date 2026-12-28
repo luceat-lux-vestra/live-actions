@@ -20,8 +20,9 @@ import (
 )
 
 type APIHandler struct {
-	db     database.DatabaseInterface
-	config *config.Config
+	db        database.DatabaseInterface
+	config    *config.Config
+	currentPR currentPRSummaryProvider
 }
 
 func NewAPIHandler(config *config.Config, db database.DatabaseInterface) *APIHandler {

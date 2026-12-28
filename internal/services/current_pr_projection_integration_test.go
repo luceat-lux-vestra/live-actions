@@ -1,0 +1,483 @@
+package services
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gateixeira/live-actions/internal/currentpr"
+	"github.com/gateixeira/live-actions/internal/database"
+	"github.com/gateixeira/live-actions/models"
+	"github.com/gateixeira/live-actions/pkg/logger"
+	"github.com/stretchr/testify/require"
+)
+
+func testProjectionDB(t *testing.T) (*database.DBWrapper, func(string) int) {
+	t.Helper()
+	logger.InitLogger("error")
+	w, r, e := database.InitDB(filepath.Join(t.TempDir(), "projection.db"))
+	require.NoError(t, e)
+	db := database.NewDBWrapper(w, r).(*database.DBWrapper)
+	t.Cleanup(func() { db.StopExternalQueries(); _ = r.Close(); _ = w.Close() })
+	return db, func(table string) int {
+		var n int
+		require.NoError(t, r.QueryRow("SELECT COUNT(*) FROM "+table).Scan(&n))
+		return n
+	}
+}
+func runtimeRepo(n int) map[string]any {
+	return map[string]any{"id": fmt.Sprintf("R_demo_%d", n), "fullDatabaseId": fmt.Sprintf("%d", 4_000_000_000+n), "nameWithOwner": fmt.Sprintf("owner/repo-%d", n)}
+}
+func runtimeCommit(n int, head string) map[string]any {
+	return map[string]any{"oid": head, "repository": runtimeRepo(n)}
+}
+func runtimePage(nodes []any) map[string]any {
+	return map[string]any{"totalCount": len(nodes), "pageInfo": map[string]any{"hasNextPage": false, "endCursor": "terminal"}, "nodes": nodes}
+}
+func syntheticGraphQLResponse(t *testing.T, req *http.Request, heads map[int][]int, now time.Time, remaining int) []byte {
+	t.Helper()
+	require.Equal(t, http.MethodPost, req.Method)
+	require.Equal(t, "https://api.github.com/graphql", req.URL.String())
+	require.Equal(t, "Bearer mock-only", req.Header.Get("Authorization"))
+	var input struct {
+		Query     string
+		Variables map[string]any
+	}
+	require.NoError(t, json.NewDecoder(req.Body).Decode(&input))
+	require.True(t, strings.HasPrefix(input.Query, "query CurrentPRInventory("))
+	require.NotContains(t, input.Query, "mutation")
+	data := map[string]any{}
+	aliases := 0
+	for i := 0; i < 5; i++ {
+		suffix := strconv.Itoa(i)
+		name, ok := input.Variables["name"+suffix]
+		if !ok {
+			break
+		}
+		aliases++
+		require.Equal(t, "owner", input.Variables["owner"+suffix])
+		var n int
+		_, err := fmt.Sscanf(name.(string), "repo-%d", &n)
+		require.NoError(t, err)
+		repo := runtimeRepo(n)
+		if value, ok := input.Variables["sha"+suffix]; ok {
+			sha := value.(string)
+			commit := runtimeCommit(n, sha)
+			check := map[string]any{"__typename": "CheckRun", "id": "node-" + sha, "name": "new external check", "status": "IN_PROGRESS", "repository": runtimeRepo(n), "checkSuite": map[string]any{"repository": runtimeRepo(n), "commit": commit, "app": map[string]any{"id": "A_demo", "databaseId": 24, "slug": "new-app", "name": "New app"}}}
+			nodes := []any{check}
+			statusCount := 0
+			if sha == fmt.Sprintf("%040x", 10000) {
+				nodes = append(nodes, map[string]any{"__typename": "StatusContext", "id": "status-" + sha, "context": "external context", "state": "PENDING", "commit": commit})
+				statusCount = 1
+			}
+			contexts := runtimePage(nodes)
+			contexts["checkRunCount"] = 1
+			contexts["statusContextCount"] = statusCount
+			repo["object"] = map[string]any{"__typename": "Commit", "oid": sha, "repository": runtimeRepo(n), "statusCheckRollup": map[string]any{"commit": commit, "contexts": contexts}}
+		} else {
+			rows := []any{}
+			for _, h := range heads[n] {
+				rows = append(rows, map[string]any{"number": h, "state": "OPEN", "headRefOid": fmt.Sprintf("%040x", h), "baseRepository": runtimeRepo(n), "headRepository": runtimeRepo(n)})
+			}
+			repo["pullRequests"] = runtimePage(rows)
+		}
+		data["a"+suffix] = repo
+	}
+	require.Positive(t, aliases)
+	require.LessOrEqual(t, aliases, 5)
+	data["rateLimit"] = map[string]any{"cost": 1, "limit": 5000, "remaining": remaining, "resetAt": now.Add(time.Hour)}
+	b, err := json.Marshal(map[string]any{"data": data})
+	require.NoError(t, err)
+	return b
+}
+func TestCurrentPRIntegratedSharedTransportAndHistoricalParity(t *testing.T) {
+	db, count := testProjectionDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	logical := now
+	cutoff := now.Add(-24 * time.Hour)
+	repoID := func(n int) int64 { return 4_000_000_000 + int64(n) }
+	for id := 1; id <= 290; id++ {
+		group := (id-1)%278 + 1
+		n := (group-1)%19 + 1
+		eventTime := now.Add(-time.Hour)
+		if id > 93 {
+			eventTime = now.Add(-48 * time.Hour)
+		}
+		event := models.CheckRunEvent{Action: "created", Repository: models.CheckRepository{ID: repoID(n), FullName: fmt.Sprintf("owner/repo-%d", n)}, CheckRun: models.CheckRun{ID: int64(id), Name: "history", HeadSHA: fmt.Sprintf("%040x", group), Status: "in_progress", StartedAt: &eventTime, App: &models.CheckApp{ID: 4, Slug: "arbitrary", Name: "Old app"}}}
+		_, err := db.StoreCheckRunObservation(ctx, event, fmt.Sprintf("history-%d", id), eventTime)
+		require.NoError(t, err)
+	}
+	raw, err := db.SummarizeExternalChecks(ctx, 0, 0, true, cutoff)
+	require.NoError(t, err)
+	require.Equal(t, int64(93), raw.Running)
+	require.Equal(t, int64(197), raw.Stale)
+	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	refreshed := 0
+	require.NoError(t, r.EnableExternalCheckVerification(db, func() { refreshed++ }))
+	r.externalClock = func() time.Time { return logical }
+	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, r.EnableCurrentPRProjection(p))
+	reset := now.Add(time.Hour)
+	r.observeExternalCoreRate(coreHeaders(5000, 4500, reset), now)
+	waits := 0
+	r.externalDispatchWait = func(_ context.Context, d time.Duration) error {
+		require.LessOrEqual(t, d, time.Second)
+		logical = logical.Add(d)
+		waits++
+		return nil
+	}
+	graph, rest := 0, 0
+	heads := map[int][]int{1: {96, 115, 134}, 2: {97, 10000}}
+	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost {
+			graph++
+			b := syntheticGraphQLResponse(t, req, heads, now, 4900-graph)
+			h := http.Header{"X-Ratelimit-Resource": {"graphql"}}
+			return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
+		}
+		require.Equal(t, http.MethodGet, req.Method)
+		rest++
+		// Deliberately benign denied retained history lookups. Existing history
+		// proof/negative-evidence contract remains unchanged, not a terminal repair.
+		return &http.Response{StatusCode: 403, Header: coreHeaders(5000, int64(4500-rest), reset), Body: io.NopCloser(strings.NewReader(`{"message":"fixture denied"}`))}, nil
+	})
+	r.sweepExternalChecks(ctx)
+	overview, err := p.Summary(ctx, 0, 0, true)
+	require.NoError(t, err)
+	require.True(t, overview.Enabled)
+	require.True(t, overview.Checks.Complete)
+	require.True(t, overview.Statuses.Complete)
+	require.Equal(t, 5, overview.Checks.Running)
+	require.Equal(t, 1, overview.Statuses.Pending)
+	require.Len(t, overview.Active, 5)
+	require.Equal(t, 7, graph)
+	require.Positive(t, rest)
+	require.LessOrEqual(t, rest+graph, 40)
+	require.Equal(t, int64(4500-rest), r.externalCoreRate.remaining)
+	require.True(t, r.externalCoreRate.trusted)
+	require.Equal(t, rest+graph-1, waits)
+	require.Positive(t, refreshed)
+	beforeDispatch := graph + rest
+	scoped, err := p.Summary(ctx, repoID(2), 24, true)
+	require.NoError(t, err)
+	require.True(t, scoped.Checks.Complete)
+	require.Equal(t, 2, scoped.Checks.Running)
+	require.Equal(t, 1, scoped.Statuses.Pending)
+	require.Len(t, scoped.Active, 2)
+	require.Equal(t, beforeDispatch, graph+rest, "API reads only immutable local view")
+	post, err := db.SummarizeExternalChecks(ctx, 0, 0, true, cutoff)
+	require.NoError(t, err)
+	require.Equal(t, raw, post)
+	for table, want := range map[string]int{"check_run_observations": 290, "external_check_verifications": 0, "workflow_runs": 0, "webhook_admission_receipts": 0, "commit_status_observations": 0} {
+		require.Equal(t, want, count(table), table)
+	}
+	t.Logf("integrated actual fake-wire GraphQL=%d legacy REST=%d (total=%d), raw93/197 unchanged, API current5/status1, REST core debited only actual GETs", graph, rest, graph+rest)
+	// A new admitted revision invalidates the affected published generation
+	// immediately at API read, without waking the provider.
+	late := models.CheckRunEvent{Action: "created", Repository: models.CheckRepository{ID: repoID(2), FullName: "owner/repo-2"}, CheckRun: models.CheckRun{ID: 500, Name: "late observation", HeadSHA: fmt.Sprintf("%040x", 20000), Status: "in_progress", StartedAt: &logical, App: &models.CheckApp{ID: 4, Slug: "arbitrary"}}}
+	_, err = db.StoreCheckRunObservation(ctx, late, "late", logical)
+	require.NoError(t, err)
+	stale, err := p.Summary(ctx, repoID(2), 0, true)
+	require.NoError(t, err)
+	require.False(t, stale.Checks.Complete)
+	require.Zero(t, stale.Checks.Running)
+	unaffected, err := p.Summary(ctx, repoID(1), 0, true)
+	require.NoError(t, err)
+	require.True(t, unaffected.Checks.Complete)
+	require.Equal(t, 3, unaffected.Checks.Running)
+	require.Equal(t, beforeDispatch, graph+rest)
+
+}
+
+func TestCurrentPRIntegratedZeroLegacyAndSharedRateStop(t *testing.T) {
+	for _, name := range []string{"empty", "http200-rate", "http429", "redirect"} {
+		t.Run(name, func(t *testing.T) {
+			db, _ := testProjectionDB(t)
+			ctx := context.Background()
+			now := time.Now().UTC().Truncate(time.Second)
+			logical := now
+			// Status-only repository inventory has zero legacy check observation IDs.
+			e := models.CommitStatusEvent{ID: 1, Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, SHA: fmt.Sprintf("%040x", 1), Context: "observed", State: "pending", CreatedAt: now}
+			_, err := db.StoreCommitStatusObservation(ctx, e, "status", now)
+			require.NoError(t, err)
+			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+			require.NoError(t, err)
+			r.externalClock = func() time.Time { return logical }
+			require.NoError(t, r.EnableExternalCheckVerification(db))
+			p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
+			require.NoError(t, err)
+			require.NoError(t, r.EnableCurrentPRProjection(p))
+			r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
+			calls := 0
+			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				require.Equal(t, "https://api.github.com/graphql", req.URL.String())
+				h := http.Header{"X-Ratelimit-Resource": {"graphql"}}
+				switch name {
+				case "http200-rate":
+					return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(`{"data":null,"errors":[{"type":"RATE_LIMITED"}]}`))}, nil
+				case "http429":
+					h.Set("Retry-After", "1200")
+					return &http.Response{StatusCode: 429, Header: h, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+				case "redirect":
+					h.Set("Location", "https://api.github.com/unexpected")
+					return &http.Response{StatusCode: 302, Header: h, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+				default:
+					return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(string(syntheticGraphQLResponse(t, req, nil, now, 4900))))}, nil
+				}
+			})
+			r.sweepExternalChecks(ctx)
+			require.Equal(t, 1, calls)
+			require.Equal(t, int64(4500), r.externalCoreRate.remaining, "GraphQL must not charge REST core")
+			overview, err := p.Summary(ctx, 0, 0, true)
+			require.NoError(t, err)
+			if name == "empty" {
+				require.True(t, overview.Checks.Complete)
+				require.True(t, overview.Statuses.Complete)
+			} else {
+				require.False(t, overview.Checks.Complete)
+			}
+			if name == "http200-rate" || name == "http429" {
+				require.True(t, r.retryAt.After(now))
+				r.sweepExternalChecks(ctx)
+				require.Equal(t, 1, calls, "shared backoff prevents any second dispatch")
+			}
+			require.Zero(t, overview.Checks.Running)
+		})
+	}
+}
+
+// Explicit provider retry guidance is shared with the historical lane even
+// when the current lookup failed with a non-rate-specific HTTP status.
+func TestCurrentPRIntegratedExplicitRetryAfterStopsBothLanes(t *testing.T) {
+	for _, name := range []string{"retry-after", "ordinary-refusal"} {
+		t.Run(name, func(t *testing.T) {
+			db, _ := testProjectionDB(t)
+			ctx := context.Background()
+			now := time.Now().UTC().Truncate(time.Second)
+			logical := now
+			event := externalCheckStateFixture().Observation.Event
+			event.Repository = models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}
+			event.CheckRun.ID = 1
+			event.CheckRun.Name = "history"
+			event.CheckRun.HeadSHA = fmt.Sprintf("%040x", 1)
+			started := now.Add(-2 * time.Hour)
+			event.CheckRun.StartedAt = &started
+			_, err := db.StoreCheckRunObservation(ctx, event, "historical", started)
+			require.NoError(t, err)
+			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+			require.NoError(t, err)
+			r.externalClock = func() time.Time { return logical }
+			r.externalDispatchWait = func(_ context.Context, d time.Duration) error { logical = logical.Add(d); return nil }
+			require.NoError(t, r.EnableExternalCheckVerification(db))
+			p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
+			require.NoError(t, err)
+			require.NoError(t, r.EnableCurrentPRProjection(p))
+			r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
+			graph, rest := 0, 0
+			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodPost {
+					graph++
+					require.Equal(t, "https://api.github.com/graphql", req.URL.String())
+					h := http.Header{"X-Ratelimit-Resource": {"graphql"}}
+					if name == "retry-after" {
+						h.Set("Retry-After", "1200")
+					}
+					return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: h, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+				}
+				require.Equal(t, http.MethodGet, req.Method)
+				rest++
+				return &http.Response{StatusCode: 403, Header: coreHeaders(5000, int64(4500-rest), now.Add(time.Hour)), Body: io.NopCloser(strings.NewReader(`{"message":"fixture denied"}`))}, nil
+			})
+			r.sweepExternalChecks(ctx)
+			require.Equal(t, 1, graph)
+			overview, err := p.Summary(ctx, 0, 0, true)
+			require.NoError(t, err)
+			require.False(t, overview.Checks.Complete)
+			if name == "retry-after" {
+				require.Zero(t, rest, "explicit Retry-After blocks legacy dispatch in the same sweep")
+				require.False(t, r.retryAt.Before(now.Add(20*time.Minute)))
+				logical = now.Add(15 * time.Minute)
+				r.sweepExternalChecks(ctx)
+				require.Equal(t, 1, graph, "next 15-minute sweep is still inside the explicit backoff")
+				require.Zero(t, rest)
+				require.Equal(t, int64(4500), r.externalCoreRate.remaining)
+			} else {
+				require.Positive(t, rest, "ordinary non-rate refusal leaves historical allowance available")
+				require.False(t, r.retryAt.After(logical))
+			}
+		})
+	}
+}
+
+func TestCurrentPRIntegratedTinyQuotaAlternatesWholeTurns(t *testing.T) {
+	db, count := testProjectionDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	logical := now
+	event := externalCheckStateFixture().Observation.Event
+	event.Repository = models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}
+	event.CheckRun.ID = 1
+	event.CheckRun.Name = "history"
+	event.CheckRun.HeadSHA = fmt.Sprintf("%040x", 1)
+	started := now.Add(-2 * time.Hour)
+	event.CheckRun.StartedAt = &started
+	_, err := db.StoreCheckRunObservation(ctx, event, "historical", started)
+	require.NoError(t, err)
+	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	r.externalClock = func() time.Time { return logical }
+	r.externalDispatchWait = func(_ context.Context, d time.Duration) error { return nil }
+	require.NoError(t, r.EnableExternalCheckVerification(db))
+	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, r.EnableCurrentPRProjection(p))
+	r.observeExternalCoreRate(coreHeaders(5000, 1002, logical.Add(15*time.Minute)), logical)
+	graph, rest := 0, 0
+	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost {
+			graph++
+			return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(syntheticGraphQLResponse(t, req, map[int][]int{1: {10000}}, now, 4900-graph))))}, nil
+		}
+		rest++
+		var response any
+		switch req.URL.Path {
+		case "/repos/owner/repo-1":
+			response = map[string]any{"id": event.Repository.ID, "full_name": event.Repository.FullName}
+		case "/repos/owner/repo-1/check-runs/1":
+			response = map[string]any{"id": 1, "head_sha": event.CheckRun.HeadSHA, "status": "completed", "conclusion": "success", "started_at": started, "completed_at": now, "app": event.CheckRun.App, "url": "https://api.github.com/repos/owner/repo-1/check-runs/1"}
+		default:
+			t.Fatal("unexpected history lookup", req.URL.Path)
+		}
+		b, e := json.Marshal(response)
+		require.NoError(t, e)
+		return &http.Response{StatusCode: 200, Header: coreHeaders(5000, int64(1002-rest), logical.Add(15*time.Minute)), Body: io.NopCloser(strings.NewReader(string(b)))}, nil
+	})
+	r.sweepExternalChecks(ctx)
+	require.Equal(t, 2, graph)
+	require.Zero(t, rest)
+	overview, err := p.Summary(ctx, 0, 0, true)
+	require.NoError(t, err)
+	require.True(t, overview.Checks.Complete)
+	require.Equal(t, 1, overview.Checks.Running)
+	logical = now.Add(15 * time.Minute)
+	r.observeExternalCoreRate(coreHeaders(5000, 1002, logical.Add(15*time.Minute)), logical)
+	r.sweepExternalChecks(ctx)
+	require.Equal(t, 2, graph)
+	require.Equal(t, 2, rest)
+	require.Equal(t, 1, count("external_check_verifications"))
+	require.Equal(t, 1, count("check_run_observations"))
+	t.Log("tiny 2-dispatch cap: current whole turn then history whole turn; retained verification stays independent")
+}
+
+func TestCurrentPRIntegratedNativeAdmittedOwnershipProof(t *testing.T) {
+	db, _ := testProjectionDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	makeEvent := func(repo int, check int64, owner string) models.CheckRunEvent {
+		app := &models.CheckApp{ID: 99, Slug: "github-actions", Name: "Native"}
+		app.Owner = &struct {
+			Login string `json:"login"`
+		}{Login: owner}
+		return models.CheckRunEvent{Action: "created", Repository: models.CheckRepository{ID: int64(4_000_000_000 + repo), FullName: fmt.Sprintf("owner/repo-%d", repo)}, CheckRun: models.CheckRun{ID: check, Name: "observed native", HeadSHA: fmt.Sprintf("%040x", check), Status: "queued", App: app}}
+	}
+	_, err := db.StoreCheckRunObservation(ctx, makeEvent(1, 1, "github"), "first", now)
+	require.NoError(t, err)
+	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	r.externalClock = func() time.Time { return now }
+	r.externalDispatchWait = func(context.Context, time.Duration) error { return nil }
+	require.NoError(t, r.EnableExternalCheckVerification(db))
+	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, r.EnableCurrentPRProjection(p))
+	r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
+	calls := 0
+	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			return &http.Response{StatusCode: 403, Header: coreHeaders(5000, 4499, now.Add(time.Hour)), Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		}
+		calls++
+		b := syntheticGraphQLResponse(t, req, map[int][]int{1: {10000}}, now, 4900-calls)
+		var body map[string]any
+		require.NoError(t, json.Unmarshal(b, &body))
+		for alias, raw := range body["data"].(map[string]any) {
+			if alias == "rateLimit" {
+				continue
+			}
+			repo := raw.(map[string]any)
+			if object, ok := repo["object"].(map[string]any); ok {
+				nodes := object["statusCheckRollup"].(map[string]any)["contexts"].(map[string]any)["nodes"].([]any)
+				for _, rawNode := range nodes {
+					node := rawNode.(map[string]any)
+					if node["__typename"] == "CheckRun" {
+						node["checkSuite"].(map[string]any)["app"] = map[string]any{"id": "A_verified", "databaseId": 99, "slug": "github-actions", "name": "Native"}
+					}
+				}
+			}
+		}
+		b, err = json.Marshal(body)
+		require.NoError(t, err)
+		return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
+	})
+	r.sweepExternalChecks(ctx)
+	overview, err := p.Summary(ctx, 4_000_000_001, 0, true)
+	require.NoError(t, err)
+	require.True(t, overview.AppOwnershipCurrent)
+	require.True(t, overview.Checks.Complete)
+	require.Zero(t, overview.Checks.Running)
+	require.True(t, overview.Statuses.Complete)
+	include, err := p.Summary(ctx, 4_000_000_001, 0, false)
+	require.NoError(t, err)
+	require.True(t, include.Checks.Complete)
+	require.Equal(t, 1, include.Checks.Running)
+	before := calls
+	// Conflicting admitted owner in a separate repository invalidates the
+	// ownership proof, even though this selected repo's revision is unchanged.
+	_, err = db.StoreCheckRunObservation(ctx, makeEvent(2, 2, "other"), "owner-conflict", now)
+	require.NoError(t, err)
+	overview, err = p.Summary(ctx, 4_000_000_001, 0, true)
+	require.NoError(t, err)
+	require.False(t, overview.AppOwnershipCurrent)
+	require.False(t, overview.Checks.Complete)
+	require.Zero(t, overview.Checks.Running)
+	require.True(t, overview.Statuses.Complete)
+	require.Equal(t, before, calls)
+}
+
+func TestCurrentPRRepositoryChoicesIncludeReviewOnlyAndRetainExactID(t *testing.T) {
+	db, _ := testProjectionDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	const reviewOnly = int64(9007199254740993)
+	const statusOnly = int64(4_000_000_001)
+	_, err := db.StoreReviewActivity(ctx, models.ReviewActivity{
+		Repository: models.CheckRepository{ID: reviewOnly, FullName: "owner/review-only"},
+		PR:         1, Provider: "Unclassified", Actor: "owner", Kind: "requested", EventType: "issue_comment", SourceID: 1, OccurredAt: now, ReceivedAt: now,
+	}, "review-only")
+	require.NoError(t, err)
+	_, err = db.StoreCommitStatusObservation(ctx, models.CommitStatusEvent{ID: 2, Repository: models.CheckRepository{ID: statusOnly, FullName: "owner/status-only"}, SHA: fmt.Sprintf("%040x", 1), Context: "status", State: "pending", CreatedAt: now}, "status-only", now)
+	require.NoError(t, err)
+	old, err := db.GetCheckRunOptions(ctx)
+	require.NoError(t, err)
+	require.Len(t, old.Repositories, 1, "legacy options omit review-only identity")
+	p, err := NewCurrentPRProjection(db, []string{"owner/unknown-name-only"}, func() time.Time { return now }, 30*time.Minute, 24*time.Hour)
+	require.NoError(t, err)
+	for _, selected := range []int64{0, reviewOnly} {
+		current, err := p.Summary(ctx, selected, 0, true)
+		require.NoError(t, err)
+		require.Equal(t, []currentpr.RepositoryOption{{ID: statusOnly, Label: "owner/status-only"}, {ID: reviewOnly, Label: "owner/review-only"}}, current.RepositoryOptions)
+		require.False(t, current.Checks.Complete)
+		require.Empty(t, current.Active)
+	}
+}

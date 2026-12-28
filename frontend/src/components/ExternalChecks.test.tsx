@@ -2,12 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { ExternalChecks } from './ExternalChecks'
 import type { CheckRunState } from '../api/types'
+import { currentFixture } from '../api/currentPR.fixture'
 
-const { getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary, getExternalCheckVerification, getReviewActivity, getReviewActivitySummary } = vi.hoisted(() => ({
+const { getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary, getCurrentPRSummary, getExternalCheckVerification, getReviewActivity, getReviewActivitySummary } = vi.hoisted(() => ({
   getCheckRunOptions: vi.fn(),
   getCheckRunStates: vi.fn(),
   getCommitStatusStates: vi.fn(),
   getExternalCheckSummary: vi.fn(),
+  getCurrentPRSummary: vi.fn(),
   getExternalCheckVerification: vi.fn(),
   getReviewActivity: vi.fn(),
   getReviewActivitySummary: vi.fn(),
@@ -17,7 +19,7 @@ vi.mock('./ExternalEvidenceOverview', async (importOriginal) => ({
   CommitStatusOverview: () => null,
 }))
 vi.mock('./ExternalActivityChart', () => ({ ExternalActivityChart: () => null }))
-vi.mock('../api/client', () => ({ getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary, getExternalCheckVerification, getReviewActivity, getReviewActivitySummary }))
+vi.mock('../api/client', () => ({ getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary, getCurrentPRSummary, getExternalCheckVerification, getReviewActivity, getReviewActivitySummary }))
 
 const state: CheckRunState = {
   first_observation_id: 1, observation_revision: 3,
@@ -61,6 +63,7 @@ async function visitOlderReviewPage() {
 describe('ExternalChecks', () => {
   beforeEach(() => {
     window.history.replaceState(null, '', '/#/external-checks')
+    getCurrentPRSummary.mockResolvedValue({ enabled: false })
     getExternalCheckSummary.mockResolvedValue({ running: 3, pending: 2, stale: 1, unknown: 0, completed: 120, active: [] })
     getCheckRunOptions.mockResolvedValue({
       repositories: [{ id: 12, label: 'owner/repo' }],
@@ -871,4 +874,143 @@ describe('ExternalChecks', () => {
     expect(screen.queryByRole('option', { name: 'obsolete/repo (999)' })).not.toBeInTheDocument()
     expect(screen.getByRole('option', { name: 'owner/repo (12)' })).toBeInTheDocument()
   })
+
+  it('shows current 5 independently from retained 93 running and 197 stale, with exact dynamic choices', async () => {
+    getCurrentPRSummary.mockResolvedValue(currentFixture())
+    getExternalCheckSummary.mockResolvedValue({ running: 93, pending: 0, stale: 197, unknown: 0, completed: 0, active: [] })
+    getCheckRunOptions.mockResolvedValue({ repositories: [{ id: 12, label: 'owner/repo' }, { id: 9007199254740992, label: 'Unsafe rounded' }], providers: [{ id: 88, label: 'Old app' }], truncated: false })
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    const current = screen.getByRole('region', { name: 'Current open-PR check runs' })
+    expect(await within(current).findByText('Complete sampled scope')).toBeInTheDocument()
+    expect(within(current).getByText('5')).toBeInTheDocument()
+    expect(within(current).getByRole('table', { name: 'Current sampled active checks' })).toBeInTheDocument()
+    expect(within(current).queryByText('93')).not.toBeInTheDocument()
+    const history = screen.getByRole('region', { name: 'Check overview' })
+    expect(await within(history).findByText('93')).toBeInTheDocument()
+    expect(within(history).getByText('197')).toBeInTheDocument()
+    expect(within(history).queryByText('5')).not.toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'owner/review-only (9007199254740993)' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'New provider (9223372036854775807)' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: /Unsafe rounded/ })).not.toBeInTheDocument()
+    expect(getExternalCheckVerification).not.toHaveBeenCalled()
+    fireEvent.change(screen.getByLabelText('Repository'), { target: { value: '9007199254740993' } })
+    await waitFor(() => expect(getCurrentPRSummary).toHaveBeenLastCalledWith('9007199254740993', '0', false, expect.any(AbortSignal)))
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: '9223372036854775807' } })
+    await waitFor(() => expect(getCurrentPRSummary).toHaveBeenLastCalledWith('9007199254740993', '9223372036854775807', false, expect.any(AbortSignal)))
+    expect(window.location.hash).toContain('repo=9007199254740993')
+    expect(window.location.hash).toContain('app=9223372036854775807')
+    fireEvent.click(screen.getByRole('button', { name: 'Commit statuses' }))
+    const statuses = await screen.findByRole('region', { name: 'Current open-PR commit statuses' })
+    expect(await within(statuses).findByText('New context')).toBeInTheDocument()
+    expect(within(statuses).getByText('1')).toBeInTheDocument()
+    expect(within(statuses).queryByText('Running')).not.toBeInTheDocument()
+    expect(getCurrentPRSummary).toHaveBeenLastCalledWith('0', '0', false, expect.any(AbortSignal))
+  })
+
+  it('keeps the current projection scoped to the restored URL during a stale Apply and ignores the aborted result', async () => {
+    let resolveOld!: (value: ReturnType<typeof currentFixture>) => void
+    const complete = currentFixture()
+    complete.checks.running = 0
+    complete.active_checks = []
+    getCurrentPRSummary.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
+      .mockResolvedValue(complete)
+    window.history.replaceState(null, '', '/#/external-checks?repo=12&app=88&status=completed')
+    render(<ExternalChecks ready refreshSignal={0} connected />)
+    await waitFor(() => expect(getCurrentPRSummary).toHaveBeenLastCalledWith('12', '88', false, expect.any(AbortSignal)))
+    const oldSignal = getCurrentPRSummary.mock.lastCall?.[3] as AbortSignal
+    const current = screen.getByRole('region', { name: 'Current open-PR check runs' })
+    fireEvent.change(screen.getByLabelText('Native status'), { target: { value: 'queued' } })
+    act(() => {
+      window.history.replaceState(null, '', '/#/external-checks?status=in_progress')
+      window.dispatchEvent(new PopStateEvent('popstate'))
+      expect(screen.getByLabelText('Repository')).toHaveValue('12')
+      expect(screen.getByLabelText('Provider')).toHaveValue('88')
+      fireEvent.click(screen.getByRole('button', { name: 'Apply status' }))
+    })
+    await waitFor(() => expect(getCurrentPRSummary).toHaveBeenLastCalledWith('0', '0', false, expect.any(AbortSignal)))
+    expect(window.location.hash).toBe('#/external-checks?status=queued')
+    expect(oldSignal.aborted).toBe(true)
+    expect(await within(current).findByText('No active checks in this complete sample.')).toBeInTheDocument()
+    await act(async () => { resolveOld(currentFixture()) })
+    expect(within(current).queryByText('5')).not.toBeInTheDocument()
+    expect(within(current).queryByRole('table')).not.toBeInTheDocument()
+  })
+
+  it('distinguishes partial lower bounds and unknown zero from a qualified zero', async () => {
+    const data = currentFixture()
+    data.checks = { ...data.checks, complete: false, fresh_repositories: 18, unknown_repositories: 1, truncated: true }
+    getCurrentPRSummary.mockResolvedValueOnce(data)
+    const { rerender } = render(<ExternalChecks ready refreshSignal={0} connected />)
+    const current = screen.getByRole('region', { name: 'Current open-PR check runs' })
+    expect(await within(current).findByText('At least 5')).toBeInTheDocument()
+    expect(within(current).getAllByText('—')).toHaveLength(2)
+    expect(within(current).getByText(/Scope truncated/)).toBeInTheDocument()
+    expect(within(current).queryByText('No active checks in this complete sample.')).not.toBeInTheDocument()
+    const complete = currentFixture()
+    complete.checks.running = 0
+    complete.active_checks = []
+    getCurrentPRSummary.mockResolvedValueOnce(complete)
+    rerender(<ExternalChecks ready refreshSignal={1} connected />)
+    expect(await within(current).findByText('No active checks in this complete sample.')).toBeInTheDocument()
+    expect(within(current).getAllByText('0')).toHaveLength(3)
+  })
+
+  it('does not preserve current counts on errors, a new scope, or a late previous result', async () => {
+    let resolveOld!: (value: ReturnType<typeof currentFixture>) => void
+    getCurrentPRSummary.mockResolvedValueOnce(currentFixture()).mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
+    const { rerender } = render(<ExternalChecks ready refreshSignal={0} connected />)
+    const current = screen.getByRole('region', { name: 'Current open-PR check runs' })
+    expect(await within(current).findByText('5')).toBeInTheDocument()
+    rerender(<ExternalChecks ready refreshSignal={1} connected />)
+    await waitFor(() => expect(getCurrentPRSummary).toHaveBeenCalledTimes(2))
+    const oldSignal = getCurrentPRSummary.mock.calls[1][3] as AbortSignal
+    getCurrentPRSummary.mockRejectedValueOnce(new Error('new scope unavailable'))
+    fireEvent.change(screen.getByLabelText('Repository'), { target: { value: '12' } })
+    expect(await within(current).findByText('Current projection unavailable. Counts unknown.', { exact: false })).toBeInTheDocument()
+    expect(oldSignal.aborted).toBe(true)
+    await act(async () => { resolveOld(currentFixture()) })
+    expect(within(current).queryByText('5')).not.toBeInTheDocument()
+    expect(within(current).queryByRole('table')).not.toBeInTheDocument()
+  })
+
+  it('expires current samples locally without issuing a provider or projection request', async () => {
+    const data = currentFixture()
+    data.freshness_seconds = 2
+    getCurrentPRSummary.mockResolvedValue(data)
+    const clock = vi.spyOn(performance, 'now')
+    clock.mockReturnValue(100)
+    const { rerender } = render(<ExternalChecks ready refreshSignal={0} connected />)
+    const current = screen.getByRole('region', { name: 'Current open-PR check runs' })
+    try {
+      expect(await within(current).findByText('5')).toBeInTheDocument()
+      clock.mockReturnValue(2200)
+      rerender(<ExternalChecks ready refreshSignal={0} connected />)
+      expect(within(current).getByText('Sample expired — current counts unknown')).toBeInTheDocument()
+      expect(within(current).queryByRole('table')).not.toBeInTheDocument()
+      expect(getCurrentPRSummary).toHaveBeenCalledTimes(1)
+      expect(getExternalCheckVerification).not.toHaveBeenCalled()
+    } finally { clock.mockRestore() }
+  })
+
+
+  it('automatically hides an expiring current sample between local refreshes', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance', 'Date'] })
+    try {
+      const data = currentFixture()
+      data.freshness_seconds = 2
+      getCurrentPRSummary.mockResolvedValue(data)
+      render(<ExternalChecks ready refreshSignal={0} connected />)
+      await act(async () => {})
+      const current = screen.getByRole('region', { name: 'Current open-PR check runs' })
+      expect(within(current).getByText('5')).toBeInTheDocument()
+      await act(async () => { vi.advanceTimersByTime(1100) })
+      expect(within(current).getByText('Sample expired — current counts unknown')).toBeInTheDocument()
+      expect(within(current).queryByRole('table')).not.toBeInTheDocument()
+      expect(getCurrentPRSummary).toHaveBeenCalledTimes(1)
+    } finally {
+      cleanup()
+      vi.useRealTimers()
+    }
+  })
+
 })

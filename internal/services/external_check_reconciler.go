@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gateixeira/live-actions/internal/config"
+	"github.com/gateixeira/live-actions/internal/currentpr"
 	"github.com/gateixeira/live-actions/internal/database"
 	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
@@ -37,6 +38,7 @@ type externalCheckReconciler struct {
 	historyDeferred  *externalDeferredCheck
 	lastSweepWide    bool
 	tinyHistoryNext  bool
+	current          *CurrentPRProjection
 }
 
 // At most one exact immutable revision per lane can await a full-cap
@@ -170,7 +172,9 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 		e.priorityDeferred, e.historyDeferred = nil, nil
 		e.lastSweepWide = false
 		e.tinyHistoryNext = false
-		return
+		if e.current == nil {
+			return
+		}
 	}
 	if e.upperID == 0 {
 		e.upperID = upper
@@ -197,7 +201,12 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 		logger.Logger.Info("External check verification sweep deferred", zap.Int("dispatch_budget", fullBudget), zap.String("reason", "quota_reserve"))
 		return
 	}
-	ctx, cancel := externalSweepContext(ctx, fullBudget)
+	var cancel context.CancelFunc
+	if e.current != nil && fullBudget <= externalCheckRequestBudget {
+		ctx, cancel = context.WithTimeoutCause(ctx, externalCheckExpandedWall, errExternalCheckSweepDeadline)
+	} else {
+		ctx, cancel = externalSweepContext(ctx, fullBudget)
+	}
 	defer cancel()
 	cache := newExternalSweepCache()
 
@@ -210,6 +219,22 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 			zap.Bool("wall_deadline", errors.Is(context.Cause(ctx), errExternalCheckSweepDeadline)), zap.Bool("shared_backoff", r.externalTime().Before(r.retryAt)))
 	}()
 	state := externalSweepScope{now: now, upper: upper, policy: policy, client: &client, shared: shared, cache: cache, fullBudget: fullBudget}
+	if e.current != nil {
+		if r.runCurrentProjectionTurn(ctx, e, state) {
+			return
+		}
+		if shared.remaining < fullBudget {
+			// Current consumed part of the whole allowance. A deferred
+			// exact legacy candidate is never called a full-width attempt
+			// here; its next bounded whole opportunity remains reserved.
+			e.lastSweepWide = false
+			r.runExternalOrdinaryTurn(ctx, e, state)
+			if e.priorityDeferred != nil || e.historyDeferred != nil {
+				e.current.historyWideNext = true
+			}
+			return
+		}
+	}
 	for d := e.nextWide(); d != nil; d = e.nextWide() {
 		if r.serveExternalWide(ctx, e, state, d) {
 			return
@@ -221,6 +246,57 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 		return
 	}
 	r.runExternalOrdinaryTurn(ctx, e, state)
+}
+
+// runCurrentProjectionTurn schedules the optional current-HEAD population
+// ahead of ordinary retained history, while preserving whole-width legacy
+// deferrals and alternating tiny allowances. Returns true when no legacy
+// work may be dispatched this turn.
+func (r *RunReconciler) runCurrentProjectionTurn(ctx context.Context, e *externalCheckReconciler, s externalSweepScope) bool {
+	p := e.current
+	deferred := e.priorityDeferred != nil || e.historyDeferred != nil
+	if s.upper > 0 && deferred && p.historyWideNext {
+		p.historyWideNext = false
+		// The regular existing deferred path receives the full physical
+		// allowance on this turn, not a nested current-lane tail.
+		return false
+	}
+	tiny := s.fullBudget < 6
+	if s.upper > 0 && tiny && p.tinyHistoryNext {
+		p.tinyHistoryNext = false
+		return false
+	}
+	if s.upper > 0 && tiny {
+		p.tinyHistoryNext = true
+	}
+	reserve := 0
+	if s.upper > 0 && !tiny {
+		reserve = 4
+	}
+	used, err := p.advance(ctx, r.currentGraphQLReader(s.client, s.shared), s.shared.remaining, reserve)
+	if e.refreshView != nil && (used > 0 || err == nil) {
+		e.refreshView()
+	}
+	if deferred {
+		p.historyWideNext = true
+	}
+	// A legacy deferral may also arise after ordinary current work: the
+	// next sweep detects it and reserves a whole opportunity.
+	logger.Logger.Info("Current PR projection turn", zap.Int("allowance_used", used), zap.Bool("completed_without_refusal", err == nil))
+	if errors.Is(err, currentpr.ErrSharedBackoff) {
+		r.applyCurrentGraphQLBodyBackoff()
+		return true
+	}
+	if errors.Is(err, currentpr.ErrInvalidDispatchAccounting) || ctx.Err() != nil || r.externalTime().Before(r.retryAt) {
+		return true
+	}
+	if s.upper == 0 {
+		return true
+	}
+	if tiny && used > 0 {
+		return true
+	}
+	return false
 }
 
 // runExternalTwoRequestTurn alternates whole ordinary allowances only at
@@ -336,7 +412,7 @@ func (r *RunReconciler) runExternalPriority(ctx context.Context, e *externalChec
 	}
 	cache.register(r, priority)
 	priority = groupExternalPriorityCandidates(priority)
-	priorityBudget := &cappedExternalCheckTransport{next: shared, remaining: priorityLimit}
+	priorityBudget := &cappedExternalCheckTransport{next: shared, remaining: min(priorityLimit, shared.remaining)}
 	client.Transport = priorityBudget
 	for _, c := range priority {
 		if ctx.Err() != nil || r.externalTime().Before(r.retryAt) {
