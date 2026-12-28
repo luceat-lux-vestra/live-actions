@@ -447,6 +447,7 @@ func (r *RunReconciler) processExternalCheckCandidate(ctx context.Context, c dat
 	}
 	delete(e.failedUntil, c.Revision)
 	cache.attempts++
+	startDispatches := externalWireDispatches(client.Transport)
 	verified, err := r.verifyExternalCheckSnapshot(ctx, c, client, true, cache)
 	wallExhausted := errors.Is(context.Cause(ctx), errExternalCheckSweepDeadline)
 	if (ctx.Err() != nil && !wallExhausted) || r.externalTime().Before(r.retryAt) {
@@ -459,6 +460,12 @@ func (r *RunReconciler) processExternalCheckCandidate(ctx context.Context, c dat
 		return false, true
 	}
 	effectiveExhausted := errors.Is(err, errExternalCheckEffectiveBudget)
+	if effectiveExhausted && startDispatches >= 0 && startDispatches == externalWireDispatches(client.Transport) {
+		// Nothing was delegated for this revision. Do not claim a partial
+		// attempt or consume the next sweep's wide slot; ordinary work
+		// can resume at this unchanged cursor after the cap resets.
+		return false, true
+	}
 	if effectiveExhausted || errors.Is(err, errExternalCheckBudget) {
 		advance, stop := r.handleExternalTransportBudget(e, c, startRemaining, fullBudget, priority)
 		// Unlike an exhausted nested lane, a tightened wire cap leaves no

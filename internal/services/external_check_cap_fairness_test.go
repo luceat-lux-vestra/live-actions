@@ -140,3 +140,109 @@ func TestExternalEffectiveCapRetainsPartialDeferral(t *testing.T) {
 		})
 	}
 }
+
+// The real scheduler encounters the tightened wire cap only after five
+// complete synthetic identities. An untouched sixth revision must not
+// reserve a full-width turn or move the frozen historical cursor past it.
+func TestExternalEffectiveCapLeavesUntouchedCandidateOrdinary(t *testing.T) {
+	logger.InitLogger("error")
+	store := &externalCheckTestStore{candidates: externalCheckCandidateFixtures(8)}
+	for i := range store.candidates {
+		event := &store.candidates[i].State.Observation.Event
+		event.Repository.ID = int64(i + 1)
+		event.Repository.FullName = fmt.Sprintf("owner/repo%d", i+1)
+		event.CheckRun.HeadSHA = fmt.Sprintf("%040x", i+1)
+	}
+	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	require.NoError(t, r.EnableExternalCheckVerification(store))
+	now := time.Now().UTC().Truncate(time.Second)
+	logical := now
+	reset := now.Add(time.Hour)
+	r.externalClock = func() time.Time { return logical }
+	r.externalDispatchWait = func(ctx context.Context, wait time.Duration) error {
+		logical = logical.Add(wait)
+		return ctx.Err()
+	}
+	r.observeExternalCoreRate(coreHeaders(5000, 4500, reset), now)
+	calls := 0
+	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		header := coreHeaders(5000, 4500-int64(calls), reset)
+		if calls == 1 {
+			header = make(http.Header)
+		}
+		return externalUntouchedCapResponse(t, req, header, now)
+	})
+	r.sweepExternalChecks(context.Background())
+	require.Equal(t, 10, calls)
+	require.Len(t, store.verified, 5)
+	require.Nil(t, r.external.historyDeferred, "unattempted work does not receive a wide slot")
+	require.Equal(t, store.candidates[4].State.FirstObservationID, r.external.cursor)
+	require.NotContains(t, r.external.failedUntil, store.candidates[5].Revision)
+
+	logical = now.Add(r.interval)
+	r.sweepExternalChecks(context.Background())
+	require.Equal(t, 16, calls, "all remaining cold terminal identities fit the next ordinary sweep")
+	require.Len(t, store.verified, len(store.candidates))
+	for i, evidence := range store.verified {
+		require.Equal(t, store.candidates[i].State.Observation.Event.CheckRun.ID, evidence.CheckRunID)
+		require.Equal(t, "completed", evidence.Status)
+	}
+}
+
+func externalUntouchedCapResponse(t *testing.T, req *http.Request, header http.Header, now time.Time) (*http.Response, error) {
+	t.Helper()
+	parts := strings.Split(strings.TrimPrefix(req.URL.Path, "/repos/owner/repo"), "/")
+	repo, err := strconv.ParseInt(parts[0], 10, 64)
+	require.NoError(t, err)
+	var body string
+	switch len(parts) {
+	case 1:
+		body = fmt.Sprintf(`{"id":%d,"full_name":"owner/repo%d"}`, repo, repo)
+	case 3:
+		require.Equal(t, "check-runs", parts[1])
+		check, err := strconv.ParseInt(parts[2], 10, 64)
+		require.NoError(t, err)
+		require.Equal(t, repo+40, check)
+		body = fmt.Sprintf(`{"url":%q,"id":%d,"app":{"id":12},"head_sha":"%040x","status":"completed","conclusion":"success","completed_at":%q}`, req.URL.String(), check, repo, now.Format(time.RFC3339))
+	default:
+		t.Fatalf("unexpected synthetic request path %s", req.URL.Path)
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+// An outer lane admission can be charged even though the exhausted shared
+// wire never delegates the request. Both lanes must use the wire count.
+func TestExternalEffectiveCapDoesNotDeferZeroDispatchLane(t *testing.T) {
+	for _, priority := range []bool{true, false} {
+		t.Run(fmt.Sprintf("priority=%t", priority), func(t *testing.T) {
+			logger.InitLogger("error")
+			candidates := externalCheckCandidateFixtures(1)
+			store := &externalCheckTestStore{candidates: candidates}
+			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+			require.NoError(t, err)
+			require.NoError(t, r.EnableExternalCheckVerification(store))
+			now := time.Now().UTC()
+			r.externalClock = func() time.Time { return now }
+			r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
+			wire := newExternalSweepTransport(r, externalCheckMockTransport(func(*http.Request) (*http.Response, error) {
+				t.Fatal("exhausted wire must not delegate")
+				return nil, nil
+			}), 40)
+			wire.dispatched, wire.effectiveLimit = 10, 10
+			shared := &cappedExternalCheckTransport{next: wire, remaining: 30}
+			lane := &cappedExternalCheckTransport{next: shared, remaining: 20}
+			client := *r.client
+			client.Transport = lane
+			advance, stop := r.processExternalCheckCandidate(context.Background(), candidates[0], &client, 20, 40, priority, newExternalSweepCache())
+			require.False(t, advance)
+			require.True(t, stop)
+			require.Equal(t, 10, wire.dispatched)
+			require.Nil(t, r.external.priorityDeferred)
+			require.Nil(t, r.external.historyDeferred)
+			require.Empty(t, r.external.failedUntil)
+			require.Empty(t, store.verified)
+		})
+	}
+}

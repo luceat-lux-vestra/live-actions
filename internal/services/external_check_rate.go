@@ -122,20 +122,34 @@ func newExternalSweepTransport(r *RunReconciler, next http.RoundTripper, limit i
 	return &externalSweepTransport{r: r, next: next, dispatchLimit: limit, effectiveLimit: limit}
 }
 
-// externalOwnsRateObservation identifies the external wire transport under
-// the existing nested lane caps. Each delegated response is observed exactly
-// once there, including redirects; native final responses use the old client.
-func externalOwnsRateObservation(transport http.RoundTripper) bool {
+// externalWireTransport finds the single wire transport under the existing
+// nested lane caps. Native reconciliation has no such transport.
+func externalWireTransport(transport http.RoundTripper) *externalSweepTransport {
 	for {
 		switch t := transport.(type) {
 		case *externalSweepTransport:
-			return true
+			return t
 		case *cappedExternalCheckTransport:
 			transport = t.next
 		default:
-			return false
+			return nil
 		}
 	}
+}
+
+// Each delegated response is observed exactly once on the wire, including
+// redirects; native final responses continue to use the old client.
+func externalOwnsRateObservation(transport http.RoundTripper) bool {
+	return externalWireTransport(transport) != nil
+}
+
+// Count actual delegated calls, not nested cap admissions (which also count
+// a refusal by the wire). A non-wire client has no dispatch evidence.
+func externalWireDispatches(transport http.RoundTripper) int {
+	if wire := externalWireTransport(transport); wire != nil {
+		return wire.dispatched
+	}
+	return -1
 }
 
 func (t *externalSweepTransport) admit(now time.Time) error {
