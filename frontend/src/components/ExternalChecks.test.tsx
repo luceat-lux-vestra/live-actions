@@ -340,9 +340,27 @@ describe('ExternalChecks', () => {
     await waitFor(() => expect(window.location.hash).toBe(reviewEarlier))
     await waitFor(() => expect(getReviewActivity).toHaveBeenLastCalledWith('0', expect.any(AbortSignal)))
     expect(olderSignal.aborted).toBe(true)
-    await act(async () => resolveOlder(reviewOlderPage))
+    await act(async () => {
+      resolveOlder(reviewOlderPage)
+      await delayed
+    })
     expect(screen.getByText('Page 1')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled()
+    expect(getReviewActivitySummary).toHaveBeenCalledTimes(1)
+  })
+
+  it('discards a review pagination click from a render superseded by browser restoration', async () => {
+    renderEquivalentReviewHistory()
+    const next = screen.getByRole('button', { name: 'Next' })
+    await waitFor(() => expect(next).toBeEnabled())
+    act(() => {
+      window.history.replaceState(null, '', `/${reviewEarlier}`)
+      window.dispatchEvent(new PopStateEvent('popstate'))
+      fireEvent.click(next)
+    })
+    expect(screen.getByText('Page 1')).toBeInTheDocument()
+    expect(getReviewActivity).toHaveBeenCalledTimes(1)
+    expect(getReviewActivity).toHaveBeenLastCalledWith('0', expect.any(AbortSignal))
     expect(getReviewActivitySummary).toHaveBeenCalledTimes(1)
   })
 

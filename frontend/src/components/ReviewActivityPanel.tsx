@@ -6,9 +6,7 @@ import { useQueuedRefresh } from '../hooks/useQueuedRefresh'
 
 const buttonClass = 'rounded-lg border border-gray-700 px-3 py-2 text-sm text-gray-200 disabled:opacity-40'
 
-export function ReviewActivityPanel({ ready, refreshSignal, connected, restoration }: {
-  ready: boolean; refreshSignal: number; connected: boolean; restoration: number
-}) {
+const useRestoredReviewCursors = (restoration: number) => {
   // Reset only transient pagination before deriving the request cursor.
   // The independent overview stays mounted and its query is unchanged.
   const [history, setHistory] = useState({ restoration, cursors: ['0'] })
@@ -19,6 +17,13 @@ export function ReviewActivityPanel({ ready, refreshSignal, connected, restorati
     setHistory(previous => previous.restoration === restoration
       ? { ...previous, cursors: update(previous.cursors) }
       : previous)
+  return { cursors, updateCursors }
+}
+
+export function ReviewActivityPanel({ ready, refreshSignal, connected, restoration }: {
+  ready: boolean; refreshSignal: number; connected: boolean; restoration: number
+}) {
+  const { cursors, updateCursors } = useRestoredReviewCursors(restoration)
   const [retry, setRetry] = useState(0)
   const [result, setResult] = useState<{ cursor: string; data?: ReviewActivityResponse; error?: boolean } | null>(null)
   const cursor = cursors[cursors.length - 1]
