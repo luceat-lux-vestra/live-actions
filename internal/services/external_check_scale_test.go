@@ -456,7 +456,11 @@ func TestExternalScaleExpandedLostHeadersAndReserveStopActualDispatch(t *testing
 				}
 			}
 			_, err = r.fetchReconciliationWithClient(context.Background(), &client, r.apiBase+"/repos/owner/repo")
-			require.ErrorIs(t, err, errExternalCheckRateReserve)
+			expectedErr := errExternalCheckEffectiveBudget
+			if mode == "low" {
+				expectedErr = errExternalCheckRateReserve
+			}
+			require.ErrorIs(t, err, expectedErr)
 			require.Equal(t, want, dispatch)
 			if mode == "missing" || mode == "error" || mode == "missing-then-valid" {
 				require.EqualValues(t, 4490, r.externalCoreRate.remaining, "each delegated dispatch is charged once")

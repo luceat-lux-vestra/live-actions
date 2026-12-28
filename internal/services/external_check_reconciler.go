@@ -458,8 +458,13 @@ func (r *RunReconciler) processExternalCheckCandidate(ctx context.Context, c dat
 	if errors.Is(err, errExternalCheckRateReserve) {
 		return false, true
 	}
-	if errors.Is(err, errExternalCheckBudget) {
-		return r.handleExternalTransportBudget(e, c, startRemaining, fullBudget, priority)
+	effectiveExhausted := errors.Is(err, errExternalCheckEffectiveBudget)
+	if effectiveExhausted || errors.Is(err, errExternalCheckBudget) {
+		advance, stop := r.handleExternalTransportBudget(e, c, startRemaining, fullBudget, priority)
+		// Unlike an exhausted nested lane, a tightened wire cap leaves no
+		// dispatches for other lanes this sweep. Retain the exact partial
+		// deferral or full-width cooldown, but stop the sweep now.
+		return advance, stop || effectiveExhausted
 	}
 	if err != nil {
 		r.recordExternalVerificationFailure(e, c, err)

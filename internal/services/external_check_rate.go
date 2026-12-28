@@ -22,6 +22,7 @@ const (
 
 var errExternalCheckSweepDeadline = errors.New("external verification wall-clock budget exhausted")
 var errExternalCheckRateReserve = errors.New("external verification quota reserve reached")
+var errExternalCheckEffectiveBudget = errors.New("external verification effective sweep budget exhausted")
 
 type externalCoreRate struct {
 	limit, remaining int64
@@ -141,15 +142,15 @@ func (t *externalSweepTransport) admit(now time.Time) error {
 	if t.dispatched >= t.dispatchLimit {
 		return errExternalCheckBudget
 	}
-	if t.dispatched >= t.effectiveLimit {
-		return errExternalCheckRateReserve
-	}
 	rate := t.r.externalCoreRate
 	if rate.reset.After(now) && rate.remaining <= max(int64(100), rate.limit/5) {
 		return errExternalCheckRateReserve
 	}
-	if t.dispatched >= externalCheckRequestBudget && !t.trustedRate(now) {
-		return errExternalCheckRateReserve
+	// The started sweep may lose its expanded allowance or tighten to a
+	// smaller quota share without reaching the shared reserve floor.
+	// Those caps are final for this sweep, not an indefinite reserve stop.
+	if t.dispatched >= t.effectiveLimit || (t.dispatched >= externalCheckRequestBudget && !t.trustedRate(now)) {
+		return errExternalCheckEffectiveBudget
 	}
 	return nil
 }
@@ -232,7 +233,7 @@ func externalSweepContext(ctx context.Context, dispatchLimit int) (context.Conte
 }
 
 func isExternalSweepBudgetError(err error) bool {
-	return errors.Is(err, errExternalCheckBudget) || errors.Is(err, errExternalCheckRateReserve)
+	return errors.Is(err, errExternalCheckBudget) || errors.Is(err, errExternalCheckEffectiveBudget) || errors.Is(err, errExternalCheckRateReserve)
 }
 
 func (r *RunReconciler) externalTime() time.Time {
