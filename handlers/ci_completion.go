@@ -117,7 +117,7 @@ type CICompletionOptions struct {
 }
 
 func validCIName(s string) bool {
-	if len(s) == 0 || len(s) > 256 || !utf8.ValidString(s) ||
+	if s == "" || len(s) > 256 || !utf8.ValidString(s) ||
 		utf8.RuneCountInString(s) > 128 || strings.TrimSpace(s) != s {
 		return false
 	}
