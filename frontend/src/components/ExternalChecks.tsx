@@ -546,7 +546,7 @@ function ActivityPanel({ view, props, restoration, onViewChange }: { view: Exter
   switch (view.source) {
     case 'checks': return <CheckRuns {...props} view={view} restoration={restoration} onViewChange={onViewChange} />
     case 'statuses': return <CommitStatuses {...props} view={view} restoration={restoration} onViewChange={onViewChange} refreshSignal={props.statusRefreshSignal ?? props.refreshSignal} />
-    case 'reviews': return <ReviewActivityPanel {...props} refreshSignal={props.reviewRefreshSignal ?? props.refreshSignal} />
+    case 'reviews': return <ReviewActivityPanel {...props} restoration={restoration} refreshSignal={props.reviewRefreshSignal ?? props.refreshSignal} />
     default: return null
   }
 }

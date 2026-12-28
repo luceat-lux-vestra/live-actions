@@ -3,16 +3,21 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { ExternalChecks } from './ExternalChecks'
 import type { CheckRunState } from '../api/types'
 
-const { getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary, getExternalCheckVerification } = vi.hoisted(() => ({
+const { getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary, getExternalCheckVerification, getReviewActivity, getReviewActivitySummary } = vi.hoisted(() => ({
   getCheckRunOptions: vi.fn(),
   getCheckRunStates: vi.fn(),
   getCommitStatusStates: vi.fn(),
   getExternalCheckSummary: vi.fn(),
   getExternalCheckVerification: vi.fn(),
+  getReviewActivity: vi.fn(),
+  getReviewActivitySummary: vi.fn(),
 }))
-vi.mock('./ExternalEvidenceOverview', () => ({ CommitStatusOverview: () => null }))
+vi.mock('./ExternalEvidenceOverview', async (importOriginal) => ({
+  ...await importOriginal<typeof import('./ExternalEvidenceOverview')>(),
+  CommitStatusOverview: () => null,
+}))
 vi.mock('./ExternalActivityChart', () => ({ ExternalActivityChart: () => null }))
-vi.mock('../api/client', () => ({ getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary, getExternalCheckVerification }))
+vi.mock('../api/client', () => ({ getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary, getExternalCheckVerification, getReviewActivity, getReviewActivitySummary }))
 
 const state: CheckRunState = {
   first_observation_id: 1, observation_revision: 3,
@@ -27,6 +32,30 @@ const state: CheckRunState = {
       pull_requests: [],
     },
   } },
+}
+
+const reviewEarlier = '#/external-checks?tab=reviews&repo=0'
+const reviewLater = '#/external-checks?tab=reviews'
+const reviewFirstPage = { activity: [], next_before_id: 9 }
+const reviewOlderPage = { activity: [], next_before_id: 0 }
+
+function renderEquivalentReviewHistory() {
+  window.history.replaceState(null, '', `/${reviewEarlier}`)
+  window.history.pushState(null, '', `/${reviewLater}`)
+  getReviewActivity.mockImplementation((cursor: string) => Promise.resolve(cursor === '0' ? reviewFirstPage : reviewOlderPage))
+  getReviewActivitySummary.mockResolvedValue({
+    requested: 3, progress_observed: 0, review_published: 2, rate_limit_observed: 0,
+    failure_reported: 0, other: 0, latest: [],
+    from: '2026-12-11T12:00:00Z', until: '2026-12-12T12:00:00Z',
+  })
+  return render(<ExternalChecks ready refreshSignal={0} connected />)
+}
+
+async function visitOlderReviewPage() {
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled())
+  fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+  await waitFor(() => expect(getReviewActivity).toHaveBeenLastCalledWith('9', expect.any(AbortSignal)))
+  expect(screen.getByText('Page 2')).toBeInTheDocument()
 }
 
 describe('ExternalChecks', () => {
@@ -273,6 +302,61 @@ describe('ExternalChecks', () => {
     await waitFor(() => expect(window.location.hash).toBe(later))
     await waitFor(() => expect(api).toHaveBeenLastCalledWith(expect.objectContaining({ beforeId: '0' }), expect.any(AbortSignal)))
     expect(screen.getByText('Page 1')).toBeInTheDocument()
+  })
+
+  it('resets transient review pagination on equivalent Back and Forward without remounting the overview', async () => {
+    renderEquivalentReviewHistory()
+    const overview = screen.getByRole('region', { name: 'Review evidence overview' })
+    await within(overview).findByText('3')
+    await visitOlderReviewPage()
+    fireEvent.click(screen.getByRole('button', { name: 'Review activity' }))
+    expect(screen.getByText('Page 2')).toBeInTheDocument()
+
+    window.history.back()
+    await waitFor(() => expect(window.location.hash).toBe(reviewEarlier))
+    await waitFor(() => expect(getReviewActivity).toHaveBeenLastCalledWith('0', expect.any(AbortSignal)))
+    expect(screen.getByText('Page 1')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Previous' })).toBeDisabled()
+
+    await visitOlderReviewPage()
+    window.history.forward()
+    await waitFor(() => expect(window.location.hash).toBe(reviewLater))
+    await waitFor(() => expect(getReviewActivity).toHaveBeenLastCalledWith('0', expect.any(AbortSignal)))
+    expect(screen.getByText('Page 1')).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'Review evidence overview' })).toBe(overview)
+    expect(getReviewActivitySummary).toHaveBeenCalledTimes(1)
+  })
+
+  it('cancels an in-flight older review request on restoration and ignores its late result', async () => {
+    renderEquivalentReviewHistory()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled())
+    let resolveOlder!: (value: typeof reviewOlderPage) => void
+    const delayed = new Promise<typeof reviewOlderPage>(resolve => { resolveOlder = resolve })
+    getReviewActivity.mockImplementation((cursor: string) => cursor === '9' ? delayed : Promise.resolve(reviewFirstPage))
+    await visitOlderReviewPage()
+    const olderSignal = getReviewActivity.mock.lastCall?.[1] as AbortSignal
+
+    window.history.back()
+    await waitFor(() => expect(window.location.hash).toBe(reviewEarlier))
+    await waitFor(() => expect(getReviewActivity).toHaveBeenLastCalledWith('0', expect.any(AbortSignal)))
+    expect(olderSignal.aborted).toBe(true)
+    await act(async () => resolveOlder(reviewOlderPage))
+    expect(screen.getByText('Page 1')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled()
+    expect(getReviewActivitySummary).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not refetch unchanged review first-page or overview on equivalent restoration', async () => {
+    renderEquivalentReviewHistory()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled())
+    const overview = screen.getByRole('region', { name: 'Review evidence overview' })
+    await within(overview).findByText('3')
+    window.history.back()
+    await waitFor(() => expect(window.location.hash).toBe(reviewEarlier))
+    expect(screen.getByText('Page 1')).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'Review evidence overview' })).toBe(overview)
+    expect(getReviewActivity).toHaveBeenCalledTimes(1)
+    expect(getReviewActivitySummary).toHaveBeenCalledTimes(1)
   })
 
   it('closes an open check verification on equivalent restoration without refetching the unchanged first page', async () => {

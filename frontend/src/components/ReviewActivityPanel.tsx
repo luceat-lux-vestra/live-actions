@@ -6,8 +6,19 @@ import { useQueuedRefresh } from '../hooks/useQueuedRefresh'
 
 const buttonClass = 'rounded-lg border border-gray-700 px-3 py-2 text-sm text-gray-200 disabled:opacity-40'
 
-export function ReviewActivityPanel({ ready, refreshSignal, connected }: { ready: boolean; refreshSignal: number; connected: boolean }) {
-  const [cursors, setCursors] = useState(['0'])
+export function ReviewActivityPanel({ ready, refreshSignal, connected, restoration }: {
+  ready: boolean; refreshSignal: number; connected: boolean; restoration: number
+}) {
+  // Reset only transient pagination before deriving the request cursor.
+  // The independent overview stays mounted and its query is unchanged.
+  const [history, setHistory] = useState({ restoration, cursors: ['0'] })
+  const sameEntry = history.restoration === restoration
+  const cursors = sameEntry ? history.cursors : ['0']
+  if (!sameEntry) setHistory({ restoration, cursors })
+  const updateCursors = (update: (previous: string[]) => string[]) =>
+    setHistory(previous => previous.restoration === restoration
+      ? { ...previous, cursors: update(previous.cursors) }
+      : previous)
   const [retry, setRetry] = useState(0)
   const [result, setResult] = useState<{ cursor: string; data?: ReviewActivityResponse; error?: boolean } | null>(null)
   const cursor = cursors[cursors.length - 1]
@@ -44,11 +55,11 @@ export function ReviewActivityPanel({ ready, refreshSignal, connected }: { ready
           </div>}
       </>}
       <div className="flex items-center justify-end gap-3">
-          <button type="button" className={buttonClass} disabled={cursors.length === 1} onClick={() => setCursors(p => p.slice(0, -1))}>Previous</button>
+          <button type="button" className={buttonClass} disabled={cursors.length === 1} onClick={() => updateCursors(p => p.slice(0, -1))}>Previous</button>
           <span>Page {cursors.length}</span>
           <button type="button" className={buttonClass} disabled={!current?.data?.next_before_id} onClick={() => {
             const next = current?.data?.next_before_id
-            if (next) setCursors(p => [...p, String(next)])
+            if (next) updateCursors(p => [...p, String(next)])
           }}>Next</button>
       </div>
     </section>
