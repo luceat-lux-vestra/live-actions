@@ -6,6 +6,8 @@ import { CommitStatusOverview } from './ExternalEvidenceOverview'
 import { ExternalActivityChart } from './ExternalActivityChart'
 import { ReviewActivityPanel } from './ReviewActivityPanel'
 import { useQueuedRefresh } from '../hooks/useQueuedRefresh'
+import { externalView, useHashNavigation } from '../hooks/useHashNavigation'
+import type { ActivitySource, CheckRunsView, CommitStatusesView, ExternalView } from '../hooks/useHashNavigation'
 import { getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary } from '../api/client'
 import type { CheckRunOption, CheckRunOptions, CheckRunState, CommitStatusState, ExternalActiveCheck, ExternalCurrentCheckSummary, ExternalCheckSummary } from '../api/types'
 
@@ -366,16 +368,49 @@ function HistoryPagination({ page, next, onPrevious, onNext }: {
   )
 }
 
-function CheckRuns(props: LiveCheckProps) {
-  const { ready, refreshSignal, connected } = props
-  const [repositoryId, setRepositoryId] = useState('0')
-  const [appId, setAppId] = useState('0')
-  const [status, setStatus] = useState('')
-  const [includeNative, setIncludeNative] = useState(false)
-  const [selectedVerification, setSelectedVerification] = useState<string | null>(null)
-  const [statusInput, setStatusInput] = useState('')
+type ScopedHistory = { scope: string; cursors: string[]; selectedVerification: string | null }
+
+function emptyHistory(scope: string): ScopedHistory {
+  return { scope, cursors: ['0'], selectedVerification: null }
+}
+
+// Filter changes and browser restorations discard cursors and detail
+// panels from the previous view. Pagination is intentionally transient.
+function useScopedHistory(scope: string) {
+  const [stored, setStored] = useState(() => emptyHistory(scope))
+  const history = stored.scope === scope ? stored : emptyHistory(scope)
+  if (stored.scope !== scope) setStored(history)
+  const reset = () => setStored(emptyHistory(scope))
+  const page = (update: (cursors: string[]) => string[]) => setStored(previous => {
+    const current = previous.scope === scope ? previous : emptyHistory(scope)
+    return { ...current, cursors: update(current.cursors), selectedVerification: null }
+  })
+  const toggle = (identity: string) => setStored(previous => {
+    const current = previous.scope === scope ? previous : emptyHistory(scope)
+    return { ...current, selectedVerification: current.selectedVerification === identity ? null : identity }
+  })
+  return { ...history, reset, page, toggle }
+}
+
+function useAppliedText(applied: string, restoration: number) {
+  const [draft, setDraft] = useState({ applied, restoration, value: applied })
+  const sameEntry = draft.applied === applied && draft.restoration === restoration
+  if (!sameEntry) setDraft({ applied, restoration, value: applied })
+  return [sameEntry ? draft.value : applied, (value: string) => setDraft({ applied, restoration, value })] as const
+}
+
+type ExternalViewUpdate = (current: ExternalView) => ExternalView
+type ChangeExternalView = (update: ExternalViewUpdate) => void
+
+function CheckRuns(props: LiveCheckProps & { view: CheckRunsView; restoration: number; onViewChange: ChangeExternalView }) {
+  const { ready, refreshSignal, connected, view, onViewChange } = props
+  const { repositoryId, appId, status, includeNative } = view
+  const changeView = (update: (current: CheckRunsView) => CheckRunsView) =>
+    onViewChange(current => current.source === 'checks' ? update(current) : current)
+  const [statusInput, setStatusInput] = useAppliedText(status, props.restoration)
   const statusTooLong = exceedsCharacterLimit(statusInput, nativeStateCharacterLimit)
-  const [cursors, setCursors] = useState(['0'])
+  const history = useScopedHistory(JSON.stringify([repositoryId, appId, status, includeNative, props.restoration]))
+  const { cursors, selectedVerification } = history
   const beforeId = cursors[cursors.length - 1]
   const key = JSON.stringify([repositoryId, appId, status, beforeId, includeNative])
   const { currentSummary, retrySummary } = useCheckSummary(props, repositoryId, appId, includeNative)
@@ -388,7 +423,7 @@ function CheckRuns(props: LiveCheckProps) {
     const identity = `${source}:${target.repositoryId}:${target.checkRunId}`
     const panelId = `external-verification-${source}-${target.repositoryId}-${target.checkRunId}`
     return <ExternalCheckVerification target={target} expanded={selectedVerification === identity} panelId={panelId}
-      onToggle={() => setSelectedVerification((previous) => previous === identity ? null : identity)}
+      onToggle={() => history.toggle(identity)}
       ready={ready} refreshSignal={refreshSignal} connected={connected} />
   }
 
@@ -401,19 +436,16 @@ function CheckRuns(props: LiveCheckProps) {
       <form className="flex flex-wrap items-end gap-3" onSubmit={(e) => {
         e.preventDefault()
         if (statusTooLong) return
-        setStatus(statusInput.trim())
-        setSelectedVerification(null)
-        setCursors(['0'])
+        history.reset()
+        changeView(current => ({ ...current, status: statusInput.trim() }))
       }}>
         <FilterSelect label="Repository" value={repositoryId} options={options.repositories} onChange={(value) => {
-          setRepositoryId(value)
-          setSelectedVerification(null)
-          setCursors(['0'])
+          history.reset()
+          changeView(current => ({ ...current, repositoryId: value }))
         }} />
         <FilterSelect label="Provider" value={appId} options={options.providers} onChange={(value) => {
-          setAppId(value)
-          setSelectedVerification(null)
-          setCursors(['0'])
+          history.reset()
+          changeView(current => ({ ...current, appId: value }))
         }} />
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Native status
@@ -423,11 +455,11 @@ function CheckRuns(props: LiveCheckProps) {
         {statusTooLong && <p role="alert" className="text-xs text-amber-400">Native status must contain at most {nativeStateCharacterLimit} characters.</p>}
         <label className="flex items-center gap-2 text-sm text-gray-400">
           <input type="checkbox" checked={includeNative} onChange={(e) => {
-            setIncludeNative(e.target.checked); setSelectedVerification(null); setCursors(['0'])
+            history.reset(); changeView(current => ({ ...current, includeNative: e.target.checked }))
           }} /> Include native Actions
         </label>
         <button type="button" className={buttonClass} onClick={() => {
-          setRepositoryId('0'); setAppId('0'); setStatus(''); setStatusInput(''); setIncludeNative(false); setSelectedVerification(null); setCursors(['0'])
+          setStatusInput(''); history.reset(); changeView(() => externalView('checks'))
         }}>Clear filters</button>
       </form>
       <ReconciledChecks summary={currentSummary} />
@@ -438,23 +470,24 @@ function CheckRuns(props: LiveCheckProps) {
       <HistoryStatus current={current} loading="Loading checks…" retry={retry} />
       {current?.data && <CheckHistory checks={current.data.checks} verification={verificationControl} />}
       <HistoryPagination page={cursors.length} next={current?.data?.next_before_id}
-        onPrevious={() => { setSelectedVerification(null); setCursors(previous => previous.slice(0, -1)) }}
-        onNext={next => { setSelectedVerification(null); setCursors(previous => [...previous, String(next)]) }} />
+        onPrevious={() => history.page(previous => previous.slice(0, -1))}
+        onNext={next => history.page(previous => [...previous, String(next)])} />
     </section>
   )
 }
 
-function CommitStatuses(props: LiveCheckProps) {
-  const { ready, refreshSignal, connected } = props
-  const [repositoryId, setRepositoryId] = useState('0')
-  const [contextInput, setContextInput] = useState('')
-  const [contextName, setContextName] = useState('')
-  const [stateInput, setStateInput] = useState('')
+function CommitStatuses(props: LiveCheckProps & { view: CommitStatusesView; restoration: number; onViewChange: ChangeExternalView }) {
+  const { ready, refreshSignal, connected, view, onViewChange } = props
+  const { repositoryId, contextName, stateFilter } = view
+  const changeView = (update: (current: CommitStatusesView) => CommitStatusesView) =>
+    onViewChange(current => current.source === 'statuses' ? update(current) : current)
+  const [contextInput, setContextInput] = useAppliedText(contextName, props.restoration)
+  const [stateInput, setStateInput] = useAppliedText(stateFilter, props.restoration)
   const contextTooLong = exceedsCharacterLimit(contextInput, contextCharacterLimit)
   const stateTooLong = exceedsCharacterLimit(stateInput, nativeStateCharacterLimit)
   const filtersTooLong = contextTooLong || stateTooLong
-  const [stateFilter, setStateFilter] = useState('')
-  const [cursors, setCursors] = useState(['0'])
+  const history = useScopedHistory(JSON.stringify([repositoryId, contextName, stateFilter, props.restoration]))
+  const { cursors } = history
   const beforeId = cursors[cursors.length - 1]
   const key = JSON.stringify([repositoryId, contextName, stateFilter, beforeId])
   const fetchPage = useCallback((signal: AbortSignal) =>
@@ -470,10 +503,10 @@ function CommitStatuses(props: LiveCheckProps) {
       <form className="flex flex-wrap items-end gap-3" onSubmit={(e) => {
         e.preventDefault()
         if (filtersTooLong) return
-        setContextName(contextInput.trim() ? contextInput : ''); setStateFilter(stateInput.trim()); setCursors(['0'])
+        history.reset(); changeView(current => ({ ...current, contextName: contextInput.trim() ? contextInput : '', stateFilter: stateInput.trim() }))
       }}>
         <FilterSelect label="Repository" value={repositoryId} options={options.repositories} onChange={(value) => {
-          setRepositoryId(value); setCursors(['0'])
+          history.reset(); changeView(current => ({ ...current, repositoryId: value }))
         }} />
         <label className="flex flex-col gap-1 text-xs text-gray-400">
           Context
@@ -487,7 +520,7 @@ function CommitStatuses(props: LiveCheckProps) {
         {contextTooLong && <p role="alert" className="text-xs text-amber-400">Context must contain at most {contextCharacterLimit} characters.</p>}
         {stateTooLong && <p role="alert" className="text-xs text-amber-400">Native state must contain at most {nativeStateCharacterLimit} characters.</p>}
         <button type="button" className={buttonClass} onClick={() => {
-          setRepositoryId('0'); setContextInput(''); setContextName(''); setStateInput(''); setStateFilter(''); setCursors(['0'])
+          setContextInput(''); setStateInput(''); history.reset(); changeView(() => externalView('statuses'))
         }}>Clear filters</button>
       </form>
       <CommitStatusOverview ready={ready} refreshSignal={refreshSignal} connected={connected} repositoryId={repositoryId} contextName={contextName} />
@@ -495,13 +528,12 @@ function CommitStatuses(props: LiveCheckProps) {
       <HistoryStatus current={current} loading="Loading commit statuses…" retry={retry} />
       {current?.data && <CommitStatusHistory statuses={current.data.statuses} />}
       <HistoryPagination page={cursors.length} next={current?.data?.next_before_id}
-        onPrevious={() => setCursors(previous => previous.slice(0, -1))}
-        onNext={next => setCursors(previous => [...previous, String(next)])} />
+        onPrevious={() => history.page(previous => previous.slice(0, -1))}
+        onNext={next => history.page(previous => [...previous, String(next)])} />
     </section>
   )
 }
 
-type ActivitySource = 'checks' | 'statuses' | 'reviews'
 type ExternalChecksProps = LiveCheckProps & { statusRefreshSignal?: number; reviewRefreshSignal?: number }
 
 const activitySources: { id: ActivitySource; label: string }[] = [
@@ -510,25 +542,29 @@ const activitySources: { id: ActivitySource; label: string }[] = [
   { id: 'reviews', label: 'Review activity' },
 ]
 
-function ActivityPanel({ source, props }: { source: ActivitySource; props: ExternalChecksProps }) {
-  switch (source) {
-    case 'checks': return <CheckRuns {...props} />
-    case 'statuses': return <CommitStatuses {...props} refreshSignal={props.statusRefreshSignal ?? props.refreshSignal} />
-    case 'reviews': return <ReviewActivityPanel {...props} refreshSignal={props.reviewRefreshSignal ?? props.refreshSignal} />
+function ActivityPanel({ view, props, restoration, onViewChange }: { view: ExternalView; props: ExternalChecksProps; restoration: number; onViewChange: ChangeExternalView }) {
+  switch (view.source) {
+    case 'checks': return <CheckRuns {...props} view={view} restoration={restoration} onViewChange={onViewChange} />
+    case 'statuses': return <CommitStatuses {...props} view={view} restoration={restoration} onViewChange={onViewChange} refreshSignal={props.statusRefreshSignal ?? props.refreshSignal} />
+    case 'reviews': return <ReviewActivityPanel {...props} restoration={restoration} refreshSignal={props.reviewRefreshSignal ?? props.refreshSignal} />
     default: return null
   }
 }
 
 export function ExternalChecks(props: ExternalChecksProps) {
-  const [source, setSource] = useState<ActivitySource>('checks')
+  const { route, restoration, navigate } = useHashNavigation()
+  const view = route.page === 'external-checks' ? route : externalView('checks')
+  const source = view.source
+  const changeView: ChangeExternalView = update =>
+    navigate(current => current.page === 'external-checks' ? update(current) : current)
   return (
     <div className="space-y-4">
       <div role="group" aria-label="Activity source" className="flex flex-wrap gap-2">
         {activitySources.map(({ id, label }) => (
-          <button key={id} type="button" aria-pressed={source === id} className={`${buttonClass}${source === id ? ' bg-indigo-500/20' : ''}`} onClick={() => setSource(id)}>{label}</button>
+          <button key={id} type="button" aria-pressed={source === id} className={`${buttonClass}${source === id ? ' bg-indigo-500/20' : ''}`} onClick={() => changeView(current => current.source === id ? current : externalView(id))}>{label}</button>
         ))}
       </div>
-      <ActivityPanel source={source} props={props} />
+      <ActivityPanel view={view} props={props} restoration={restoration} onViewChange={changeView} />
     </div>
   )
 }
