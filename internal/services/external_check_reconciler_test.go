@@ -219,14 +219,14 @@ func TestExternalCheckSweepPersistsSeparateEvidenceThroughActualScheduler(t *tes
 		t.Fatal(err)
 	}
 	r.sweepAll(ctx)
-	assertExternalSchedulerEvidence(t, ctx, db, r, calls)
+	assertExternalSchedulerEvidence(ctx, t, db, r, calls)
 	r.sweepAll(ctx)
 	if calls != 2 {
 		t.Fatal("fresh verification should not be immediately fetched again")
 	}
 }
 
-func assertExternalSchedulerEvidence(t *testing.T, ctx context.Context, db database.DatabaseInterface, r *RunReconciler, calls int) {
+func assertExternalSchedulerEvidence(ctx context.Context, t *testing.T, db database.DatabaseInterface, r *RunReconciler, calls int) {
 	t.Helper()
 	verified, err := db.GetExternalCheckVerification(ctx, 9, 42)
 	if err != nil || verified.Status != "completed" || verified.Conclusion != "failure" || calls != 2 {

@@ -101,7 +101,7 @@ func testExternalScaleBurst(t *testing.T, layout string) {
 			require.GreaterOrEqual(t, len(repos), 4, "priority spreads across repositories before repeats")
 		}
 		var fresh, currentFresh int
-		total, fresh, currentFresh = inspectExternalScaleBurst(t, ctx, db, repoOf, logical)
+		total, fresh, currentFresh = inspectExternalScaleBurst(ctx, t, db, repoOf, logical)
 		if total == 42 && firstCompleteSweep == 0 {
 			firstCompleteSweep = sweep
 		}
@@ -188,7 +188,7 @@ func externalScaleBurstOpenEntries(repoID int64, repoOf func(int64) int64) strin
 	return "[" + strings.Join(entries, ",") + "]"
 }
 
-func inspectExternalScaleBurst(t *testing.T, ctx context.Context, db database.DatabaseInterface, repoOf func(int64) int64, logical time.Time) (int, int, int) {
+func inspectExternalScaleBurst(ctx context.Context, t *testing.T, db database.DatabaseInterface, repoOf func(int64) int64, logical time.Time) (int, int, int) {
 	t.Helper()
 	total, fresh, currentFresh := 0, 0, 0
 	for id := int64(1); id <= 42; id++ {

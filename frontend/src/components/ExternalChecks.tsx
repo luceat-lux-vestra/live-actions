@@ -515,6 +515,7 @@ function ActivityPanel({ source, props }: { source: ActivitySource; props: Exter
     case 'checks': return <CheckRuns {...props} />
     case 'statuses': return <CommitStatuses {...props} refreshSignal={props.statusRefreshSignal ?? props.refreshSignal} />
     case 'reviews': return <ReviewActivityPanel {...props} refreshSignal={props.reviewRefreshSignal ?? props.refreshSignal} />
+    default: return null
   }
 }
 
