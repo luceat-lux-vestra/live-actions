@@ -175,13 +175,14 @@ type Worker struct {
 	finalizedStatuses map[int64]*generation
 	// Ordinary dispatched refusals rotate their repositories behind other
 	// eligible tasks, without retrying a request in the failed turn.
-	refused          map[int64]bool
-	cursor           int64
-	rate             RateEvidence
-	rateWindowAnchor time.Time
-	rateTrusted      bool
-	mixedRate        bool
-	rateCostCeiling  int
+	refused            map[int64]bool
+	cursor             int64
+	rate               RateEvidence
+	rateWindowAnchor   time.Time
+	rateWindowDisputed bool
+	rateTrusted        bool
+	mixedRate          bool
+	rateCostCeiling    int
 }
 
 func repoScope(inv database.CurrentPRRepositoryInventory) (map[int64]database.CurrentPRRepository, int, bool) {
@@ -426,11 +427,15 @@ func (w *Worker) observeRate(body []byte, now time.Time) bool {
 		// Only a distinct reset after the prior qualified window has
 		// elapsed may establish new point authority.
 		w.rateWindowAnchor = newRate.ResetAt
+		w.rateWindowDisputed = false
 		w.mixedRate = false
 		w.rateCostCeiling = 0
 	} else {
 		w.mergeOverlappingRate(&newRate, qualified)
-		if !qualified || w.mixedRate {
+		// A later matching observation does not disprove an earlier
+		// contradictory reset. Keep the window disputed until rollover.
+		w.rateWindowDisputed = w.rateWindowDisputed || !qualified
+		if w.rateWindowDisputed || w.mixedRate {
 			w.rate = newRate
 			w.rateTrusted = false
 			return false
@@ -511,21 +516,26 @@ func (w *Worker) Advance(ctx context.Context, inv database.CurrentPRRepositoryIn
 }
 
 func (w *Worker) aliasAllowance(now time.Time, used int) int {
-	if w.rate.valid(now) && !w.rate.reserveAvailable(now) {
-		return 0
-	}
-	if !w.rateTrusted || !w.rate.valid(now) {
-		// A cold, bounded single-alias query obtains rate evidence. No
-		// subsequent query is allowed on missing/low/malformed evidence.
-		if used > 0 {
+	if w.rate.valid(now) {
+		available := w.rate.Remaining - max(100, w.rate.Limit/5)
+		cost := max(1, w.rateCostCeiling)
+		// A new turn must not grant even a cold alias if known live
+		// point authority cannot cover its retained observed cost.
+		if available < cost {
 			return 0
 		}
-		return 1
+		if w.rateTrusted {
+			// Conservative planning allowance from actual sampled cost,
+			// not a promise of future provider charging.
+			return min(maxAliases, available/cost)
+		}
 	}
-	available := w.rate.Remaining - max(100, w.rate.Limit/5)
-	// Conservative planning allowance from actual sampled cost, not a
-	// promise of future provider charging.
-	return min(maxAliases, available/max(1, w.rateCostCeiling))
+	// A cold, bounded single-alias query obtains rate evidence. No
+	// subsequent query is allowed on missing or untrusted evidence.
+	if used > 0 {
+		return 0
+	}
+	return 1
 }
 
 func (w *Worker) readQualifiedBatch(ctx context.Context, read BoundedReader, request BatchRequest, wireBudget, reserve, used int, clock func() time.Time) (int, map[string]json.RawMessage, bool, error) {

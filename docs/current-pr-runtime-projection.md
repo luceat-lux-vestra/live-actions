@@ -26,9 +26,13 @@ and same-window low-water reserve remain separate. While a qualified GraphQL
 reset is still in the future, keep the first reset as a fixed anchor and the
 latest qualified reset (at most one second from that anchor). Preserve the
 lowest remaining balance, largest limit and maximum observed cost across
-that overlap; a conflicting limit or larger reset discrepancy revokes
-expansion, and never enlarges the known reserve. Only a distinct
-new reset can restore authority, after the prior qualified reset has elapsed. Shared HTTP 403/429
+that overlap; a conflicting limit or larger reset discrepancy latches the
+window as untrusted, and never enlarges the known reserve. A later matching
+observation cannot clear that latch. Only a distinct new reset can restore
+expanded authority after the prior qualified reset has elapsed. Even a cold
+single-alias query must fit the retained observed cost above reserve while
+that qualified window is live. Absent or expired evidence may still use a
+bounded cold discovery. Shared HTTP 403/429
 rate-limit evidence, explicit Retry-After or GraphQL HTTP 200 rate errors
 stop the shared turn. These GraphQL rate-limit and explicit-hint refusal
 paths use the same shared external clock and preserve at least the minimum

@@ -90,75 +90,115 @@ func rateWindowObservation(t *testing.T, w *Worker, at, reset time.Time, cost, l
 	return w.observeRate(batchBody(t, map[string]json.RawMessage{}, RateEvidence{Cost: cost, Limit: limit, Remaining: remaining, ResetAt: reset}, nil), at)
 }
 
-func TestCurrentGraphQLRateWindowFixedAnchorAndLatestQualifiedReset(t *testing.T) {
-	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
-	anchor := now.Add(time.Hour)
+type rateWindowSnapshot struct {
+	remaining, limit, ceiling int
+	reset                     time.Time
+	trusted, mixed            bool
+	cold, continued           int
+}
+
+type rateWindowStep struct {
+	name     string
+	at       time.Time
+	incoming RateEvidence
+	accepted bool
+	want     rateWindowSnapshot
+}
+
+func rateWindowFixture() (now, anchor time.Time) {
+	now = time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	return now, now.Add(time.Hour)
+}
+
+func runRateWindowSteps(t *testing.T, steps []rateWindowStep) {
+	t.Helper()
 	var w Worker
-	if !rateWindowObservation(t, &w, now, anchor, 2, 5000, 1005) ||
-		!rateWindowObservation(t, &w, now, anchor.Add(time.Second), 1, 5000, 1004) {
-		t.Fatal("qualified overlap")
+	for _, step := range steps {
+		r := step.incoming
+		accepted := rateWindowObservation(t, &w, step.at, r.ResetAt, r.Cost, r.Limit, r.Remaining)
+		got := rateWindowSnapshot{
+			remaining: w.rate.Remaining, limit: w.rate.Limit, ceiling: w.rateCostCeiling, reset: w.rate.ResetAt,
+			trusted: w.rateTrusted, mixed: w.mixedRate, cold: w.aliasAllowance(step.at, 0), continued: w.aliasAllowance(step.at, 1),
+		}
+		if accepted != step.accepted || got != step.want {
+			t.Fatalf("%s: accepted=%t want=%t state=%+v want=%+v", step.name, accepted, step.accepted, got, step.want)
+		}
 	}
-	if rateWindowObservation(t, &w, now, anchor.Add(2*time.Second), 1, 5000, 4999) ||
-		w.rateTrusted || w.rate.Remaining != 1004 || w.rateCostCeiling != 2 ||
-		!w.rate.ResetAt.Equal(anchor.Add(time.Second)) || w.aliasAllowance(now, 0) != 1 || w.aliasAllowance(now, 1) != 0 {
-		t.Fatal("contradictory reset created authority or rolling anchor", w.rate, w.rateTrusted)
-	}
-	if !rateWindowObservation(t, &w, now, anchor.Add(-time.Second), 1, 5000, 4998) ||
-		w.rate.Remaining != 1004 || w.rateCostCeiling != 2 || !w.rate.ResetAt.Equal(anchor.Add(time.Second)) {
-		t.Fatal("qualified earlier skew must not move effective expiry or enlarge reserve", w.rate)
-	}
-	if rateWindowObservation(t, &w, anchor, anchor.Add(time.Hour), 1, 5000, 4997) || w.rateTrusted || w.aliasAllowance(anchor, 0) != 1 {
-		t.Fatal("original reset reached, effective window still overlaps", w.rate)
-	}
-	if !rateWindowObservation(t, &w, anchor.Add(time.Second), anchor.Add(time.Hour), 1, 5000, 4996) ||
-		w.rate.Remaining != 4996 || w.rateCostCeiling != 1 || w.aliasAllowance(anchor.Add(time.Second), 0) != maxAliases {
-		t.Fatal("genuine rollover cannot recover", w.rate)
-	}
+}
+
+func TestCurrentGraphQLRateWindowFixedAnchorAndLatestQualifiedReset(t *testing.T) {
+	now, anchor := rateWindowFixture()
+	later := anchor.Add(time.Second)
+	next := anchor.Add(time.Hour)
+	runRateWindowSteps(t, []rateWindowStep{
+		{"prior", now, RateEvidence{Cost: 2, Limit: 5000, Remaining: 1005, ResetAt: anchor}, true, rateWindowSnapshot{1005, 5000, 2, anchor, true, false, 2, 2}},
+		{"qualified later overlap", now, RateEvidence{Cost: 1, Limit: 5000, Remaining: 1004, ResetAt: later}, true, rateWindowSnapshot{1004, 5000, 2, later, true, false, 2, 2}},
+		{"contradictory drift cannot extend or unlock", now, RateEvidence{Cost: 1, Limit: 5000, Remaining: 4999, ResetAt: anchor.Add(2 * time.Second)}, false, rateWindowSnapshot{1004, 5000, 2, later, false, false, 1, 0}},
+		{"matching earlier observation retains dispute", now, RateEvidence{Cost: 1, Limit: 5000, Remaining: 4998, ResetAt: anchor.Add(-time.Second)}, false, rateWindowSnapshot{1004, 5000, 2, later, false, false, 1, 0}},
+		{"earliest reset reached but effective window overlaps", anchor, RateEvidence{Cost: 1, Limit: 5000, Remaining: 4997, ResetAt: next}, false, rateWindowSnapshot{1004, 5000, 2, later, false, false, 1, 0}},
+		{"genuine rollover", later, RateEvidence{Cost: 1, Limit: 5000, Remaining: 4996, ResetAt: next}, true, rateWindowSnapshot{4996, 5000, 1, next, true, false, maxAliases, maxAliases}},
+	})
 }
 
 func TestCurrentGraphQLRateWindowSameAnchorAfterEarliestReset(t *testing.T) {
-	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
-	anchor := now.Add(time.Hour)
-	var w Worker
-	if !rateWindowObservation(t, &w, now, anchor, 2, 5000, 1003) ||
-		!rateWindowObservation(t, &w, anchor, anchor.Add(time.Second), 1, 5000, 4999) ||
-		w.rate.Remaining != 1003 || w.rateCostCeiling != 2 || w.aliasAllowance(anchor, 0) != 1 {
-		t.Fatal("newly observed bounded skew at original expiry is not a distinct window", w.rate)
-	}
+	now, anchor := rateWindowFixture()
+	later := anchor.Add(time.Second)
+	runRateWindowSteps(t, []rateWindowStep{
+		{"prior", now, RateEvidence{Cost: 2, Limit: 5000, Remaining: 1003, ResetAt: anchor}, true, rateWindowSnapshot{1003, 5000, 2, anchor, true, false, 1, 1}},
+		{"newly observed bounded skew at earliest expiry is not distinct", anchor, RateEvidence{Cost: 1, Limit: 5000, Remaining: 4999, ResetAt: later}, true, rateWindowSnapshot{1003, 5000, 2, later, true, false, 1, 1}},
+	})
 }
 
 func TestCurrentGraphQLRateWindowMixedLimitLatchAndReserve(t *testing.T) {
-	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
-	anchor := now.Add(time.Hour)
-	var w Worker
-	if !rateWindowObservation(t, &w, now, anchor, 2, 5000, 1203) ||
-		rateWindowObservation(t, &w, now, anchor.Add(time.Second), 1, 6000, 4999) ||
-		!w.mixedRate || w.rateTrusted || w.rate.Limit != 6000 || w.rate.Remaining != 1203 || w.rateCostCeiling != 2 {
-		t.Fatal("mixed overlap increased authority", w.rate)
-	}
-	if rateWindowObservation(t, &w, now, anchor, 1, 5000, 1200) || !w.mixedRate ||
-		w.rate.Limit != 6000 || w.rate.Remaining != 1200 || w.aliasAllowance(now, 0) != 0 {
-		t.Fatal("mixed latch or explicit reserve lost", w.rate)
-	}
-	if rateWindowObservation(t, &w, now, anchor.Add(5*time.Second), 1, 5000, 4999) ||
-		w.rate.Remaining != 1200 || w.aliasAllowance(now, 0) != 0 {
-		t.Fatal("unqualified later reset must not restore exhausted reserve", w.rate)
-	}
-	if !rateWindowObservation(t, &w, anchor.Add(time.Second), anchor.Add(time.Hour), 1, 5000, 4999) ||
-		w.mixedRate || w.rate.Limit != 5000 || w.aliasAllowance(anchor.Add(time.Second), 0) != maxAliases {
-		t.Fatal("genuine rollover should clear old mixed reserve", w.rate)
-	}
+	now, anchor := rateWindowFixture()
+	later := anchor.Add(time.Second)
+	next := anchor.Add(time.Hour)
+	runRateWindowSteps(t, []rateWindowStep{
+		{"prior", now, RateEvidence{Cost: 2, Limit: 5000, Remaining: 1203, ResetAt: anchor}, true, rateWindowSnapshot{1203, 5000, 2, anchor, true, false, maxAliases, maxAliases}},
+		{"mixed overlap must not increase authority", now, RateEvidence{Cost: 1, Limit: 6000, Remaining: 4999, ResetAt: later}, false, rateWindowSnapshot{1203, 6000, 2, later, false, true, 1, 0}},
+		{"mixed latch stops at explicit reserve", now, RateEvidence{Cost: 1, Limit: 5000, Remaining: 1200, ResetAt: anchor}, false, rateWindowSnapshot{1200, 6000, 2, later, false, true, 0, 0}},
+		{"unqualified later reset cannot restore exhausted reserve", now, RateEvidence{Cost: 1, Limit: 5000, Remaining: 4999, ResetAt: anchor.Add(5 * time.Second)}, false, rateWindowSnapshot{1200, 6000, 2, later, false, true, 0, 0}},
+		{"genuine rollover clears mixed reserve", later, RateEvidence{Cost: 1, Limit: 5000, Remaining: 4999, ResetAt: next}, true, rateWindowSnapshot{4999, 5000, 1, next, true, false, maxAliases, maxAliases}},
+	})
 }
 
 func TestCurrentGraphQLRateWindowUnqualifiedResetStillTightensReserve(t *testing.T) {
-	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
-	anchor := now.Add(time.Hour)
+	now, anchor := rateWindowFixture()
+	runRateWindowSteps(t, []rateWindowStep{
+		{"prior", now, RateEvidence{Cost: 1, Limit: 5000, Remaining: 3000, ResetAt: anchor}, true, rateWindowSnapshot{3000, 5000, 1, anchor, true, false, maxAliases, maxAliases}},
+		{"uncertain observation tightens but never extends", now, RateEvidence{Cost: 3, Limit: 6000, Remaining: 1200, ResetAt: anchor.Add(time.Minute)}, false, rateWindowSnapshot{1200, 6000, 3, anchor, false, true, 0, 0}},
+	})
+}
+
+func TestCurrentGraphQLRateWindowDisputedColdProbeRespectsObservedCost(t *testing.T) {
+	now, anchor := rateWindowFixture()
 	var w Worker
-	if !rateWindowObservation(t, &w, now, anchor, 1, 5000, 3000) ||
-		rateWindowObservation(t, &w, now, anchor.Add(time.Minute), 3, 6000, 1200) ||
-		!w.mixedRate || w.rateTrusted || w.rate.Remaining != 1200 || w.rate.Limit != 6000 ||
-		w.rateCostCeiling != 3 || !w.rate.ResetAt.Equal(anchor) || w.aliasAllowance(now, 0) != 0 {
-		t.Fatal("uncertain observation must tighten, never extend, authority", w.rate)
+	if !rateWindowObservation(t, &w, now, anchor, 2, 5000, 1003) || rateWindowObservation(t, &w, now, anchor.Add(2*time.Second), 2, 5000, 1001) {
+		t.Fatal("expected disputed observation with insufficient points above reserve")
+	}
+	inv := database.CurrentPRRepositoryInventory{Repositories: []database.CurrentPRRepository{{ID: int64(alpha.FullDatabaseID), Name: alpha.NameWithOwner}}}
+	calls := 0
+	used, err := w.Advance(context.Background(), inv, func(_ context.Context, req BatchRequest, _ int) (BatchPage, error) {
+		calls++
+		data := map[string]json.RawMessage{req.Aliases[0]: repoPage(t, alpha, 0, false, "")}
+		return BatchPage{Body: batchBody(t, data, RateEvidence{Cost: 2, Limit: 5000, Remaining: 999, ResetAt: anchor}, nil), ActualDispatches: 1}, nil
+	}, func() time.Time { return now }, time.Hour, 1, 0, nil)
+	if calls != 0 || used != 0 || err != nil || w.rate.Remaining != 1001 {
+		t.Fatal("unaffordable cold probe delegated into reserve", calls, used, err, w.rate)
+	}
+}
+
+func TestCurrentGraphQLRateWindowColdProbeAbsentExpiredAndUnusableEvidence(t *testing.T) {
+	now, anchor := rateWindowFixture()
+	var w Worker
+	if w.aliasAllowance(now, 0) != 1 || w.aliasAllowance(now, 1) != 0 {
+		t.Fatal("absent evidence cold discovery")
+	}
+	if !rateWindowObservation(t, &w, now, anchor, 2, 5000, 1001) || w.observeRate([]byte(`{"data":null}`), now) {
+		t.Fatal("live cost and unusable evidence fixture")
+	}
+	if w.aliasAllowance(now, 0) != 0 || w.aliasAllowance(anchor, 0) != 1 || w.aliasAllowance(anchor, 1) != 0 {
+		t.Fatal("live insufficient cost blocks, expired evidence permits one cold discovery")
 	}
 }
 
