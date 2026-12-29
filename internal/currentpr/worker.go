@@ -175,12 +175,13 @@ type Worker struct {
 	finalizedStatuses map[int64]*generation
 	// Ordinary dispatched refusals rotate their repositories behind other
 	// eligible tasks, without retrying a request in the failed turn.
-	refused         map[int64]bool
-	cursor          int64
-	rate            RateEvidence
-	rateTrusted     bool
-	mixedRate       bool
-	rateCostCeiling int
+	refused          map[int64]bool
+	cursor           int64
+	rate             RateEvidence
+	rateWindowAnchor time.Time
+	rateTrusted      bool
+	mixedRate        bool
+	rateCostCeiling  int
 }
 
 func repoScope(inv database.CurrentPRRepositoryInventory) (map[int64]database.CurrentPRRepository, int, bool) {
@@ -420,26 +421,45 @@ func (w *Worker) observeRate(body []byte, now time.Time) bool {
 		w.rateTrusted = false
 		return false
 	}
-	if w.rate.ResetAt.Equal(newRate.ResetAt) {
-		// A larger reported remaining value or incompatible limit cannot
-		// increase authority within the same provider reset window.
-		newRate.Remaining = min(newRate.Remaining, w.rate.Remaining)
-		if newRate.Limit != w.rate.Limit || w.mixedRate {
-			w.mixedRate = true
-			newRate.Limit = max(newRate.Limit, w.rate.Limit)
+	qualified := w.matchesRateWindow(newRate.ResetAt)
+	if !w.rate.ResetAt.After(now) && !qualified {
+		// Only a distinct reset after the prior qualified window has
+		// elapsed may establish new point authority.
+		w.rateWindowAnchor = newRate.ResetAt
+		w.mixedRate = false
+		w.rateCostCeiling = 0
+	} else {
+		w.mergeOverlappingRate(&newRate, qualified)
+		if !qualified || w.mixedRate {
 			w.rate = newRate
 			w.rateTrusted = false
 			return false
 		}
 	}
-	if !w.rate.ResetAt.Equal(newRate.ResetAt) {
-		w.mixedRate = false
-		w.rateCostCeiling = 0
-	}
 	w.rateCostCeiling = max(w.rateCostCeiling, newRate.Cost)
 	w.rate = newRate
 	w.rateTrusted = true
 	return newRate.reserveAvailable(now)
+}
+
+func (w *Worker) matchesRateWindow(reset time.Time) bool {
+	const resetSkew = time.Second
+	return !w.rateWindowAnchor.IsZero() && !reset.Before(w.rateWindowAnchor.Add(-resetSkew)) &&
+		!reset.After(w.rateWindowAnchor.Add(resetSkew))
+}
+
+// During an overlapping window, keep the first reset as a fixed anchor.
+// A small timestamp discrepancy cannot reset the low-water quota, mixed
+// limit latch or observed maximum cost. A larger discrepancy may tighten
+// those bounds, but cannot extend the qualified expiry or enable expansion.
+func (w *Worker) mergeOverlappingRate(next *RateEvidence, qualified bool) {
+	next.Remaining = min(next.Remaining, w.rate.Remaining)
+	w.mixedRate = w.mixedRate || next.Limit != w.rate.Limit
+	next.Limit = max(next.Limit, w.rate.Limit)
+	w.rateCostCeiling = max(w.rateCostCeiling, next.Cost)
+	if !qualified || next.ResetAt.Before(w.rate.ResetAt) {
+		next.ResetAt = w.rate.ResetAt
+	}
 }
 
 // Advance operates on one owner's single shared wire turn with caller-held

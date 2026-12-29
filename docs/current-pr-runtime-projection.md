@@ -22,7 +22,13 @@ read-only GraphQL POST to the trusted GitHub endpoint is admitted by the
 optional adapter, with generated query/variables and no redirect following.
 Actual GraphQL dispatches count against the same physical turn cap but do not
 debit or change REST core quota observations. GraphQL primary point evidence
-and same-window low-water reserve remain separate. Shared HTTP 403/429
+and same-window low-water reserve remain separate. While a qualified GraphQL
+reset is still in the future, keep the first reset as a fixed anchor and the
+latest qualified reset (at most one second from that anchor). Preserve the
+lowest remaining balance, largest limit and maximum observed cost across
+that overlap; a conflicting limit or larger reset discrepancy revokes
+expansion, and never enlarges the known reserve. Only a distinct
+new reset can restore authority, after the prior qualified reset has elapsed. Shared HTTP 403/429
 rate-limit evidence, explicit Retry-After or GraphQL HTTP 200 rate errors
 stop the shared turn. These GraphQL rate-limit and explicit-hint refusal
 paths use the same shared external clock and preserve at least the minimum
