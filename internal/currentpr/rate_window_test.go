@@ -59,6 +59,9 @@ func TestCurrentGraphQLFutureResetSkewCannotWidenDispatch(t *testing.T) {
 	inv := database.CurrentPRRepositoryInventory{Repositories: []database.CurrentPRRepository{{ID: int64(alpha.FullDatabaseID), Name: alpha.NameWithOwner}, {ID: int64(beta.FullDatabaseID), Name: beta.NameWithOwner}}}
 	aliases := 0
 	used, err := w.Advance(context.Background(), inv, func(_ context.Context, req BatchRequest, remaining int) (BatchPage, error) {
+		if remaining != 1 {
+			t.Fatal("unexpected physical dispatch allowance", remaining)
+		}
 		aliases = len(req.Aliases)
 		data := map[string]json.RawMessage{}
 		for i, a := range req.Aliases {
@@ -82,72 +85,81 @@ func TestCurrentGraphQLFutureResetSkewCannotWidenDispatch(t *testing.T) {
 	}
 }
 
-func TestCurrentGraphQLRateWindowTransitions(t *testing.T) {
+func rateWindowObservation(t *testing.T, w *Worker, at, reset time.Time, cost, limit, remaining int) bool {
+	t.Helper()
+	return w.observeRate(batchBody(t, map[string]json.RawMessage{}, RateEvidence{Cost: cost, Limit: limit, Remaining: remaining, ResetAt: reset}, nil), at)
+}
+
+func TestCurrentGraphQLRateWindowFixedAnchorAndLatestQualifiedReset(t *testing.T) {
 	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
 	anchor := now.Add(time.Hour)
-	observe := func(w *Worker, at, reset time.Time, cost, limit, remaining int) bool {
-		return w.observeRate(batchBody(t, map[string]json.RawMessage{}, RateEvidence{Cost: cost, Limit: limit, Remaining: remaining, ResetAt: reset}, nil), at)
+	var w Worker
+	if !rateWindowObservation(t, &w, now, anchor, 2, 5000, 1005) ||
+		!rateWindowObservation(t, &w, now, anchor.Add(time.Second), 1, 5000, 1004) {
+		t.Fatal("qualified overlap")
 	}
-	t.Run("fixed-anchor-and-latest-qualified-reset", func(t *testing.T) {
-		var w Worker
-		if !observe(&w, now, anchor, 2, 5000, 1005) ||
-			!observe(&w, now, anchor.Add(time.Second), 1, 5000, 1004) {
-			t.Fatal("qualified overlap")
-		}
-		if observe(&w, now, anchor.Add(2*time.Second), 1, 5000, 4999) ||
-			w.rateTrusted || w.rate.Remaining != 1004 || w.rateCostCeiling != 2 ||
-			!w.rate.ResetAt.Equal(anchor.Add(time.Second)) || w.aliasAllowance(now, 0) != 1 || w.aliasAllowance(now, 1) != 0 {
-			t.Fatal("contradictory reset created authority or rolling anchor", w.rate, w.rateTrusted)
-		}
-		if !observe(&w, now, anchor.Add(-time.Second), 1, 5000, 4998) ||
-			w.rate.Remaining != 1004 || w.rateCostCeiling != 2 || !w.rate.ResetAt.Equal(anchor.Add(time.Second)) {
-			t.Fatal("qualified earlier skew must not move effective expiry or enlarge reserve", w.rate)
-		}
-		if observe(&w, anchor, anchor.Add(time.Hour), 1, 5000, 4997) || w.rateTrusted || w.aliasAllowance(anchor, 0) != 1 {
-			t.Fatal("original reset reached, effective window still overlaps", w.rate)
-		}
-		if !observe(&w, anchor.Add(time.Second), anchor.Add(time.Hour), 1, 5000, 4996) ||
-			w.rate.Remaining != 4996 || w.rateCostCeiling != 1 || w.aliasAllowance(anchor.Add(time.Second), 0) != maxAliases {
-			t.Fatal("genuine rollover cannot recover", w.rate)
-		}
-	})
-	t.Run("same-anchor-after-earliest-reset", func(t *testing.T) {
-		var w Worker
-		if !observe(&w, now, anchor, 2, 5000, 1003) ||
-			!observe(&w, anchor, anchor.Add(time.Second), 1, 5000, 4999) ||
-			w.rate.Remaining != 1003 || w.rateCostCeiling != 2 || w.aliasAllowance(anchor, 0) != 1 {
-			t.Fatal("newly observed bounded skew at original expiry is not a distinct window", w.rate)
-		}
-	})
-	t.Run("mixed-limit-latch-and-reserve", func(t *testing.T) {
-		var w Worker
-		if !observe(&w, now, anchor, 2, 5000, 1203) ||
-			observe(&w, now, anchor.Add(time.Second), 1, 6000, 4999) ||
-			!w.mixedRate || w.rateTrusted || w.rate.Limit != 6000 || w.rate.Remaining != 1203 || w.rateCostCeiling != 2 {
-			t.Fatal("mixed overlap increased authority", w.rate)
-		}
-		if observe(&w, now, anchor, 1, 5000, 1200) || !w.mixedRate ||
-			w.rate.Limit != 6000 || w.rate.Remaining != 1200 || w.aliasAllowance(now, 0) != 0 {
-			t.Fatal("mixed latch or explicit reserve lost", w.rate)
-		}
-		if observe(&w, now, anchor.Add(5*time.Second), 1, 5000, 4999) ||
-			w.rate.Remaining != 1200 || w.aliasAllowance(now, 0) != 0 {
-			t.Fatal("unqualified later reset must not restore exhausted reserve", w.rate)
-		}
-		if !observe(&w, anchor.Add(time.Second), anchor.Add(time.Hour), 1, 5000, 4999) ||
-			w.mixedRate || w.rate.Limit != 5000 || w.aliasAllowance(anchor.Add(time.Second), 0) != maxAliases {
-			t.Fatal("genuine rollover should clear old mixed reserve", w.rate)
-		}
-	})
-	t.Run("unqualified-reset-still-tightens-reserve", func(t *testing.T) {
-		var w Worker
-		if !observe(&w, now, anchor, 1, 5000, 3000) ||
-			observe(&w, now, anchor.Add(time.Minute), 3, 6000, 1200) ||
-			!w.mixedRate || w.rateTrusted || w.rate.Remaining != 1200 || w.rate.Limit != 6000 ||
-			w.rateCostCeiling != 3 || !w.rate.ResetAt.Equal(anchor) || w.aliasAllowance(now, 0) != 0 {
-			t.Fatal("uncertain observation must tighten, never extend, authority", w.rate)
-		}
-	})
+	if rateWindowObservation(t, &w, now, anchor.Add(2*time.Second), 1, 5000, 4999) ||
+		w.rateTrusted || w.rate.Remaining != 1004 || w.rateCostCeiling != 2 ||
+		!w.rate.ResetAt.Equal(anchor.Add(time.Second)) || w.aliasAllowance(now, 0) != 1 || w.aliasAllowance(now, 1) != 0 {
+		t.Fatal("contradictory reset created authority or rolling anchor", w.rate, w.rateTrusted)
+	}
+	if !rateWindowObservation(t, &w, now, anchor.Add(-time.Second), 1, 5000, 4998) ||
+		w.rate.Remaining != 1004 || w.rateCostCeiling != 2 || !w.rate.ResetAt.Equal(anchor.Add(time.Second)) {
+		t.Fatal("qualified earlier skew must not move effective expiry or enlarge reserve", w.rate)
+	}
+	if rateWindowObservation(t, &w, anchor, anchor.Add(time.Hour), 1, 5000, 4997) || w.rateTrusted || w.aliasAllowance(anchor, 0) != 1 {
+		t.Fatal("original reset reached, effective window still overlaps", w.rate)
+	}
+	if !rateWindowObservation(t, &w, anchor.Add(time.Second), anchor.Add(time.Hour), 1, 5000, 4996) ||
+		w.rate.Remaining != 4996 || w.rateCostCeiling != 1 || w.aliasAllowance(anchor.Add(time.Second), 0) != maxAliases {
+		t.Fatal("genuine rollover cannot recover", w.rate)
+	}
+}
+
+func TestCurrentGraphQLRateWindowSameAnchorAfterEarliestReset(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	anchor := now.Add(time.Hour)
+	var w Worker
+	if !rateWindowObservation(t, &w, now, anchor, 2, 5000, 1003) ||
+		!rateWindowObservation(t, &w, anchor, anchor.Add(time.Second), 1, 5000, 4999) ||
+		w.rate.Remaining != 1003 || w.rateCostCeiling != 2 || w.aliasAllowance(anchor, 0) != 1 {
+		t.Fatal("newly observed bounded skew at original expiry is not a distinct window", w.rate)
+	}
+}
+
+func TestCurrentGraphQLRateWindowMixedLimitLatchAndReserve(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	anchor := now.Add(time.Hour)
+	var w Worker
+	if !rateWindowObservation(t, &w, now, anchor, 2, 5000, 1203) ||
+		rateWindowObservation(t, &w, now, anchor.Add(time.Second), 1, 6000, 4999) ||
+		!w.mixedRate || w.rateTrusted || w.rate.Limit != 6000 || w.rate.Remaining != 1203 || w.rateCostCeiling != 2 {
+		t.Fatal("mixed overlap increased authority", w.rate)
+	}
+	if rateWindowObservation(t, &w, now, anchor, 1, 5000, 1200) || !w.mixedRate ||
+		w.rate.Limit != 6000 || w.rate.Remaining != 1200 || w.aliasAllowance(now, 0) != 0 {
+		t.Fatal("mixed latch or explicit reserve lost", w.rate)
+	}
+	if rateWindowObservation(t, &w, now, anchor.Add(5*time.Second), 1, 5000, 4999) ||
+		w.rate.Remaining != 1200 || w.aliasAllowance(now, 0) != 0 {
+		t.Fatal("unqualified later reset must not restore exhausted reserve", w.rate)
+	}
+	if !rateWindowObservation(t, &w, anchor.Add(time.Second), anchor.Add(time.Hour), 1, 5000, 4999) ||
+		w.mixedRate || w.rate.Limit != 5000 || w.aliasAllowance(anchor.Add(time.Second), 0) != maxAliases {
+		t.Fatal("genuine rollover should clear old mixed reserve", w.rate)
+	}
+}
+
+func TestCurrentGraphQLRateWindowUnqualifiedResetStillTightensReserve(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	anchor := now.Add(time.Hour)
+	var w Worker
+	if !rateWindowObservation(t, &w, now, anchor, 1, 5000, 3000) ||
+		rateWindowObservation(t, &w, now, anchor.Add(time.Minute), 3, 6000, 1200) ||
+		!w.mixedRate || w.rateTrusted || w.rate.Remaining != 1200 || w.rate.Limit != 6000 ||
+		w.rateCostCeiling != 3 || !w.rate.ResetAt.Equal(anchor) || w.aliasAllowance(now, 0) != 0 {
+		t.Fatal("uncertain observation must tighten, never extend, authority", w.rate)
+	}
 }
 
 func TestCurrentGraphQLShiftedRateReserveAndSharedStop(t *testing.T) {
