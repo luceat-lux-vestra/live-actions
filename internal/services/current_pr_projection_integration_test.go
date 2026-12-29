@@ -278,7 +278,9 @@ func TestCurrentPRIntegratedExplicitRetryAfterStopsBothLanes(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			db, _ := testProjectionDB(t)
 			ctx := context.Background()
-			now := time.Now().UTC().Truncate(time.Second)
+			// Deliberately diverge the injected shared-clock receipt from wall
+			// time so every Retry-After gate must use one consistent anchor.
+			now := time.Now().UTC().Truncate(time.Second).Add(3 * time.Hour)
 			logical := now
 			event := externalCheckStateFixture().Observation.Event
 			event.Repository = models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}
@@ -866,6 +868,11 @@ func TestCurrentPRWallHistoryTurnWaitsForUsableRESTAndConsumesOverlaps(t *testin
 	reserve, run = p.allocateTurn(true, true, true)
 	require.False(t, run, "the restored usable history lane receives the whole turn")
 	require.Zero(t, reserve)
+	require.True(t, p.historyWallNext, "allocation alone does not settle the promise")
+	require.True(t, p.historyWideNext)
+	require.True(t, p.tinyHistoryNext)
+	wire := &externalSweepTransport{dispatched: 1}
+	p.settleHistoryWallTurn(context.Background(), wire, 0, false, false)
 	require.False(t, p.historyWallNext)
 	require.False(t, p.historyWideNext)
 	require.False(t, p.tinyHistoryNext)
@@ -892,4 +899,230 @@ func TestCurrentPRWallHistoryTurnClearsWhenNoRetainedIdentitiesRemain(t *testing
 	})
 	r.sweepExternalChecks(context.Background())
 	require.False(t, p.historyWallNext, "removed retained identities no longer need a reserved history turn")
+}
+
+// A wall-reserved turn can itself be interrupted before the first wire.
+// Its debt must survive the subsequent current-only opportunity without
+// allocating a second provider budget.
+func TestCurrentPRWallHistoryPromiseSurvivesInterruptedReservedTurn(t *testing.T) {
+	db, count := testProjectionDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	logical := now
+	event := externalCheckStateFixture().Observation.Event
+	event.Repository = models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}
+	event.CheckRun.ID = 1
+	event.CheckRun.Name = "history"
+	event.CheckRun.HeadSHA = fmt.Sprintf("%040x", 1)
+	started := now.Add(-2 * time.Hour)
+	event.CheckRun.StartedAt = &started
+	_, err := db.StoreCheckRunObservation(ctx, event, "historical", started)
+	require.NoError(t, err)
+	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	r.externalClock = func() time.Time { return logical }
+	r.externalDispatchWait = func(_ context.Context, d time.Duration) error { logical = logical.Add(d); return nil }
+	store := &wallBeforeHistoryList{externalCheckReconciliationStore: db}
+	require.NoError(t, r.EnableExternalCheckVerification(store))
+	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, r.EnableCurrentPRProjection(p))
+
+	firstCtx, cancelFirst := context.WithCancelCause(ctx)
+	defer cancelFirst(nil)
+	graph, rest := 0, 0
+	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost {
+			graph++
+			if graph == 1 {
+				cancelFirst(errExternalCheckSweepDeadline)
+				return nil, req.Context().Err()
+			}
+			return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(syntheticGraphQLResponse(t, req, nil, logical, 4900-graph))))}, nil
+		}
+		require.Equal(t, http.MethodGet, req.Method)
+		rest++
+		var response any
+		switch req.URL.Path {
+		case "/repos/owner/repo-1":
+			response = map[string]any{"id": event.Repository.ID, "full_name": event.Repository.FullName}
+		case "/repos/owner/repo-1/check-runs/1":
+			response = map[string]any{"id": 1, "head_sha": event.CheckRun.HeadSHA, "status": "completed", "conclusion": "success", "started_at": started, "completed_at": now, "app": event.CheckRun.App, "url": "https://api.github.com/repos/owner/repo-1/check-runs/1"}
+		default:
+			t.Fatal("unexpected history lookup", req.URL.Path)
+		}
+		b, err := json.Marshal(response)
+		require.NoError(t, err)
+		return &http.Response{StatusCode: 200, Header: coreHeaders(5000, int64(1010-rest), logical.Add(15*time.Minute)), Body: io.NopCloser(strings.NewReader(string(b)))}, nil
+	})
+	sweep := func(at time.Time, remaining int64, sweepCtx context.Context) {
+		logical = at
+		r.observeExternalCoreRate(coreHeaders(5000, remaining, logical.Add(15*time.Minute)), logical)
+		r.sweepExternalChecks(sweepCtx)
+	}
+	sweep(now, 1010, firstCtx)
+	require.Equal(t, 1, graph)
+	require.Zero(t, rest)
+
+	secondCtx, cancelSecond := context.WithCancelCause(ctx)
+	defer cancelSecond(nil)
+	store.cancel = cancelSecond
+	sweep(now.Add(15*time.Minute), 1010, secondCtx)
+	require.Equal(t, 1, graph, "reserved history gets this opportunity before current")
+	require.Zero(t, rest, "history listing wall prevented even its first wire")
+	require.Zero(t, count("external_check_verifications"))
+
+	sweep(now.Add(30*time.Minute), 1000, ctx)
+	require.Equal(t, 2, graph, "unavailable REST floor still permits bounded current")
+	require.Zero(t, rest)
+
+	sweep(now.Add(45*time.Minute), 1010, ctx)
+	require.Equal(t, 2, graph, "interrupted promise must survive until first restored usable history wire")
+	require.Equal(t, 2, rest)
+	require.Equal(t, 1, count("external_check_verifications"))
+	require.Equal(t, 1, count("check_run_observations"))
+
+	sweep(now.Add(60*time.Minute), 1010, ctx)
+	require.Greater(t, graph, 2, "actual historical progress settles the promise and current resumes")
+}
+
+type emptyHistoryCandidates struct {
+	externalCheckReconciliationStore
+	calls int
+}
+
+func (s *emptyHistoryCandidates) ListExternalCheckScheduledCandidates(context.Context, time.Time, time.Time, int64, int64, int, bool, database.ExternalCheckVerificationSchedule) ([]database.ExternalCheckVerificationCandidate, error) {
+	s.calls++
+	return nil, nil
+}
+
+func TestCurrentPRWallHistoryPromiseSettlesCompleteEmptyScan(t *testing.T) {
+	db, _ := testProjectionDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	logical := now
+	event := externalCheckStateFixture().Observation.Event
+	event.Repository = models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}
+	event.CheckRun.ID = 1
+	event.CheckRun.Name = "history"
+	event.CheckRun.HeadSHA = fmt.Sprintf("%040x", 1)
+	started := now.Add(-2 * time.Hour)
+	event.CheckRun.StartedAt = &started
+	_, err := db.StoreCheckRunObservation(ctx, event, "historical", started)
+	require.NoError(t, err)
+	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	r.externalClock = func() time.Time { return logical }
+	store := &emptyHistoryCandidates{externalCheckReconciliationStore: db}
+	require.NoError(t, r.EnableExternalCheckVerification(store))
+	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, r.EnableCurrentPRProjection(p))
+	p.historyWallNext = true
+	graph := 0
+	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+		require.Equal(t, http.MethodPost, req.Method, "complete empty history selection must not dispatch REST")
+		graph++
+		return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(syntheticGraphQLResponse(t, req, nil, logical, 4900-graph))))}, nil
+	})
+	r.observeExternalCoreRate(coreHeaders(5000, 1010, logical.Add(15*time.Minute)), logical)
+	r.sweepExternalChecks(ctx)
+	require.Zero(t, graph, "history gets its reserved opportunity")
+	require.Positive(t, store.calls)
+	require.Zero(t, r.external.upperID, "historical cursor completed without eligible candidates")
+	require.False(t, p.historyWallNext, "confirmed empty scan settles the promise without inventing a wire")
+
+	logical = now.Add(15 * time.Minute)
+	r.observeExternalCoreRate(coreHeaders(5000, 1010, logical.Add(15*time.Minute)), logical)
+	r.sweepExternalChecks(ctx)
+	require.Equal(t, 1, graph, "an empty retained-history population cannot starve current")
+}
+
+func TestCurrentPRWallHistoryInterruptedOpportunityAlternatesAndRetainsPromise(t *testing.T) {
+	p := CurrentPRProjection{historyWallNext: true, historyWideNext: true, tinyHistoryNext: true}
+	wire := &externalSweepTransport{}
+	reserve, run := p.allocateTurn(true, true, true)
+	require.Zero(t, reserve)
+	require.False(t, run)
+	p.settleHistoryWallTurn(context.Background(), wire, 0, false, false)
+	require.True(t, p.historyWallNext)
+	require.True(t, p.historyWideNext)
+	require.True(t, p.tinyHistoryNext)
+
+	reserve, run = p.allocateTurn(true, true, true)
+	require.Zero(t, reserve)
+	require.True(t, run, "blocked history must yield one current opportunity")
+	p.settleHistoryWallTurn(context.Background(), wire, 0, true, false)
+	require.True(t, p.historyWallNext)
+
+	reserve, run = p.allocateTurn(true, true, true)
+	require.Zero(t, reserve)
+	require.False(t, run, "promise survives alternating current work")
+	p.settleHistoryWallTurn(context.Background(), wire, 0, false, true)
+	require.False(t, p.historyWallNext, "completed empty scan settles without actual wire")
+	require.False(t, p.historyWideNext)
+	require.False(t, p.tinyHistoryNext)
+}
+
+func TestCurrentGraphQLHTTPBackoffRequiresQualifiedResetAndSharedClock(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second).Add(3 * time.Hour)
+	primaryReset := strconv.FormatInt(now.Add(45*time.Minute).Unix(), 10)
+	farReset := strconv.FormatInt(now.Add(3*time.Hour).Unix(), 10)
+	for _, tc := range []struct {
+		name                              string
+		status                            int
+		retry, resource, remaining, reset []string
+		prior, want                       time.Duration
+		bodyRate, ordinary                bool
+	}{
+		{name: "future shared clock retry-after", status: 503, retry: []string{"1200"}, want: 20 * time.Minute},
+		{name: "qualified 429 graphQL reset", status: 429, resource: []string{"graphql"}, remaining: []string{"0"}, reset: []string{primaryReset}, want: 45 * time.Minute},
+		{name: "qualified 403 graphQL reset", status: 403, resource: []string{"graphql"}, remaining: []string{"0"}, reset: []string{primaryReset}, want: 45 * time.Minute},
+		{name: "core reset cannot extend graphQL refusal", status: 429, resource: []string{"core"}, remaining: []string{"0"}, reset: []string{primaryReset}, want: 15 * time.Minute},
+		{name: "missing quota category", status: 429, remaining: []string{"0"}, reset: []string{primaryReset}, want: 15 * time.Minute},
+		{name: "duplicated category", status: 429, resource: []string{"graphql", "graphql"}, remaining: []string{"0"}, reset: []string{primaryReset}, want: 15 * time.Minute},
+		{name: "duplicated remaining", status: 429, resource: []string{"graphql"}, remaining: []string{"0", "0"}, reset: []string{primaryReset}, want: 15 * time.Minute},
+		{name: "duplicated reset", status: 429, resource: []string{"graphql"}, remaining: []string{"0"}, reset: []string{primaryReset, primaryReset}, want: 15 * time.Minute},
+		{name: "far-future reset", status: 429, resource: []string{"graphql"}, remaining: []string{"0"}, reset: []string{farReset}, want: 15 * time.Minute},
+		{name: "nonzero remaining cannot extend", status: 429, resource: []string{"graphql"}, remaining: []string{"7"}, reset: []string{primaryReset}, want: 15 * time.Minute},
+		{name: "retry-after longer than qualified reset", status: 503, retry: []string{"3600"}, resource: []string{"graphql"}, remaining: []string{"0"}, reset: []string{primaryReset}, want: time.Hour},
+		{name: "existing stronger window never shortened", status: 429, retry: []string{"1200"}, resource: []string{"graphql"}, remaining: []string{"0"}, reset: []string{primaryReset}, prior: 75 * time.Minute, want: 75 * time.Minute},
+		{name: "ambiguous retry hints", status: 503, retry: []string{"3600", "1200"}, want: 15 * time.Minute},
+		{name: "nonempty duplicate retry hint still stops", status: 503, retry: []string{"", "1200"}, want: 15 * time.Minute},
+		{name: "typed HTTP200 rate reset retained", status: 200, resource: []string{"graphql"}, remaining: []string{"0"}, reset: []string{primaryReset}, bodyRate: true, want: 45 * time.Minute},
+		{name: "typed HTTP200 wrong category minimum", status: 200, resource: []string{"core"}, remaining: []string{"0"}, reset: []string{primaryReset}, bodyRate: true, want: 15 * time.Minute},
+		{name: "ordinary SSO denial not rate limited", status: 403, ordinary: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &RunReconciler{interval: 15 * time.Minute, externalClock: func() time.Time { return now }}
+			if tc.prior != 0 {
+				r.retryAt = now.Add(tc.prior)
+			}
+			h := http.Header{
+				http.CanonicalHeaderKey("Retry-After"):           tc.retry,
+				http.CanonicalHeaderKey("X-RateLimit-Resource"):  tc.resource,
+				http.CanonicalHeaderKey("X-RateLimit-Remaining"): tc.remaining,
+				http.CanonicalHeaderKey("X-RateLimit-Reset"):     tc.reset,
+			}
+			body := "{\"message\":\"fixture denial\"}"
+			if tc.bodyRate {
+				body = "{\"data\":null,\"errors\":[{\"type\":\"RATE_LIMITED\"}]}"
+			}
+			page, err := r.readCurrentGraphQLResponse(&http.Response{StatusCode: tc.status, Header: h, Body: io.NopCloser(strings.NewReader(body))}, currentpr.BatchPage{ActualDispatches: 1})
+			require.Equal(t, 1, page.ActualDispatches)
+			if tc.ordinary {
+				require.Error(t, err)
+				require.NotErrorIs(t, err, currentpr.ErrSharedBackoff)
+				require.True(t, r.retryAt.IsZero())
+				return
+			}
+			if tc.bodyRate {
+				require.NoError(t, err)
+				require.True(t, currentpr.BodyHasSharedBackoff(page.Body))
+			} else {
+				require.ErrorIs(t, err, currentpr.ErrSharedBackoff)
+			}
+			require.Equal(t, tc.want, r.retryAt.Sub(now))
+		})
+	}
 }

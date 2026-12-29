@@ -81,13 +81,13 @@ func (r *RunReconciler) readCurrentGraphQLResponse(resp *http.Response, page cur
 	defer resp.Body.Close()
 	// Explicit provider retry guidance is shared across current and
 	// historical lookups, even on non-rate-specific HTTP responses.
-	if resp.Header.Get("Retry-After") != "" {
-		r.applyReconciliationRateBackoff(resp)
+	if hasCurrentGraphQLRetryAfter(resp.Header) {
+		r.applyCurrentGraphQLBackoff(resp.Header)
 		return page, currentpr.ErrSharedBackoff
 	}
 	if resp.StatusCode != http.StatusOK {
 		if isReconciliationRateLimited(resp) {
-			r.applyReconciliationRateBackoff(resp)
+			r.applyCurrentGraphQLBackoff(resp.Header)
 			return page, currentpr.ErrSharedBackoff
 		}
 		return page, fmt.Errorf("current PR lookup HTTP %d", resp.StatusCode)
@@ -100,8 +100,7 @@ func (r *RunReconciler) readCurrentGraphQLResponse(resp *http.Response, page cur
 	// header is unavailable or contradictory; only qualified GraphQL
 	// headers may extend that shared window to an explicit primary reset.
 	if currentpr.BodyHasSharedBackoff(body) {
-		r.applyCurrentGraphQLBodyBackoff()
-		r.extendCurrentGraphQLReset(resp.Header)
+		r.applyCurrentGraphQLBackoff(resp.Header)
 		page.Body = body
 		return page, nil
 	}
@@ -112,27 +111,57 @@ func (r *RunReconciler) readCurrentGraphQLResponse(resp *http.Response, page cur
 	return page, nil
 }
 
-// The fixed GraphQL route has independent primary points. Respect a
-// qualified exhausted GraphQL reset header without using REST core evidence
-// or shortening the shared refusal window.
-func (r *RunReconciler) extendCurrentGraphQLReset(h http.Header) {
+// An ambiguous Retry-After still signals a shared stop, but only one
+// well-formed positive seconds value may extend the default window.
+func hasCurrentGraphQLRetryAfter(h http.Header) bool {
+	for _, value := range h.Values("Retry-After") {
+		if value != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func currentGraphQLRetryAfterUntil(h http.Header, now time.Time) time.Time {
+	if len(h.Values("Retry-After")) != 1 {
+		return time.Time{}
+	}
+	seconds, err := strconv.ParseInt(h.Get("Retry-After"), 10, 32)
+	if err != nil || seconds <= 0 {
+		return time.Time{}
+	}
+	return now.Add(time.Duration(seconds) * time.Second)
+}
+
+// A qualified exhausted GraphQL reset header may extend the shared stop.
+// Never derive the current lane's primary reset from REST core,
+// ambiguous headers, or an otherwise unusable reset timestamp.
+func qualifiedCurrentGraphQLReset(h http.Header, now time.Time) time.Time {
 	if len(h.Values("X-RateLimit-Resource")) != 1 || h.Get("X-RateLimit-Resource") != "graphql" ||
 		len(h.Values("X-RateLimit-Remaining")) != 1 || h.Get("X-RateLimit-Remaining") != "0" ||
 		len(h.Values("X-RateLimit-Reset")) != 1 {
-		return
+		return time.Time{}
 	}
 	reset, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64)
 	until := time.Unix(reset, 0)
-	now := r.externalTime()
-	if err == nil && until.After(now) && !until.After(now.Add(2*time.Hour)) && until.After(r.retryAt) {
-		r.retryAt = until
+	if err != nil || !until.After(now) || until.After(now.Add(2*time.Hour)) {
+		return time.Time{}
 	}
+	return until
 }
 
-func (r *RunReconciler) applyCurrentGraphQLBodyBackoff() {
-	// HTTP 200 GraphQL shared rate errors may lack Retry-After. Use the
-	// existing minimum backoff cadence and never shorten a stronger one.
-	until := r.externalTime().Add(max(r.interval, time.Minute))
+// All GraphQL refusals use the same shared external clock as dispatch
+// eligibility. Valid Retry-After or qualified GraphQL reset evidence can
+// extend the minimum stop, but no response shortens an established window.
+func (r *RunReconciler) applyCurrentGraphQLBackoff(h http.Header) {
+	now := r.externalTime()
+	until := now.Add(max(r.interval, time.Minute))
+	if retryAfter := currentGraphQLRetryAfterUntil(h, now); retryAfter.After(until) {
+		until = retryAfter
+	}
+	if reset := qualifiedCurrentGraphQLReset(h, now); reset.After(until) {
+		until = reset
+	}
 	if until.After(r.retryAt) {
 		r.retryAt = until
 	}

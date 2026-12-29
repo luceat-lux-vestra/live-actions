@@ -24,9 +24,12 @@ Actual GraphQL dispatches count against the same physical turn cap but do not
 debit or change REST core quota observations. GraphQL primary point evidence
 and same-window low-water reserve remain separate. Shared HTTP 403/429
 rate-limit evidence, explicit Retry-After or GraphQL HTTP 200 rate errors
-stop the shared turn. A typed HTTP 200 global refusal preserves at least
-the shared minimum stop, even if its category header is unusable; only
-a qualified exhausted GraphQL reset can extend that window. Unusable
+stop the shared turn. These GraphQL rate-limit and explicit-hint refusal
+paths use the same shared external clock and preserve at least the minimum
+stop, even if category headers are unusable. A single valid Retry-After
+seconds value or a qualified exhausted GraphQL reset may extend but never
+shorten that window; contradictory or unrelated reset headers cannot.
+Unusable
 response evidence revokes expansion; an omitted or null requested
 rateLimit object invalidates batch alias qualification as well. Missing or
 null required quota fields inside an otherwise present object do not replace
@@ -42,7 +45,11 @@ support it), and preserve full-width opportunities for deferred exact legacy
 work; very small usable REST allowances alternate whole current/history turns.
 If current work exhausts the shared wall before usable history can dispatch,
 the next usable sweep offers history one entire turn, even without a prior
-deferral. This does not override shared backoff or the REST quota floor.
+deferral. The promise settles on an actual historical wire or a completed
+scan with no remaining eligible work. A reserved turn that cannot dispatch
+and cannot complete its scan retains the promise but yields one current
+opportunity before retrying, so neither lane is indefinitely excluded.
+This does not override shared backoff or the REST quota floor.
 When the REST allowance falls below two, the independent GraphQL lane can
 use at most ten physical dispatches under the same pacing/wall/backoff cap,
 with no legacy dispatch or REST debit. Deferred history remains available

@@ -177,7 +177,7 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 		}
 		// No retained identities remain to receive a previously promised
 		// wall-protection turn. A quota-only refusal retains that promise.
-		e.current.historyWallNext = false
+		e.current.historyWallNext, e.current.historyWallYieldCurrent = false, false
 	}
 	if e.upperID == 0 {
 		e.upperID = upper
@@ -244,13 +244,17 @@ const (
 
 func (r *RunReconciler) runExternalSweepLanes(ctx context.Context, e *externalCheckReconciler, state externalSweepScope) {
 	if e.current != nil {
+		hadWallPromise := e.current.historyWallNext
 		outcome, ranCurrent := r.runCurrentProjectionTurn(ctx, e, state)
-		if ranCurrent && state.upper > 0 && !state.currentOnly && state.fullBudget >= 6 {
-			// Record the actual wire count before history, including when
-			// the current turn has already expired. A wall expiry during
-			// the first reserved history wait must count as starvation too.
+		if state.upper > 0 && !state.currentOnly && (hadWallPromise || (ranCurrent && state.fullBudget >= 6)) {
+			// Measure actual historical wires, including when current has
+			// already expired or the reserved turn itself is interrupted.
 			beforeHistory := externalWireDispatches(state.shared)
-			defer e.current.reserveHistoryAfterWall(ctx, state.shared, beforeHistory)
+			defer func() {
+				scanComplete := e.upperID == 0 && e.priorityDeferred == nil && e.historyDeferred == nil &&
+					ctx.Err() == nil && !r.externalTime().Before(r.retryAt)
+				e.current.settleHistoryWallTurn(ctx, state.shared, beforeHistory, ranCurrent, scanComplete)
+			}()
 		}
 		switch outcome {
 		case historyStopped:
@@ -311,7 +315,7 @@ func (r *RunReconciler) runCurrentProjectionTurn(ctx context.Context, e *externa
 
 func (r *RunReconciler) stopAfterCurrentTurn(ctx context.Context, err error, historyEmpty, tiny bool, used int) bool {
 	if errors.Is(err, currentpr.ErrSharedBackoff) {
-		r.applyCurrentGraphQLBodyBackoff()
+		r.applyCurrentGraphQLBackoff(nil)
 		return true
 	}
 	if errors.Is(err, currentpr.ErrInvalidDispatchAccounting) || ctx.Err() != nil || r.externalTime().Before(r.retryAt) {

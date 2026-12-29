@@ -35,17 +35,25 @@ type CurrentPRProjection struct {
 	// If tiny, deferred-wide, or wall-stopped historical work needs the
 	// entire next usable turn, alternate rather than starving it.
 	historyWideNext, tinyHistoryNext, historyWallNext bool
+	historyWallYieldCurrent                           bool
 }
 
 // Allocate the current lane without displacing a deferred full history
 // opportunity or splitting a tiny allowance.
 func (p *CurrentPRProjection) allocateTurn(hasHistory, deferred, tiny bool) (int, bool) {
-	if hasHistory && p.historyWallNext {
-		// The shared wall expired before history could use its reserved
-		// dispatches. One whole usable history turn satisfies overlapping
-		// whole-turn reservations without repeatedly excluding current work.
-		p.historyWallNext, p.historyWideNext, p.tinyHistoryNext = false, false, false
-		return 0, false
+	if p.historyWallNext {
+		if hasHistory && !p.historyWallYieldCurrent {
+			// Do not spend the promise before an actual history wire or a
+			// completed scan with no remaining eligible candidate.
+			return 0, false
+		}
+		// An unsuccessful reserved turn yields one current opportunity
+		// before retrying history, including a current-only REST floor.
+		p.historyWallYieldCurrent = false
+		if hasHistory && !tiny {
+			return 4, true
+		}
+		return 0, true
 	}
 	if hasHistory && deferred && p.historyWideNext {
 		p.historyWideNext = false
@@ -66,10 +74,22 @@ func (p *CurrentPRProjection) allocateTurn(hasHistory, deferred, tiny bool) (int
 }
 
 // Physical capacity is only useful if history can delegate a wire request
-// before the shared wall expires. Record one future whole opportunity when
-// current ran but history had no actual dispatch, not on caller cancellation.
-func (p *CurrentPRProjection) reserveHistoryAfterWall(ctx context.Context, transport http.RoundTripper, beforeHistory int) {
-	if beforeHistory >= 0 && externalWireDispatches(transport) == beforeHistory &&
+// before the shared wall expires. A promised history turn settles on actual
+// history dispatch or a completed scan with no remaining eligible work. An
+// unsuccessful whole turn yields one current opportunity before retrying.
+func (p *CurrentPRProjection) settleHistoryWallTurn(ctx context.Context, transport http.RoundTripper, beforeHistory int, ranCurrent, scanComplete bool) {
+	afterHistory := externalWireDispatches(transport)
+	measured := beforeHistory >= 0 && afterHistory >= beforeHistory
+	if p.historyWallNext {
+		if measured && (afterHistory > beforeHistory || scanComplete) {
+			p.historyWallNext, p.historyWideNext, p.tinyHistoryNext = false, false, false
+			p.historyWallYieldCurrent = false
+		} else if !ranCurrent {
+			p.historyWallYieldCurrent = true
+		}
+		return
+	}
+	if measured && afterHistory == beforeHistory &&
 		errors.Is(context.Cause(ctx), errExternalCheckSweepDeadline) {
 		p.historyWallNext = true
 	}
