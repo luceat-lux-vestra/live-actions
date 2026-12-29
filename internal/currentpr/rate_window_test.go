@@ -133,6 +133,7 @@ func TestCurrentGraphQLRateWindowFixedAnchorAndLatestQualifiedReset(t *testing.T
 	runRateWindowSteps(t, []rateWindowStep{
 		{"prior", now, RateEvidence{Cost: 2, Limit: 5000, Remaining: 1005, ResetAt: anchor}, true, rateWindowSnapshot{1005, 5000, 2, anchor, true, false, 2, 2}},
 		{"qualified later overlap", now, RateEvidence{Cost: 1, Limit: 5000, Remaining: 1004, ResetAt: later}, true, rateWindowSnapshot{1004, 5000, 2, later, true, false, 2, 2}},
+		{"qualified earlier overlap cannot increase low water", now, RateEvidence{Cost: 1, Limit: 5000, Remaining: 4999, ResetAt: anchor.Add(-time.Second)}, true, rateWindowSnapshot{1004, 5000, 2, later, true, false, 2, 2}},
 		{"contradictory drift cannot extend or unlock", now, RateEvidence{Cost: 1, Limit: 5000, Remaining: 4999, ResetAt: anchor.Add(2 * time.Second)}, false, rateWindowSnapshot{1004, 5000, 2, later, false, false, 1, 0}},
 		{"matching earlier observation retains dispute", now, RateEvidence{Cost: 1, Limit: 5000, Remaining: 4998, ResetAt: anchor.Add(-time.Second)}, false, rateWindowSnapshot{1004, 5000, 2, later, false, false, 1, 0}},
 		{"earliest reset reached but effective window overlaps", anchor, RateEvidence{Cost: 1, Limit: 5000, Remaining: 4997, ResetAt: next}, false, rateWindowSnapshot{1004, 5000, 2, later, false, false, 1, 0}},
