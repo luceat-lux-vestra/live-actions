@@ -60,7 +60,7 @@ type refreshStates struct {
 }
 
 func refreshRows(r Repo, head string, states refreshStates) []any {
-	rows := []any{}
+	var rows []any
 	if states.check != "" {
 		rows = append(rows, check("CR_refresh", states.check, r, head, "external", 8))
 	}
@@ -207,17 +207,21 @@ func TestCurrentGraphQLProactiveHeadContradictionsInvalidateOnlyAffectedLanes(t 
 			f := newProactiveRefreshFixture(t, tc.prior)
 			f.onePage(t, repoPage(t, alpha, 2, false, "", pr(1, alpha, sha), pr(2, alpha, otherSHA)), false)
 			f.assertCoverage(t, true, true)
-			rows := refreshRows(alpha, sha, tc.next)
+			// Select the observed first-page population by its semantics,
+			// rather than depending on positional row construction.
+			observed := tc.next
 			partial := tc.partial == "check" || tc.partial == "status"
 			cursor := ""
 			if partial {
 				cursor = "remaining"
-				if tc.partial == "check" {
-					rows = rows[:1]
-				} else {
-					rows = rows[1:]
-				}
 			}
+			switch tc.partial {
+			case "check":
+				observed.status = ""
+			case "status":
+				observed.check = ""
+			}
+			rows := refreshRows(alpha, sha, observed)
 			repo := alpha
 			if tc.partial == "invalid" {
 				repo = beta

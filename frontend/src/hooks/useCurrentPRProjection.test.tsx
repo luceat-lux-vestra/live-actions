@@ -68,7 +68,10 @@ describe('useCurrentPRProjection effect-time expiry', () => {
     if (!bothExpired) {
       // Remaining observer still expires the younger sample.
       vi.setSystemTime(initialWall + 3100)
-      await act(async () => { vi.advanceTimersByTime(1000) })
+      await act(async () => {
+        vi.advanceTimersByTime(1000)
+        await Promise.resolve()
+      })
       expect(within(statuses).getByText(expired)).toBeInTheDocument()
       expect(within(statuses).queryByRole('table')).not.toBeInTheDocument()
     }
