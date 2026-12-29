@@ -27,8 +27,12 @@ rate-limit evidence, explicit Retry-After or GraphQL HTTP 200 rate errors
 stop the shared turn. A typed HTTP 200 global refusal preserves at least
 the shared minimum stop, even if its category header is unusable; only
 a qualified exhausted GraphQL reset can extend that window. Unusable
-response evidence revokes expansion; an omitted or null requested rate-limit
-field invalidates batch alias qualification as well. Impossible physical
+response evidence revokes expansion; an omitted or null requested
+rateLimit object invalidates batch alias qualification as well. Missing or
+null required quota fields inside an otherwise present object do not replace
+known quota or establish exhaustion. Independently qualified aliases may
+still be published, but only a later bounded cold query can recover expansion;
+explicit low-water evidence continues to stop dispatches. Impossible physical
 accounting invalidates the whole turn. An unknown or exhausted GraphQL quota
 never leads to a new token or unconstrained extra worker.
 
@@ -36,6 +40,9 @@ Current open-HEAD work precedes ordinary retained-history work. Keep a
 bounded four-request history reservation (when the total can reasonably
 support it), and preserve full-width opportunities for deferred exact legacy
 work; very small usable REST allowances alternate whole current/history turns.
+If current work exhausts the shared wall before usable history can dispatch,
+the next usable sweep offers history one entire turn, even without a prior
+deferral. This does not override shared backoff or the REST quota floor.
 When the REST allowance falls below two, the independent GraphQL lane can
 use at most ten physical dispatches under the same pacing/wall/backoff cap,
 with no legacy dispatch or REST debit. Deferred history remains available

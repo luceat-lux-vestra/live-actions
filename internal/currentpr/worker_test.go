@@ -526,3 +526,89 @@ func TestCurrentCheckPreviewRejectsMalformedName(t *testing.T) {
 	require.Error(t, h.add(headPage(t, alpha, sha, 1, 0, false, "", row), "", nil))
 	require.False(t, h.complete(false), "malformed name type must not qualify")
 }
+
+func TestCurrentGraphQLMissingRemainingDoesNotInventExhaustion(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	inv := database.CurrentPRRepositoryInventory{Repositories: []database.CurrentPRRepository{
+		{ID: int64(alpha.FullDatabaseID), Name: alpha.NameWithOwner},
+		{ID: int64(beta.FullDatabaseID), Name: beta.NameWithOwner},
+	}}
+	for _, name := range []string{"absent", "null", "explicit zero"} {
+		t.Run(name, func(t *testing.T) {
+			var w Worker
+			calls := 0
+			clock := func() time.Time { return now }
+			read := func(_ context.Context, req BatchRequest, _ int) (BatchPage, error) {
+				calls++
+				require.Len(t, req.Aliases, 1, "cold or last unqualified rate evidence cannot expand aliases")
+				repo := alpha
+				if calls > 1 {
+					repo = beta
+				}
+				require.Equal(t, strings.Split(repo.NameWithOwner, "/")[1], req.Variables["name0"])
+				data := map[string]json.RawMessage{req.Aliases[0]: repoPage(t, repo, 0, false, "")}
+				rate := map[string]any{"cost": 1, "limit": 5000, "remaining": 4900, "resetAt": now.Add(time.Hour)}
+				if calls == 1 {
+					switch name {
+					case "absent":
+						delete(rate, "remaining")
+					case "null":
+						rate["remaining"] = nil
+					case "explicit zero":
+						rate["remaining"] = 0
+					}
+				}
+				data["rateLimit"] = raw(t, rate)
+				return BatchPage{Body: raw(t, map[string]any{"data": data}), ActualDispatches: 1}, nil
+			}
+			used, err := w.Advance(context.Background(), inv, read, clock, time.Hour, 10, 2, nil)
+			require.NoError(t, err)
+			require.Equal(t, 1, used)
+			require.Equal(t, 1, calls)
+			require.False(t, w.Summary(inv, now, time.Hour, true).Checks.Complete)
+
+			used, err = w.Advance(context.Background(), inv, read, clock, time.Hour, 10, 2, nil)
+			require.NoError(t, err)
+			if name == "explicit zero" {
+				require.Zero(t, used, "actual exhausted quota cannot dispatch")
+				require.Equal(t, 1, calls)
+				return
+			}
+			require.Equal(t, 1, used, "missing remaining permits the next bounded cold query")
+			require.Equal(t, 2, calls)
+			require.True(t, w.Summary(inv, now, time.Hour, true).Checks.Complete)
+		})
+	}
+}
+
+func TestCurrentGraphQLIncompleteRatePreservesPriorQuota(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	reset := now.Add(time.Hour)
+	for _, remaining := range []int{0, 4900} {
+		for _, field := range []string{"cost", "limit", "remaining", "resetAt"} {
+			for _, missing := range []bool{true, false} {
+				t.Run(fmt.Sprintf("remaining_%d_%s_missing_%t", remaining, field, missing), func(t *testing.T) {
+					var w Worker
+					old := RateEvidence{Cost: 2, Limit: 5000, Remaining: remaining, ResetAt: reset}
+					_ = w.observeRate(batchBody(t, map[string]json.RawMessage{}, old, nil), now)
+					rate := map[string]any{"cost": 1, "limit": 5000, "remaining": 4999, "resetAt": reset}
+					if missing {
+						delete(rate, field)
+					} else {
+						rate[field] = nil
+					}
+					require.False(t, w.observeRate(raw(t, map[string]any{"data": map[string]any{"rateLimit": rate}}), now))
+					require.Equal(t, old, w.rate, "unusable evidence must not replace known quota")
+					require.False(t, w.rateTrusted)
+					require.Equal(t, 2, w.rateCostCeiling)
+					want := 1
+					if remaining == 0 {
+						want = 0
+					}
+					require.Equal(t, want, w.aliasAllowance(now, 0))
+					require.Zero(t, w.aliasAllowance(now, 1))
+				})
+			}
+		}
+	}
+}

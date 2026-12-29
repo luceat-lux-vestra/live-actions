@@ -566,6 +566,28 @@ type RateEvidence struct {
 	ResetAt                time.Time
 }
 
+// Required rate fields must be present and typed. In particular, an
+// absent/null remaining value is not an explicit zero-point response.
+func readRateEvidence(body []byte, now time.Time) (RateEvidence, bool) {
+	var e struct {
+		Data struct {
+			RateLimit *struct {
+				Cost, Limit, Remaining *int
+				ResetAt                *time.Time
+			}
+		}
+	}
+	if json.Unmarshal(body, &e) != nil || e.Data.RateLimit == nil {
+		return RateEvidence{}, false
+	}
+	wire := e.Data.RateLimit
+	if wire.Cost == nil || wire.Limit == nil || wire.Remaining == nil || wire.ResetAt == nil {
+		return RateEvidence{}, false
+	}
+	rate := RateEvidence{Cost: *wire.Cost, Limit: *wire.Limit, Remaining: *wire.Remaining, ResetAt: *wire.ResetAt}
+	return rate, rate.valid(now)
+}
+
 func (r RateEvidence) valid(now time.Time) bool {
 	return r.Cost > 0 && r.Limit > 0 && r.Cost <= r.Limit && r.Remaining >= 0 && r.Remaining <= r.Limit && r.ResetAt.After(now)
 }

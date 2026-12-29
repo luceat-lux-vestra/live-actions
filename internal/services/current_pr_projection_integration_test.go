@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -722,4 +723,173 @@ func TestCurrentPRIntegratedProactiveScopeContradictionPublishesUnknownBeforeNew
 	require.Zero(t, count("check_run_observations"))
 	require.Zero(t, count("external_check_verifications"))
 	require.Zero(t, count("workflow_runs"))
+}
+
+type wallBeforeHistoryList struct {
+	externalCheckReconciliationStore
+	cancel context.CancelCauseFunc
+}
+
+func (s *wallBeforeHistoryList) ListExternalCheckScheduledCandidates(ctx context.Context, now, before time.Time, afterID, upperID int64, limit int, public bool, policy database.ExternalCheckVerificationSchedule) ([]database.ExternalCheckVerificationCandidate, error) {
+	if s.cancel != nil {
+		cancel := s.cancel
+		s.cancel = nil
+		cancel(errExternalCheckSweepDeadline)
+		return nil, ctx.Err()
+	}
+	return s.externalCheckReconciliationStore.ListExternalCheckScheduledCandidates(ctx, now, before, afterID, upperID, limit, public, policy)
+}
+
+// Inject the same cause as the real sweep deadline at an actual delegated
+// GraphQL request, history list or history pacing rather than sleeping for
+// 55 seconds. The next usable sweep must offer historical REST a whole turn,
+// then return to current work.
+func TestCurrentPRIntegratedWallStopReservesWholeHistoryNext(t *testing.T) {
+	for _, tc := range []struct {
+		name, phase  string
+		cause        error
+		historyFirst bool
+	}{
+		{"sweep wall", "current", errExternalCheckSweepDeadline, true},
+		{"history pacing wall", "pacing", errExternalCheckSweepDeadline, true},
+		{"history listing wall", "listing", errExternalCheckSweepDeadline, true},
+		{"caller cancellation", "current", context.Canceled, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, count := testProjectionDB(t)
+			ctx := context.Background()
+			now := time.Now().UTC().Truncate(time.Second)
+			logical := now
+			event := externalCheckStateFixture().Observation.Event
+			event.Repository = models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}
+			event.CheckRun.ID = 1
+			event.CheckRun.Name = "history"
+			event.CheckRun.HeadSHA = fmt.Sprintf("%040x", 1)
+			started := now.Add(-2 * time.Hour)
+			event.CheckRun.StartedAt = &started
+			_, err := db.StoreCheckRunObservation(ctx, event, "historical", started)
+			require.NoError(t, err)
+			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+			require.NoError(t, err)
+			r.externalClock = func() time.Time { return logical }
+
+			interrupted, cancel := context.WithCancelCause(ctx)
+			defer cancel(nil)
+			var historyStore externalCheckReconciliationStore = db
+			if tc.phase == "listing" {
+				historyStore = &wallBeforeHistoryList{externalCheckReconciliationStore: db, cancel: cancel}
+			}
+			require.NoError(t, r.EnableExternalCheckVerification(historyStore))
+			p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
+			require.NoError(t, err)
+			require.NoError(t, r.EnableCurrentPRProjection(p))
+			// Exactly ten usable physical/REST dispatches, four of which
+			// ordinary current work reserves for history.
+			r.observeExternalCoreRate(coreHeaders(5000, 1010, logical.Add(15*time.Minute)), logical)
+			require.Equal(t, 10, r.externalDispatchAllowance(logical))
+			graph, rest := 0, 0
+			r.externalDispatchWait = func(waitCtx context.Context, d time.Duration) error {
+				logical = logical.Add(d)
+				if tc.phase == "pacing" && graph == 1 && rest == 0 && interrupted.Err() == nil {
+					cancel(tc.cause)
+					require.ErrorIs(t, context.Cause(waitCtx), tc.cause)
+					return waitCtx.Err()
+				}
+				return nil
+			}
+			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodPost {
+					graph++
+					if graph == 1 && tc.phase == "current" {
+						cancel(tc.cause)
+						require.True(t, errors.Is(context.Cause(req.Context()), tc.cause))
+						return nil, req.Context().Err()
+					}
+					heads := map[int][]int{1: {10000}}
+					if tc.phase != "current" && graph == 1 {
+						// A complete empty inventory consumes exactly one
+						// GraphQL request, then history reaches pacing.
+						heads = nil
+					}
+					return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(syntheticGraphQLResponse(t, req, heads, logical, 4900-graph))))}, nil
+				}
+				require.Equal(t, http.MethodGet, req.Method)
+				rest++
+				var response any
+				switch req.URL.Path {
+				case "/repos/owner/repo-1":
+					response = map[string]any{"id": event.Repository.ID, "full_name": event.Repository.FullName}
+				case "/repos/owner/repo-1/check-runs/1":
+					response = map[string]any{"id": 1, "head_sha": event.CheckRun.HeadSHA, "status": "completed", "conclusion": "success", "started_at": started, "completed_at": now, "app": event.CheckRun.App, "url": "https://api.github.com/repos/owner/repo-1/check-runs/1"}
+				default:
+					t.Fatal("unexpected history lookup", req.URL.Path)
+				}
+				b, err := json.Marshal(response)
+				require.NoError(t, err)
+				return &http.Response{StatusCode: 200, Header: coreHeaders(5000, int64(1010-rest), logical.Add(15*time.Minute)), Body: io.NopCloser(strings.NewReader(string(b)))}, nil
+			})
+			r.sweepExternalChecks(interrupted)
+			require.Equal(t, 1, graph)
+			require.Zero(t, rest)
+			require.Equal(t, int64(1010), r.externalCoreRate.remaining)
+			require.Zero(t, count("external_check_verifications"))
+			overview, err := p.Summary(ctx, 0, 0, true)
+			require.NoError(t, err)
+			require.Equal(t, tc.phase != "current", overview.Checks.Complete)
+
+			logical = now.Add(15 * time.Minute)
+			r.observeExternalCoreRate(coreHeaders(5000, 1010, logical.Add(15*time.Minute)), logical)
+			r.sweepExternalChecks(ctx)
+			if tc.historyFirst {
+				require.Equal(t, 1, graph, "the next usable sweep is a whole historical opportunity")
+				require.Equal(t, 2, rest)
+				require.Equal(t, 1, count("external_check_verifications"))
+				logical = now.Add(30 * time.Minute)
+				r.observeExternalCoreRate(coreHeaders(5000, 1010, logical.Add(15*time.Minute)), logical)
+				r.sweepExternalChecks(ctx)
+				require.Greater(t, graph, 1, "one history opportunity must not starve current work")
+			} else {
+				require.Greater(t, graph, 1, "ordinary cancellation does not reserve a wall-protection history turn")
+			}
+			require.Equal(t, 1, count("check_run_observations"))
+		})
+	}
+}
+
+func TestCurrentPRWallHistoryTurnWaitsForUsableRESTAndConsumesOverlaps(t *testing.T) {
+	p := CurrentPRProjection{historyWallNext: true, historyWideNext: true, tinyHistoryNext: true}
+	reserve, run := p.allocateTurn(false, true, false)
+	require.True(t, run, "REST-only quota restriction does not block current")
+	require.Zero(t, reserve)
+	require.True(t, p.historyWallNext, "history opportunity survives unavailable REST allowance")
+
+	reserve, run = p.allocateTurn(true, true, true)
+	require.False(t, run, "the restored usable history lane receives the whole turn")
+	require.Zero(t, reserve)
+	require.False(t, p.historyWallNext)
+	require.False(t, p.historyWideNext)
+	require.False(t, p.tinyHistoryNext)
+
+	reserve, run = p.allocateTurn(true, false, false)
+	require.True(t, run, "normal current opportunity resumes after one history turn")
+	require.Equal(t, 4, reserve)
+}
+
+func TestCurrentPRWallHistoryTurnClearsWhenNoRetainedIdentitiesRemain(t *testing.T) {
+	db, _ := testProjectionDB(t)
+	now := time.Now().UTC()
+	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	r.externalClock = func() time.Time { return now }
+	require.NoError(t, r.EnableExternalCheckVerification(db))
+	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, r.EnableCurrentPRProjection(p))
+	p.historyWallNext = true
+	r.client.Transport = externalCheckMockTransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("empty admitted inventory and history cannot dispatch")
+		return nil, nil
+	})
+	r.sweepExternalChecks(context.Background())
+	require.False(t, p.historyWallNext, "removed retained identities no longer need a reserved history turn")
 }

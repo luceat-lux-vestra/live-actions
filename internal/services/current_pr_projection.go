@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -30,14 +32,21 @@ type CurrentPRProjection struct {
 	digest        [32]byte
 	hasDigest     bool
 	view          atomic.Pointer[currentPRPublished]
-	// If tiny or deferred-wide historical work needs the entire next turn,
-	// alternate without making the new current projection starve it.
-	historyWideNext, tinyHistoryNext bool
+	// If tiny, deferred-wide, or wall-stopped historical work needs the
+	// entire next usable turn, alternate rather than starving it.
+	historyWideNext, tinyHistoryNext, historyWallNext bool
 }
 
 // Allocate the current lane without displacing a deferred full history
 // opportunity or splitting a tiny allowance.
 func (p *CurrentPRProjection) allocateTurn(hasHistory, deferred, tiny bool) (int, bool) {
+	if hasHistory && p.historyWallNext {
+		// The shared wall expired before history could use its reserved
+		// dispatches. One whole usable history turn satisfies overlapping
+		// whole-turn reservations without repeatedly excluding current work.
+		p.historyWallNext, p.historyWideNext, p.tinyHistoryNext = false, false, false
+		return 0, false
+	}
 	if hasHistory && deferred && p.historyWideNext {
 		p.historyWideNext = false
 		// Existing deferred history receives the whole physical allowance.
@@ -54,6 +63,16 @@ func (p *CurrentPRProjection) allocateTurn(hasHistory, deferred, tiny bool) (int
 		return 4, true
 	}
 	return 0, true
+}
+
+// Physical capacity is only useful if history can delegate a wire request
+// before the shared wall expires. Record one future whole opportunity when
+// current ran but history had no actual dispatch, not on caller cancellation.
+func (p *CurrentPRProjection) reserveHistoryAfterWall(ctx context.Context, transport http.RoundTripper, beforeHistory int) {
+	if beforeHistory >= 0 && externalWireDispatches(transport) == beforeHistory &&
+		errors.Is(context.Cause(ctx), errExternalCheckSweepDeadline) {
+		p.historyWallNext = true
+	}
 }
 
 type currentPRPublished struct {

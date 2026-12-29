@@ -413,14 +413,13 @@ func (w *Worker) finish(now time.Time, done map[int64]bool) {
 }
 
 func (w *Worker) observeRate(body []byte, now time.Time) bool {
-	var e struct {
-		Data struct{ RateLimit *RateEvidence }
-	}
-	if json.Unmarshal(body, &e) != nil || e.Data.RateLimit == nil || !e.Data.RateLimit.valid(now) {
+	newRate, ok := readRateEvidence(body, now)
+	if !ok {
+		// Unusable evidence revokes expansion, but must not invent a new
+		// low-water quota or overwrite an already established reserve.
 		w.rateTrusted = false
 		return false
 	}
-	newRate := *e.Data.RateLimit
 	if w.rate.ResetAt.Equal(newRate.ResetAt) {
 		// A larger reported remaining value or incompatible limit cannot
 		// increase authority within the same provider reset window.

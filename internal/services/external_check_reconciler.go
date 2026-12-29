@@ -175,6 +175,9 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 		if e.current == nil {
 			return
 		}
+		// No retained identities remain to receive a previously promised
+		// wall-protection turn. A quota-only refusal retains that promise.
+		e.current.historyWallNext = false
 	}
 	if e.upperID == 0 {
 		e.upperID = upper
@@ -241,7 +244,15 @@ const (
 
 func (r *RunReconciler) runExternalSweepLanes(ctx context.Context, e *externalCheckReconciler, state externalSweepScope) {
 	if e.current != nil {
-		switch r.runCurrentProjectionTurn(ctx, e, state) {
+		outcome, ranCurrent := r.runCurrentProjectionTurn(ctx, e, state)
+		if ranCurrent && state.upper > 0 && !state.currentOnly && state.fullBudget >= 6 {
+			// Record the actual wire count before history, including when
+			// the current turn has already expired. A wall expiry during
+			// the first reserved history wait must count as starvation too.
+			beforeHistory := externalWireDispatches(state.shared)
+			defer e.current.reserveHistoryAfterWall(ctx, state.shared, beforeHistory)
+		}
+		switch outcome {
 		case historyStopped:
 			return
 		case historyResidualTurn:
@@ -268,15 +279,16 @@ func (r *RunReconciler) runExternalSweepLanes(ctx context.Context, e *externalCh
 }
 
 // runCurrentProjectionTurn explicitly distinguishes whole history, a
-// residual history allowance, and a shared/current-only stop.
-func (r *RunReconciler) runCurrentProjectionTurn(ctx context.Context, e *externalCheckReconciler, s externalSweepScope) currentTurnOutcome {
+// residual history allowance, and a shared/current-only stop. Its second
+// result reports whether current actually received this turn's opportunity.
+func (r *RunReconciler) runCurrentProjectionTurn(ctx context.Context, e *externalCheckReconciler, s externalSweepScope) (currentTurnOutcome, bool) {
 	p := e.current
 	deferred := e.priorityDeferred != nil || e.historyDeferred != nil
 	tiny := s.fullBudget < 6
 	hasHistory := s.upper > 0 && !s.currentOnly
 	reserve, run := p.allocateTurn(hasHistory, deferred, tiny)
 	if !run {
-		return historyWholeTurn
+		return historyWholeTurn, false
 	}
 	used, err := p.advance(ctx, r.currentGraphQLReader(s.client, s.shared), s.shared.remaining, reserve)
 	if e.refreshView != nil && (used > 0 || err == nil) {
@@ -289,12 +301,12 @@ func (r *RunReconciler) runCurrentProjectionTurn(ctx context.Context, e *externa
 	// next sweep detects it and reserves a whole opportunity.
 	logger.Logger.Info("Current PR projection turn", zap.Int("allowance_used", used), zap.Bool("completed_without_refusal", err == nil))
 	if r.stopAfterCurrentTurn(ctx, err, !hasHistory, tiny, used) {
-		return historyStopped
+		return historyStopped, true
 	}
 	if s.shared.remaining < s.fullBudget {
-		return historyResidualTurn
+		return historyResidualTurn, true
 	}
-	return historyWholeTurn
+	return historyWholeTurn, true
 }
 
 func (r *RunReconciler) stopAfterCurrentTurn(ctx context.Context, err error, historyEmpty, tiny bool, used int) bool {
