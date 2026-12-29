@@ -464,3 +464,59 @@ func TestCurrentGraphQLStatusFallbackConflictingOpaqueRepositoryIdentity(t *test
 		t.Fatal("same numeric identity with contradictory opaque repo must invalidate fallback")
 	}
 }
+
+// A check label is presentation metadata, not the check's identity or
+// lifecycle. Keep the sampled row intact and provide an explicit preview
+// label when the provider supplies no displayable name.
+func TestCurrentCheckPreviewNameUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		supplied       bool
+		input          any
+		sampled, label string
+		invalid        bool
+	}{
+		{name: "absent", label: "Check name unavailable"},
+		{name: "null", supplied: true, label: "Check name unavailable"},
+		{name: "empty", supplied: true, input: "", label: "Check name unavailable"},
+		{name: "whitespace", supplied: true, input: " \t", sampled: " \t", label: "Check name unavailable"},
+		{name: "named", supplied: true, input: " actual Name ", sampled: " actual Name ", label: " actual Name "},
+		{name: "bounded", supplied: true, input: strings.Repeat("한", 257), sampled: strings.Repeat("한", 256), label: strings.Repeat("한", 256)},
+		{name: "nonstring", supplied: true, input: 1, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := check("CR_opaque", "IN_PROGRESS", alpha, sha, "provider", 8)
+			if tc.supplied {
+				row["name"] = tc.input
+			}
+			h := Head{Want: alpha, SHA: sha}
+			err := h.add(headPage(t, alpha, sha, 1, 0, false, "", row), "", nil)
+			if tc.invalid {
+				if err == nil || h.complete(false) {
+					t.Fatal("malformed name type must not qualify", err)
+				}
+				return
+			}
+			if err != nil || !h.complete(false) || len(h.Rows) != 1 || h.Rows[0].Name != tc.sampled {
+				t.Fatal("sample must preserve exact bounded provider metadata", err, h.Rows)
+			}
+			before := h.Rows[0]
+			g := generation{inventory: Inventory{Heads: map[string][]int{sha: {7}}}}
+			var summary Summary
+			repo := database.CurrentPRRepository{ID: int64(alpha.FullDatabaseID), Name: alpha.NameWithOwner}
+			if !summary.appendCheckSummary(repo, sha, &g, &h, 8, true, true, map[int64]string{}) {
+				t.Fatal("otherwise qualified check lost")
+			}
+			if len(summary.Active) != 1 || summary.Checks.Running != 1 || summary.Checks.Pending != 0 || summary.Checks.Terminal != 0 || summary.Checks.FreshHeads != 1 {
+				t.Fatal("preview or lifecycle mismatch", summary)
+			}
+			preview := summary.Active[0]
+			if preview.Name != tc.label || preview.NodeID != "CR_opaque" || preview.HeadSHA != sha || preview.RepositoryID != repo.ID || preview.AppID != 8 || preview.Status != "IN_PROGRESS" || len(preview.PRNumbers) != 1 || preview.PRNumbers[0] != 7 {
+				t.Fatal("preview label or identity mismatch", preview)
+			}
+			if h.Rows[0] != before {
+				t.Fatal("presentation must not mutate evidence")
+			}
+		})
+	}
+}

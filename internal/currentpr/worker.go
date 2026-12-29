@@ -887,6 +887,16 @@ func selectCheckRows(h *Head, appID int64, excludeNative bool, opts map[int64]st
 	return selected, ok
 }
 
+// Do not let absent presentation metadata defeat the wire contract. The
+// sampled name (and its contradiction comparison) remains unchanged; only
+// the active preview gets an explicit label when no name is displayable.
+func checkPreviewName(name string) string {
+	if strings.TrimSpace(name) == "" {
+		return "Check name unavailable"
+	}
+	return name
+}
+
 func (s *Summary) appendCheckSummary(r database.CurrentPRRepository, sha string, g *generation, h *Head, appID int64, excludeNative, appOwnershipCurrent bool, opts map[int64]string) bool {
 	if !h.complete(false) || !appOwnershipCurrent {
 		return false
@@ -911,7 +921,7 @@ func (s *Summary) appendCheckSummary(r database.CurrentPRRepository, sha string,
 		if row.Status != "COMPLETED" && len(s.Active) < previewLimit {
 			numbers := append([]int(nil), g.inventory.Heads[sha]...)
 			sort.Ints(numbers)
-			s.Active = append(s.Active, CheckPreview{r.ID, r.Name, sha, numbers, row.NodeID, row.Name, row.AppID, row.Provider, row.Status})
+			s.Active = append(s.Active, CheckPreview{r.ID, r.Name, sha, numbers, row.NodeID, checkPreviewName(row.Name), row.AppID, row.Provider, row.Status})
 		}
 	}
 	return true

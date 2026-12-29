@@ -142,6 +142,9 @@ func TestCurrentPRIntegratedSharedTransportAndHistoricalParity(t *testing.T) {
 		if req.Method == http.MethodPost {
 			graph++
 			b := syntheticGraphQLResponse(t, req, heads, now, 4900-graph)
+			// Exercise empty provider display names across the real projection
+			// boundary without relaxing its identity or lifecycle evidence.
+			b = []byte(strings.ReplaceAll(string(b), `"name":"new external check"`, `"name":""`))
 			h := http.Header{"X-Ratelimit-Resource": {"graphql"}}
 			return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
 		}
@@ -160,6 +163,11 @@ func TestCurrentPRIntegratedSharedTransportAndHistoricalParity(t *testing.T) {
 	require.Equal(t, 5, overview.Checks.Running)
 	require.Equal(t, 1, overview.Statuses.Pending)
 	require.Len(t, overview.Active, 5)
+	for _, preview := range overview.Active {
+		require.Equal(t, "Check name unavailable", preview.Name)
+		require.Equal(t, "node-"+preview.HeadSHA, preview.NodeID)
+		require.Equal(t, int64(24), preview.AppID)
+	}
 	require.Equal(t, 7, graph)
 	require.Positive(t, rest)
 	require.LessOrEqual(t, rest+graph, 40)

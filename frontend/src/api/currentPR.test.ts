@@ -11,6 +11,15 @@ describe('current PR wire schema', () => {
     expect(decodeCurrentPR(payload)).toEqual(payload)
     expect(decodeCurrentPR({ enabled: false, providers: null })).toEqual({ enabled: false })
   })
+  it('accepts the explicit unavailable check-name label without losing other coverage', () => {
+    const payload = currentFixture()
+    payload.active_checks[0].name = 'Check name unavailable'
+    expect(decodeCurrentPR(payload)).toEqual(payload)
+    for (const name of ['', null, 1, undefined]) {
+      const malformed = { ...payload, active_checks: [{ ...payload.active_checks[0], name }, ...payload.active_checks.slice(1)] }
+      expect(() => decodeCurrentPR(malformed)).toThrow('evidence unavailable')
+    }
+  })
   it('rejects absent, malformed or contradictory evidence rather than presenting qualified zero', () => {
     const changes: ((data: Enabled) => unknown)[] = [
       () => ({}), d => ({ ...d, checks: null }),
