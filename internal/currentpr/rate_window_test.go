@@ -12,7 +12,7 @@ import (
 
 // Synthetic GraphQL-body reset skew is a conditional guard, not an observed
 // live GraphQL anomaly.
-func TestCurrentGraphQLFutureResetSkewCannotExpand(t *testing.T) {
+func Test_observeRate_futureResetSkewCannotExpand(t *testing.T) {
 	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
 	reset := now.Add(time.Hour)
 	blob := func(c, l, r int, x time.Time) []byte {
@@ -47,7 +47,7 @@ func TestCurrentGraphQLFutureResetSkewCannotExpand(t *testing.T) {
 	}
 }
 
-func TestCurrentGraphQLFutureResetSkewCannotWidenDispatch(t *testing.T) {
+func Test_Advance_futureResetSkewCannotWidenDispatch(t *testing.T) {
 	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
 	reset := now.Add(time.Hour)
 	var w Worker
@@ -126,7 +126,7 @@ func runRateWindowSteps(t *testing.T, steps []rateWindowStep) {
 	}
 }
 
-func TestCurrentGraphQLRateWindowFixedAnchorAndLatestQualifiedReset(t *testing.T) {
+func Test_observeRate_fixedAnchorAndLatestQualifiedReset(t *testing.T) {
 	now, anchor := rateWindowFixture()
 	later := anchor.Add(time.Second)
 	next := anchor.Add(time.Hour)
@@ -141,7 +141,7 @@ func TestCurrentGraphQLRateWindowFixedAnchorAndLatestQualifiedReset(t *testing.T
 	})
 }
 
-func TestCurrentGraphQLRateWindowSameAnchorAfterEarliestReset(t *testing.T) {
+func Test_observeRate_sameAnchorAfterEarliestReset(t *testing.T) {
 	now, anchor := rateWindowFixture()
 	later := anchor.Add(time.Second)
 	runRateWindowSteps(t, []rateWindowStep{
@@ -150,7 +150,7 @@ func TestCurrentGraphQLRateWindowSameAnchorAfterEarliestReset(t *testing.T) {
 	})
 }
 
-func TestCurrentGraphQLRateWindowMixedLimitLatchAndReserve(t *testing.T) {
+func Test_observeRate_mixedLimitLatchAndReserve(t *testing.T) {
 	now, anchor := rateWindowFixture()
 	later := anchor.Add(time.Second)
 	next := anchor.Add(time.Hour)
@@ -163,7 +163,7 @@ func TestCurrentGraphQLRateWindowMixedLimitLatchAndReserve(t *testing.T) {
 	})
 }
 
-func TestCurrentGraphQLRateWindowUnqualifiedResetStillTightensReserve(t *testing.T) {
+func Test_observeRate_unqualifiedResetStillTightensReserve(t *testing.T) {
 	now, anchor := rateWindowFixture()
 	runRateWindowSteps(t, []rateWindowStep{
 		{"prior", now, RateEvidence{Cost: 1, Limit: 5000, Remaining: 3000, ResetAt: anchor}, true, rateWindowSnapshot{3000, 5000, 1, anchor, true, false, maxAliases, maxAliases}},
@@ -171,7 +171,7 @@ func TestCurrentGraphQLRateWindowUnqualifiedResetStillTightensReserve(t *testing
 	})
 }
 
-func TestCurrentGraphQLRateWindowDisputedColdProbeRespectsObservedCost(t *testing.T) {
+func Test_Advance_disputedColdProbeRespectsObservedCost(t *testing.T) {
 	now, anchor := rateWindowFixture()
 	var w Worker
 	if !rateWindowObservation(t, &w, now, anchor, 2, 5000, 1003) || rateWindowObservation(t, &w, now, anchor.Add(2*time.Second), 2, 5000, 1001) {
@@ -189,7 +189,7 @@ func TestCurrentGraphQLRateWindowDisputedColdProbeRespectsObservedCost(t *testin
 	}
 }
 
-func TestCurrentGraphQLRateWindowColdProbeAbsentExpiredAndUnusableEvidence(t *testing.T) {
+func Test_aliasAllowance_absentExpiredAndUnusableEvidence(t *testing.T) {
 	now, anchor := rateWindowFixture()
 	var w Worker
 	if w.aliasAllowance(now, 0) != 1 || w.aliasAllowance(now, 1) != 0 {
@@ -203,7 +203,7 @@ func TestCurrentGraphQLRateWindowColdProbeAbsentExpiredAndUnusableEvidence(t *te
 	}
 }
 
-func TestCurrentGraphQLShiftedRateReserveAndSharedStop(t *testing.T) {
+func Test_Advance_shiftedRateReserveAndSharedStop(t *testing.T) {
 	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
 	reset := now.Add(time.Hour)
 	inv := database.CurrentPRRepositoryInventory{Repositories: []database.CurrentPRRepository{{ID: int64(alpha.FullDatabaseID), Name: alpha.NameWithOwner}}}
