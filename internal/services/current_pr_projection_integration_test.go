@@ -33,6 +33,40 @@ func testProjectionDB(t *testing.T) (*database.DBWrapper, func(string) int) {
 		return n
 	}
 }
+
+// Seed the exact retained check used by the HTTP refusal, tiny quota and
+// interrupted-history integration scenarios. Its identity/timestamps must
+// match the corresponding synthetic REST response.
+func seedProjectionHistory(t *testing.T, ctx context.Context, db *database.DBWrapper, now time.Time) (models.CheckRunEvent, time.Time) {
+	t.Helper()
+	event := externalCheckStateFixture().Observation.Event
+	event.Repository = models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}
+	event.CheckRun.ID = 1
+	event.CheckRun.Name = "history"
+	event.CheckRun.HeadSHA = fmt.Sprintf("%040x", 1)
+	started := now.Add(-2 * time.Hour)
+	event.CheckRun.StartedAt = &started
+	_, err := db.StoreCheckRunObservation(ctx, event, "historical", started)
+	require.NoError(t, err)
+	return event, started
+}
+
+func projectionHistoryResponse(t *testing.T, req *http.Request, event models.CheckRunEvent, started, now time.Time) []byte {
+	t.Helper()
+	var response any
+	switch req.URL.Path {
+	case "/repos/owner/repo-1":
+		response = map[string]any{"id": event.Repository.ID, "full_name": event.Repository.FullName}
+	case "/repos/owner/repo-1/check-runs/1":
+		response = map[string]any{"id": 1, "head_sha": event.CheckRun.HeadSHA, "status": "completed", "conclusion": "success", "started_at": started, "completed_at": now, "app": event.CheckRun.App, "url": "https://api.github.com/repos/owner/repo-1/check-runs/1"}
+	default:
+		t.Fatal("unexpected history lookup", req.URL.Path)
+	}
+	b, err := json.Marshal(response)
+	require.NoError(t, err)
+	return b
+}
+
 func runtimeRepo(n int) map[string]any {
 	return map[string]any{"id": fmt.Sprintf("R_demo_%d", n), "fullDatabaseId": fmt.Sprintf("%d", 4_000_000_000+n), "nameWithOwner": fmt.Sprintf("owner/repo-%d", n)}
 }
@@ -282,15 +316,7 @@ func TestCurrentPRIntegratedExplicitRetryAfterStopsBothLanes(t *testing.T) {
 			// time so every Retry-After gate must use one consistent anchor.
 			now := time.Now().UTC().Truncate(time.Second).Add(3 * time.Hour)
 			logical := now
-			event := externalCheckStateFixture().Observation.Event
-			event.Repository = models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}
-			event.CheckRun.ID = 1
-			event.CheckRun.Name = "history"
-			event.CheckRun.HeadSHA = fmt.Sprintf("%040x", 1)
-			started := now.Add(-2 * time.Hour)
-			event.CheckRun.StartedAt = &started
-			_, err := db.StoreCheckRunObservation(ctx, event, "historical", started)
-			require.NoError(t, err)
+			seedProjectionHistory(t, ctx, db, now)
 			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
 			require.NoError(t, err)
 			r.externalClock = func() time.Time { return logical }
@@ -341,15 +367,7 @@ func TestCurrentPRIntegratedTinyQuotaAlternatesWholeTurns(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	logical := now
-	event := externalCheckStateFixture().Observation.Event
-	event.Repository = models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}
-	event.CheckRun.ID = 1
-	event.CheckRun.Name = "history"
-	event.CheckRun.HeadSHA = fmt.Sprintf("%040x", 1)
-	started := now.Add(-2 * time.Hour)
-	event.CheckRun.StartedAt = &started
-	_, err := db.StoreCheckRunObservation(ctx, event, "historical", started)
-	require.NoError(t, err)
+	event, started := seedProjectionHistory(t, ctx, db, now)
 	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
 	require.NoError(t, err)
 	r.externalClock = func() time.Time { return logical }
@@ -366,17 +384,7 @@ func TestCurrentPRIntegratedTinyQuotaAlternatesWholeTurns(t *testing.T) {
 			return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(syntheticGraphQLResponse(t, req, map[int][]int{1: {10000}}, now, 4900-graph))))}, nil
 		}
 		rest++
-		var response any
-		switch req.URL.Path {
-		case "/repos/owner/repo-1":
-			response = map[string]any{"id": event.Repository.ID, "full_name": event.Repository.FullName}
-		case "/repos/owner/repo-1/check-runs/1":
-			response = map[string]any{"id": 1, "head_sha": event.CheckRun.HeadSHA, "status": "completed", "conclusion": "success", "started_at": started, "completed_at": now, "app": event.CheckRun.App, "url": "https://api.github.com/repos/owner/repo-1/check-runs/1"}
-		default:
-			t.Fatal("unexpected history lookup", req.URL.Path)
-		}
-		b, e := json.Marshal(response)
-		require.NoError(t, e)
+		b := projectionHistoryResponse(t, req, event, started, now)
 		return &http.Response{StatusCode: 200, Header: coreHeaders(5000, int64(1002-rest), logical.Add(15*time.Minute)), Body: io.NopCloser(strings.NewReader(string(b)))}, nil
 	})
 	r.sweepExternalChecks(ctx)
@@ -762,15 +770,7 @@ func TestCurrentPRIntegratedWallStopReservesWholeHistoryNext(t *testing.T) {
 			ctx := context.Background()
 			now := time.Now().UTC().Truncate(time.Second)
 			logical := now
-			event := externalCheckStateFixture().Observation.Event
-			event.Repository = models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}
-			event.CheckRun.ID = 1
-			event.CheckRun.Name = "history"
-			event.CheckRun.HeadSHA = fmt.Sprintf("%040x", 1)
-			started := now.Add(-2 * time.Hour)
-			event.CheckRun.StartedAt = &started
-			_, err := db.StoreCheckRunObservation(ctx, event, "historical", started)
-			require.NoError(t, err)
+			event, started := seedProjectionHistory(t, ctx, db, now)
 			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
 			require.NoError(t, err)
 			r.externalClock = func() time.Time { return logical }
@@ -817,17 +817,7 @@ func TestCurrentPRIntegratedWallStopReservesWholeHistoryNext(t *testing.T) {
 				}
 				require.Equal(t, http.MethodGet, req.Method)
 				rest++
-				var response any
-				switch req.URL.Path {
-				case "/repos/owner/repo-1":
-					response = map[string]any{"id": event.Repository.ID, "full_name": event.Repository.FullName}
-				case "/repos/owner/repo-1/check-runs/1":
-					response = map[string]any{"id": 1, "head_sha": event.CheckRun.HeadSHA, "status": "completed", "conclusion": "success", "started_at": started, "completed_at": now, "app": event.CheckRun.App, "url": "https://api.github.com/repos/owner/repo-1/check-runs/1"}
-				default:
-					t.Fatal("unexpected history lookup", req.URL.Path)
-				}
-				b, err := json.Marshal(response)
-				require.NoError(t, err)
+				b := projectionHistoryResponse(t, req, event, started, now)
 				return &http.Response{StatusCode: 200, Header: coreHeaders(5000, int64(1010-rest), logical.Add(15*time.Minute)), Body: io.NopCloser(strings.NewReader(string(b)))}, nil
 			})
 			r.sweepExternalChecks(interrupted)
@@ -909,15 +899,7 @@ func TestCurrentPRWallHistoryPromiseSurvivesInterruptedReservedTurn(t *testing.T
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	logical := now
-	event := externalCheckStateFixture().Observation.Event
-	event.Repository = models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}
-	event.CheckRun.ID = 1
-	event.CheckRun.Name = "history"
-	event.CheckRun.HeadSHA = fmt.Sprintf("%040x", 1)
-	started := now.Add(-2 * time.Hour)
-	event.CheckRun.StartedAt = &started
-	_, err := db.StoreCheckRunObservation(ctx, event, "historical", started)
-	require.NoError(t, err)
+	event, started := seedProjectionHistory(t, ctx, db, now)
 	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
 	require.NoError(t, err)
 	r.externalClock = func() time.Time { return logical }
@@ -942,17 +924,7 @@ func TestCurrentPRWallHistoryPromiseSurvivesInterruptedReservedTurn(t *testing.T
 		}
 		require.Equal(t, http.MethodGet, req.Method)
 		rest++
-		var response any
-		switch req.URL.Path {
-		case "/repos/owner/repo-1":
-			response = map[string]any{"id": event.Repository.ID, "full_name": event.Repository.FullName}
-		case "/repos/owner/repo-1/check-runs/1":
-			response = map[string]any{"id": 1, "head_sha": event.CheckRun.HeadSHA, "status": "completed", "conclusion": "success", "started_at": started, "completed_at": now, "app": event.CheckRun.App, "url": "https://api.github.com/repos/owner/repo-1/check-runs/1"}
-		default:
-			t.Fatal("unexpected history lookup", req.URL.Path)
-		}
-		b, err := json.Marshal(response)
-		require.NoError(t, err)
+		b := projectionHistoryResponse(t, req, event, started, now)
 		return &http.Response{StatusCode: 200, Header: coreHeaders(5000, int64(1010-rest), logical.Add(15*time.Minute)), Body: io.NopCloser(strings.NewReader(string(b)))}, nil
 	})
 	sweep := func(at time.Time, remaining int64, sweepCtx context.Context) {
@@ -1001,15 +973,7 @@ func TestCurrentPRWallHistoryPromiseSettlesCompleteEmptyScan(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	logical := now
-	event := externalCheckStateFixture().Observation.Event
-	event.Repository = models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}
-	event.CheckRun.ID = 1
-	event.CheckRun.Name = "history"
-	event.CheckRun.HeadSHA = fmt.Sprintf("%040x", 1)
-	started := now.Add(-2 * time.Hour)
-	event.CheckRun.StartedAt = &started
-	_, err := db.StoreCheckRunObservation(ctx, event, "historical", started)
-	require.NoError(t, err)
+	seedProjectionHistory(t, ctx, db, now)
 	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
 	require.NoError(t, err)
 	r.externalClock = func() time.Time { return logical }
