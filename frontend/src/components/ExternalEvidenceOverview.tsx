@@ -43,7 +43,7 @@ export function CommitStatusOverview(props: LiveProps & { repositoryId: string; 
   const { current, retry } = useEvidence<CommitStatusSummary>(props, JSON.stringify([repositoryId, contextName]), fetch)
   const data = current?.data
   return <section aria-label="Commit status overview" className="space-y-2">
-    <h2 className="text-sm font-semibold text-gray-200">Commit status overview</h2>
+    <h2 className="text-sm font-semibold text-gray-200">Retained commit status overview</h2>
     <p className="text-xs text-gray-400">Latest retained publication per repository, commit and context. Pending does not distinguish running from queued. Counts are independent of history pagination and native state filter.</p>
     <Counts items={[
       { label: 'Pending', value: data?.pending }, { label: 'Stale pending', value: data?.stale },

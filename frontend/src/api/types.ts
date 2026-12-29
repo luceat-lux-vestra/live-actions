@@ -315,6 +315,56 @@ export interface ExternalCheckSummary {
   current?: ExternalCurrentCheckSummary
 }
 
+// Current open-PR projection is a separate sampled population. Stable
+// database identities are decimal strings; GraphQL node IDs remain opaque.
+export interface CurrentPRCoverage {
+  running: number
+  pending: number
+  terminal: number
+  repositories: number
+  fresh_repositories: number
+  unknown_repositories: number
+  known_heads: number
+  fresh_heads: number
+  timing_unavailable: number
+  complete: boolean
+  truncated: boolean
+  oldest_sample: string | null
+}
+
+export interface CurrentIdentityOption { id: string; label: string }
+export interface CurrentCheckPreview {
+  repository_id: string
+  repository: string
+  head_sha: string
+  pr_numbers: number[]
+  node_id: string
+  name: string
+  app_id: string
+  provider: string
+  status: string
+}
+export interface CurrentStatusPreview {
+  repository_id: string
+  repository: string
+  head_sha: string
+  node_id: string
+  context: string
+  state: string
+}
+export type CurrentPRSummary = { enabled: false } | {
+  enabled: true
+  as_of: string
+  freshness_seconds: number
+  checks: CurrentPRCoverage
+  commit_statuses: CurrentPRCoverage
+  active_checks: CurrentCheckPreview[]
+  pending_statuses: CurrentStatusPreview[]
+  providers: CurrentIdentityOption[]
+  repository_options: CurrentIdentityOption[]
+  app_ownership_current: boolean
+}
+
 export interface ExternalCheckHistoryPoint {
   timestamp: number
   completed: number

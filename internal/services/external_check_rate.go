@@ -152,9 +152,14 @@ func externalWireDispatches(transport http.RoundTripper) int {
 	return -1
 }
 
-func (t *externalSweepTransport) admit(now time.Time) error {
+func (t *externalSweepTransport) admit(now time.Time, graphQL bool) error {
 	if t.dispatched >= t.dispatchLimit {
 		return errExternalCheckBudget
+	}
+	// The fixed authorized GraphQL read has its own primary point
+	// allowance. Only the shared physical turn limits it here.
+	if graphQL {
+		return nil
 	}
 	rate := t.r.externalCoreRate
 	if rate.reset.After(now) && rate.remaining <= max(int64(100), rate.limit/5) {
@@ -186,7 +191,7 @@ func (t *externalSweepTransport) tighten(now time.Time) {
 }
 
 func (t *externalSweepTransport) pace(ctx context.Context) error {
-	if t.dispatchLimit <= externalCheckRequestBudget || t.last.IsZero() {
+	if (t.dispatchLimit <= externalCheckRequestBudget && (t.r.external == nil || t.r.external.current == nil)) || t.last.IsZero() {
 		return ctx.Err()
 	}
 	wait := externalCheckDispatchSpacing - t.r.externalTime().Sub(t.last)
@@ -207,7 +212,8 @@ func (t *externalSweepTransport) pace(ctx context.Context) error {
 }
 
 func (t *externalSweepTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if err := t.admit(t.r.externalTime()); err != nil {
+	graphQL := t.r.isCurrentGraphQLDispatch(req)
+	if err := t.admit(t.r.externalTime(), graphQL); err != nil {
 		return nil, err
 	}
 	if err := t.pace(req.Context()); err != nil {
@@ -217,10 +223,17 @@ func (t *externalSweepTransport) RoundTrip(req *http.Request) (*http.Response, e
 		return nil, err
 	}
 	now := t.r.externalTime()
-	if err := t.admit(now); err != nil {
+	if err := t.admit(now, graphQL); err != nil {
 		return nil, err
 	}
 	t.dispatched++
+	// The optional fixed GraphQL read shares the physical/wall/secondary
+	// transport budget, but is not a REST core request nor a REST-header
+	// observation. The GraphQL worker validates its own primary points.
+	if graphQL {
+		t.last = now
+		return t.next.RoundTrip(req)
+	}
 	rate := t.r.externalCoreRate
 	if rate.reset.After(now) {
 		t.r.externalCoreRate.remaining = max(0, rate.remaining-1)

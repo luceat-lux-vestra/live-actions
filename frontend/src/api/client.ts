@@ -14,10 +14,12 @@ import type {
   CommitStatusStatesResponse,
   ReviewActivityResponse,
   ExternalCheckSummary,
+  CurrentPRSummary,
   ExternalCheckHistory,
   CommitStatusSummary,
   ReviewActivitySummary,
 } from './types'
+import { decodeCurrentPR } from './currentPR'
 
 // End-to-end budget for a JSON request, including CSRF recovery and body
 // consumption. The shared CSRF flight also has its own independent budget.
@@ -276,6 +278,12 @@ export function getExternalCheckSummary(repositoryId: string, appId: string, inc
     repository_id: repositoryId, app_id: appId, include_native: String(includeNative),
   })
   return fetchJson('/api/external-checks/summary?' + params.toString(), signal)
+}
+
+/** Read the separate local projection; no browser request starts a GitHub sweep. */
+export async function getCurrentPRSummary(repositoryId: string, appId: string, includeNative: boolean, signal?: AbortSignal): Promise<CurrentPRSummary> {
+  const params = new URLSearchParams({ repository_id: repositoryId, app_id: appId, include_native: String(includeNative) })
+  return decodeCurrentPR(await fetchJson<unknown>('/api/external-checks/current-prs?' + params.toString(), signal))
 }
 
 export function getExternalCheckHistory(repositoryId: string, appId: string, includeNative: boolean, period: Period, signal?: AbortSignal): Promise<ExternalCheckHistory> {

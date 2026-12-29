@@ -288,3 +288,42 @@ func TestExternalVerificationFreshnessOverflowGuard(t *testing.T) {
 		t.Fatalf("safe boundary rejected: %v", err)
 	}
 }
+
+func TestCurrentPROptInRequiresExistingPublicGitHubReconciliation(t *testing.T) {
+	t.Setenv("ENVIRONMENT", "development")
+	t.Setenv("WEBHOOK_TRANSPORT", "http")
+	t.Setenv("RUN_RECONCILIATION_TOKEN", "mock-only")
+	t.Setenv("RUN_RECONCILIATION_INTERVAL_MINUTES", "15")
+	t.Setenv("RUN_RECONCILIATION_MIN_AGE_MINUTES", "60")
+	t.Setenv("EXTERNAL_CHECK_RECONCILIATION_ENABLED", "true")
+	t.Setenv("GITHUB_HOST", "github.com")
+	t.Setenv("EXTERNAL_CURRENT_PR_GRAPHQL_ENABLED", "")
+	cfg, err := NewConfig()
+	if err != nil || cfg.Vars.ExternalCurrentPRGraphQLEnabled {
+		t.Fatal("default must stay off", err)
+	}
+	t.Setenv("EXTERNAL_CURRENT_PR_GRAPHQL_ENABLED", "true")
+	cfg, err = NewConfig()
+	if err != nil || !cfg.Vars.ExternalCurrentPRGraphQLEnabled {
+		t.Fatal("explicit enabled failed", err)
+	}
+	t.Setenv("EXTERNAL_CHECK_RECONCILIATION_ENABLED", "false")
+	if _, err = NewConfig(); err == nil {
+		t.Fatal("must not create independent worker")
+	}
+	t.Setenv("EXTERNAL_CHECK_RECONCILIATION_ENABLED", "true")
+	t.Setenv("GITHUB_HOST", "private.example")
+	if _, err = NewConfig(); err == nil {
+		t.Fatal("unqualified host cannot enable GraphQL mode")
+	}
+	t.Setenv("GITHUB_HOST", "github.com")
+	t.Setenv("RUN_RECONCILIATION_TOKEN", "")
+	if _, err = NewConfig(); err == nil {
+		t.Fatal("no token accepted")
+	}
+	t.Setenv("RUN_RECONCILIATION_TOKEN", "mock-only")
+	t.Setenv("EXTERNAL_CURRENT_PR_GRAPHQL_ENABLED", "invalid")
+	if _, err = NewConfig(); err == nil {
+		t.Fatal("invalid flag accepted")
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gateixeira/live-actions/internal/config"
+	"github.com/gateixeira/live-actions/internal/currentpr"
 	"github.com/gateixeira/live-actions/internal/database"
 	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
@@ -37,6 +38,7 @@ type externalCheckReconciler struct {
 	historyDeferred  *externalDeferredCheck
 	lastSweepWide    bool
 	tinyHistoryNext  bool
+	current          *CurrentPRProjection
 }
 
 // At most one exact immutable revision per lane can await a full-cap
@@ -170,7 +172,12 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 		e.priorityDeferred, e.historyDeferred = nil, nil
 		e.lastSweepWide = false
 		e.tinyHistoryNext = false
-		return
+		if e.current == nil {
+			return
+		}
+		// No retained identities remain to receive a previously promised
+		// wall-protection turn. A quota-only refusal retains that promise.
+		e.current.historyWallNext, e.current.historyWallYieldCurrent = false, false
 	}
 	if e.upperID == 0 {
 		e.upperID = upper
@@ -192,16 +199,30 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 			transport = http.DefaultTransport
 		}
 	}
-	fullBudget := r.externalDispatchAllowance(now)
+	restBudget := r.externalDispatchAllowance(now)
+	fullBudget := restBudget
+	currentOnly := restBudget < 2 && e.current != nil
 	if fullBudget < 2 {
-		logger.Logger.Info("External check verification sweep deferred", zap.Int("dispatch_budget", fullBudget), zap.String("reason", "quota_reserve"))
-		return
+		if !currentOnly {
+			logger.Logger.Info("External check verification sweep deferred", zap.Int("dispatch_budget", fullBudget), zap.String("reason", "quota_reserve"))
+			return
+		}
+		// REST's floor or tiny unusable history allowance does not revoke
+		// the independent GraphQL primary budget. A conservative physical
+		// slice is still bounded; never dispatch legacy work in this turn.
+		fullBudget = externalCheckRequestBudget
 	}
-	ctx, cancel := externalSweepContext(ctx, fullBudget)
+	var cancel context.CancelFunc
+	if e.current != nil && fullBudget <= externalCheckRequestBudget {
+		ctx, cancel = context.WithTimeoutCause(ctx, externalCheckExpandedWall, errExternalCheckSweepDeadline)
+	} else {
+		ctx, cancel = externalSweepContext(ctx, fullBudget)
+	}
 	defer cancel()
 	cache := newExternalSweepCache()
 
 	wire := newExternalSweepTransport(r, transport, fullBudget)
+	wire.effectiveLimit = min(wire.effectiveLimit, restBudget)
 	shared := &cappedExternalCheckTransport{next: wire, remaining: fullBudget}
 	defer func() {
 		logger.Logger.Info("External check verification sweep completed", zap.Int("dispatch_budget", fullBudget), zap.Int("effective_dispatch_budget", wire.effectiveLimit), zap.Int("dispatches", wire.dispatched),
@@ -209,18 +230,98 @@ func (r *RunReconciler) sweepExternalChecks(ctx context.Context) {
 			zap.Int("batch_check_hits", cache.batchHits), zap.Int("batch_fallback_errors", cache.batchFallbackErrors), zap.Int("pull_request_cache_hits", cache.prHits),
 			zap.Bool("wall_deadline", errors.Is(context.Cause(ctx), errExternalCheckSweepDeadline)), zap.Bool("shared_backoff", r.externalTime().Before(r.retryAt)))
 	}()
-	state := externalSweepScope{now: now, upper: upper, policy: policy, client: &client, shared: shared, cache: cache, fullBudget: fullBudget}
+	state := externalSweepScope{now: now, upper: upper, policy: policy, client: &client, shared: shared, cache: cache, fullBudget: fullBudget, currentOnly: currentOnly}
+	r.runExternalSweepLanes(ctx, e, state)
+}
+
+type currentTurnOutcome uint8
+
+const (
+	historyWholeTurn currentTurnOutcome = iota
+	historyResidualTurn
+	historyStopped
+)
+
+func (r *RunReconciler) runExternalSweepLanes(ctx context.Context, e *externalCheckReconciler, state externalSweepScope) {
+	if e.current != nil {
+		hadWallPromise := e.current.historyWallNext
+		outcome, ranCurrent := r.runCurrentProjectionTurn(ctx, e, state)
+		if state.upper > 0 && !state.currentOnly && (hadWallPromise || (ranCurrent && state.fullBudget >= 6)) {
+			// Measure actual historical wires, including when current has
+			// already expired or the reserved turn itself is interrupted.
+			beforeHistory := externalWireDispatches(state.shared)
+			defer func() {
+				scanComplete := e.upperID == 0 && e.priorityDeferred == nil && e.historyDeferred == nil &&
+					ctx.Err() == nil && !r.externalTime().Before(r.retryAt)
+				e.current.settleHistoryWallTurn(ctx, state.shared, beforeHistory, ranCurrent, scanComplete)
+			}()
+		}
+		switch outcome {
+		case historyStopped:
+			return
+		case historyResidualTurn:
+			// A partial allowance is never a full-width deferred attempt.
+			e.lastSweepWide = false
+			r.runExternalOrdinaryTurn(ctx, e, state)
+			if e.priorityDeferred != nil || e.historyDeferred != nil {
+				e.current.historyWideNext = true
+			}
+			return
+		}
+	}
 	for d := e.nextWide(); d != nil; d = e.nextWide() {
 		if r.serveExternalWide(ctx, e, state, d) {
 			return
 		}
 	}
 	e.lastSweepWide = false
-	if fullBudget == 2 {
+	if state.fullBudget == 2 {
 		r.runExternalTwoRequestTurn(ctx, e, state)
 		return
 	}
 	r.runExternalOrdinaryTurn(ctx, e, state)
+}
+
+// runCurrentProjectionTurn explicitly distinguishes whole history, a
+// residual history allowance, and a shared/current-only stop. Its second
+// result reports whether current actually received this turn's opportunity.
+func (r *RunReconciler) runCurrentProjectionTurn(ctx context.Context, e *externalCheckReconciler, s externalSweepScope) (currentTurnOutcome, bool) {
+	p := e.current
+	deferred := e.priorityDeferred != nil || e.historyDeferred != nil
+	tiny := s.fullBudget < 6
+	hasHistory := s.upper > 0 && !s.currentOnly
+	reserve, run := p.allocateTurn(hasHistory, deferred, tiny)
+	if !run {
+		return historyWholeTurn, false
+	}
+	used, err := p.advance(ctx, r.currentGraphQLReader(s.client, s.shared), s.shared.remaining, reserve)
+	if e.refreshView != nil && (used > 0 || err == nil) {
+		e.refreshView()
+	}
+	if deferred {
+		p.historyWideNext = true
+	}
+	// A legacy deferral may also arise after ordinary current work: the
+	// next sweep detects it and reserves a whole opportunity.
+	logger.Logger.Info("Current PR projection turn", zap.Int("allowance_used", used), zap.Bool("completed_without_refusal", err == nil))
+	if r.stopAfterCurrentTurn(ctx, err, !hasHistory, tiny, used) {
+		return historyStopped, true
+	}
+	if s.shared.remaining < s.fullBudget {
+		return historyResidualTurn, true
+	}
+	return historyWholeTurn, true
+}
+
+func (r *RunReconciler) stopAfterCurrentTurn(ctx context.Context, err error, historyEmpty, tiny bool, used int) bool {
+	if errors.Is(err, currentpr.ErrSharedBackoff) {
+		r.applyCurrentGraphQLBackoff(nil)
+		return true
+	}
+	if errors.Is(err, currentpr.ErrInvalidDispatchAccounting) || ctx.Err() != nil || r.externalTime().Before(r.retryAt) {
+		return true
+	}
+	return historyEmpty || (tiny && used > 0)
 }
 
 // runExternalTwoRequestTurn alternates whole ordinary allowances only at
@@ -275,13 +376,14 @@ func (r *RunReconciler) runExternalOrdinaryTurn(ctx context.Context, e *external
 // externalSweepScope shares one bounded transport and cache across the
 // independently scheduled lanes. None may create another API budget.
 type externalSweepScope struct {
-	now        time.Time
-	upper      int64
-	policy     database.ExternalCheckVerificationSchedule
-	client     *http.Client
-	shared     *cappedExternalCheckTransport
-	cache      *externalSweepCache
-	fullBudget int
+	now         time.Time
+	upper       int64
+	policy      database.ExternalCheckVerificationSchedule
+	client      *http.Client
+	shared      *cappedExternalCheckTransport
+	cache       *externalSweepCache
+	fullBudget  int
+	currentOnly bool
 }
 
 // serveExternalWide revalidates an exact deferred revision. Wide sweeps end
@@ -336,7 +438,7 @@ func (r *RunReconciler) runExternalPriority(ctx context.Context, e *externalChec
 	}
 	cache.register(r, priority)
 	priority = groupExternalPriorityCandidates(priority)
-	priorityBudget := &cappedExternalCheckTransport{next: shared, remaining: priorityLimit}
+	priorityBudget := &cappedExternalCheckTransport{next: shared, remaining: min(priorityLimit, shared.remaining)}
 	client.Transport = priorityBudget
 	for _, c := range priority {
 		if ctx.Err() != nil || r.externalTime().Before(r.retryAt) {

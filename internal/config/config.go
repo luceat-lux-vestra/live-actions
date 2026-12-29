@@ -33,6 +33,7 @@ type Vars struct {
 	RunReconciliationIntervalMinutes   int
 	RunReconciliationMinAgeMinutes     int
 	ExternalCheckReconciliationEnabled bool
+	ExternalCurrentPRGraphQLEnabled    bool
 
 	// WebhookTransport selects how GitHub deliveries reach this server.
 	// "http"      (default): the server only listens on POST /webhook and
@@ -88,6 +89,13 @@ func NewConfig() (*Config, error) {
 	if externalCheckReconciliation && runReconciliationToken == "" {
 		return nil, fmt.Errorf("external check verification requires an explicitly configured read-only reconciliation token with Checks and Pull requests read access")
 	}
+	externalCurrentPR, err := strconv.ParseBool(getEnvOrDefault("EXTERNAL_CURRENT_PR_GRAPHQL_ENABLED", "false"))
+	if err != nil {
+		return nil, fmt.Errorf("EXTERNAL_CURRENT_PR_GRAPHQL_ENABLED must be boolean")
+	}
+	if externalCurrentPR && (!externalCheckReconciliation || getEnvOrDefault("GITHUB_HOST", "github.com") != "github.com") {
+		return nil, fmt.Errorf("current PR GraphQL requires explicit public-GitHub external reconciliation")
+	}
 
 	runReconciliationInterval, runReconciliationMinAge := 15, 60
 	if runReconciliationToken != "" {
@@ -122,6 +130,7 @@ func NewConfig() (*Config, error) {
 		RunReconciliationIntervalMinutes:   runReconciliationInterval,
 		RunReconciliationMinAgeMinutes:     runReconciliationMinAge,
 		ExternalCheckReconciliationEnabled: externalCheckReconciliation,
+		ExternalCurrentPRGraphQLEnabled:    externalCurrentPR,
 
 		WebhookTransport: getEnvOrDefault("WEBHOOK_TRANSPORT", "http"),
 		GitHubToken:      os.Getenv("GITHUB_TOKEN"),

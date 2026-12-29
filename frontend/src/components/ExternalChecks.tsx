@@ -6,10 +6,12 @@ import { CommitStatusOverview } from './ExternalEvidenceOverview'
 import { ExternalActivityChart } from './ExternalActivityChart'
 import { ReviewActivityPanel } from './ReviewActivityPanel'
 import { useQueuedRefresh } from '../hooks/useQueuedRefresh'
+import { useCurrentPRProjection } from '../hooks/useCurrentPRProjection'
+import { CurrentPROverview, combinedCurrentOptions } from './CurrentPROverview'
 import { externalView, useHashNavigation } from '../hooks/useHashNavigation'
 import type { ActivitySource, CheckRunsView, CommitStatusesView, ExternalView } from '../hooks/useHashNavigation'
 import { getCheckRunOptions, getCheckRunStates, getCommitStatusStates, getExternalCheckSummary } from '../api/client'
-import type { CheckRunOption, CheckRunOptions, CheckRunState, CommitStatusState, ExternalActiveCheck, ExternalCurrentCheckSummary, ExternalCheckSummary } from '../api/types'
+import type { CurrentIdentityOption, CheckRunOptions, CheckRunState, CommitStatusState, ExternalActiveCheck, ExternalCurrentCheckSummary, ExternalCheckSummary } from '../api/types'
 
 // Match the API's Unicode code-point limit (HTML maxLength counts UTF-16).
 const contextCharacterLimit = 512
@@ -91,7 +93,7 @@ function CheckRow({ state, verification }: { state: CheckRunState; verification:
 function FilterSelect({ label, value, options, onChange }: {
   label: string
   value: string
-  options: CheckRunOption[]
+  options: CurrentIdentityOption[]
   onChange: (value: string) => void
 }) {
   return (
@@ -99,8 +101,8 @@ function FilterSelect({ label, value, options, onChange }: {
       {label}
       <select value={value} onChange={(e) => onChange(e.target.value)} className={filterClass}>
         <option value="0">All</option>
-        {value !== '0' && !options.some((option) => String(option.id) === value) && <option value={value}>ID {value}</option>}
-        {options.map((option) => <option key={option.id} value={String(option.id)}>{option.label} ({option.id})</option>)}
+        {value !== '0' && !options.some((option) => option.id === value) && <option value={value}>ID {value}</option>}
+        {options.map((option) => <option key={option.id} value={option.id}>{option.label} ({option.id})</option>)}
       </select>
     </label>
   )
@@ -177,7 +179,7 @@ function useCheckSummary({ ready, refreshSignal, connected }: LiveCheckProps, re
 function HistoryWarnings({ optionsUnavailable, truncated }: { optionsUnavailable: boolean; truncated: boolean }) {
   return <>
     {optionsUnavailable && <p role="status" className="text-xs text-amber-400">Filter choices could not be refreshed. Previously loaded choices remain available.</p>}
-    {truncated && <p role="status" className="text-xs text-amber-400">Filter choices are limited to 500 per category.</p>}
+    {truncated && <p role="status" className="text-xs text-amber-400">Retained filter choices are limited to 500 per category.</p>}
   </>
 }
 
@@ -200,7 +202,7 @@ function ReconciledChecks({ summary }: { summary: SummaryResult | null }) {
       : 'Verified current counts unavailable.'
   return (
     <section aria-label="Verified GitHub API checks" className="space-y-2">
-      <h2 className="text-sm font-semibold text-gray-200">Reconciled checks (GitHub API)</h2>
+      <h2 className="text-sm font-semibold text-gray-200">Retained check reconciliation (GitHub API)</h2>
       <p className="text-xs text-gray-400">Reconciles retained nonterminal check identities with fresh GitHub API snapshots. Open-PR running and pending require verified current-head membership; separate scope-unproven counts confirm API status only. Pending is not running. Coverage is partial: a bounded quota-aware sweep uses up to 40 sequential HTTP dispatches, or up to ten when rate-limit evidence is unavailable; a shared quota reserve can reduce this further. API state is not a review provider heartbeat, and checks never observed locally are outside this count.</p>
       {current ? <>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">
@@ -402,7 +404,7 @@ function useAppliedText(applied: string, restoration: number) {
 type ExternalViewUpdate = (current: ExternalView) => ExternalView
 type ChangeExternalView = (update: ExternalViewUpdate) => void
 
-function CheckRuns(props: LiveCheckProps & { view: CheckRunsView; restoration: number; onViewChange: ChangeExternalView }) {
+function CheckRuns(props: LiveCheckProps & { projectionRefreshSignal: number; view: CheckRunsView; restoration: number; onViewChange: ChangeExternalView }) {
   const { ready, refreshSignal, connected, view, onViewChange } = props
   const { repositoryId, appId, status, includeNative } = view
   const changeView = (update: (current: CheckRunsView) => CheckRunsView) =>
@@ -414,6 +416,8 @@ function CheckRuns(props: LiveCheckProps & { view: CheckRunsView; restoration: n
   const beforeId = cursors[cursors.length - 1]
   const key = JSON.stringify([repositoryId, appId, status, beforeId, includeNative])
   const { currentSummary, retrySummary } = useCheckSummary(props, repositoryId, appId, includeNative)
+  const projection = useCurrentPRProjection(ready, props.projectionRefreshSignal, connected, repositoryId, appId, includeNative)
+  const currentOptions = projection.current?.data.enabled ? projection.current.data : undefined
   const fetchPage = useCallback((signal: AbortSignal) =>
     getCheckRunStates({ repositoryId, appId, status, beforeId, includeNative }, signal),
   [repositoryId, appId, status, beforeId, includeNative])
@@ -431,7 +435,7 @@ function CheckRuns(props: LiveCheckProps & { view: CheckRunsView; restoration: n
     <section className="space-y-4">
       <p className="text-sm text-gray-400">
         Observed GitHub checks from any provider. Recognized native Actions checks are excluded by default on github.com; unclassified checks remain visible. These observations do not contribute to runner metrics.
-        Status reflects webhook evidence, not a verified live provider state. View an optional API snapshot for an individual nonterminal check; it never changes these observed counts.
+        Retained status reflects webhook evidence, not a verified live provider state. View an optional API snapshot for an individual nonterminal check; it never changes these observed counts.
       </p>
       <form className="flex flex-wrap items-end gap-3" onSubmit={(e) => {
         e.preventDefault()
@@ -439,11 +443,11 @@ function CheckRuns(props: LiveCheckProps & { view: CheckRunsView; restoration: n
         history.reset()
         changeView(current => ({ ...current, status: statusInput.trim() }))
       }}>
-        <FilterSelect label="Repository" value={repositoryId} options={options.repositories} onChange={(value) => {
+        <FilterSelect label="Repository" value={repositoryId} options={combinedCurrentOptions(options.repositories, currentOptions?.repository_options)} onChange={(value) => {
           history.reset()
           changeView(current => ({ ...current, repositoryId: value }))
         }} />
-        <FilterSelect label="Provider" value={appId} options={options.providers} onChange={(value) => {
+        <FilterSelect label="Provider" value={appId} options={combinedCurrentOptions(options.providers, currentOptions?.providers, true)} onChange={(value) => {
           history.reset()
           changeView(current => ({ ...current, appId: value }))
         }} />
@@ -462,6 +466,8 @@ function CheckRuns(props: LiveCheckProps & { view: CheckRunsView; restoration: n
           setStatusInput(''); history.reset(); changeView(() => externalView('checks'))
         }}>Clear filters</button>
       </form>
+      <CurrentPROverview projection={projection} source="checks" />
+      {currentOptions && <p className="text-xs text-gray-400">Provider choices combine retained evidence and up to 500 current sampled identities; missing choices are not proof of absence.</p>}
       <ReconciledChecks summary={currentSummary} />
       <ObservedCheckOverview summary={currentSummary} retry={retrySummary} />
       <ExternalActivityChart ready={ready} refreshSignal={refreshSignal} connected={connected} repositoryId={repositoryId} appId={appId} includeNative={includeNative} />
@@ -476,7 +482,7 @@ function CheckRuns(props: LiveCheckProps & { view: CheckRunsView; restoration: n
   )
 }
 
-function CommitStatuses(props: LiveCheckProps & { view: CommitStatusesView; restoration: number; onViewChange: ChangeExternalView }) {
+function CommitStatuses(props: LiveCheckProps & { projectionRefreshSignal: number; view: CommitStatusesView; restoration: number; onViewChange: ChangeExternalView }) {
   const { ready, refreshSignal, connected, view, onViewChange } = props
   const { repositoryId, contextName, stateFilter } = view
   const changeView = (update: (current: CommitStatusesView) => CommitStatusesView) =>
@@ -494,18 +500,20 @@ function CommitStatuses(props: LiveCheckProps & { view: CommitStatusesView; rest
     getCommitStatusStates({ repositoryId, context: contextName, state: stateFilter, beforeId }, signal),
   [repositoryId, contextName, stateFilter, beforeId])
   const { current, options, optionsUnavailable, retry } = useObservationPage(props, key, fetchPage, 'Could not load commit statuses.')
+  const projection = useCurrentPRProjection(ready, props.projectionRefreshSignal, connected, repositoryId, '0', false)
+  const currentOptions = projection.current?.data.enabled ? projection.current.data : undefined
 
   return (
     <section className="space-y-4">
       <p className="text-sm text-gray-400">
-        Latest observed publication per repository, commit and context. The context and sender are not verified provider identities.
+        Retained status history records the latest observed publication per repository, commit and context. The context and sender are not verified provider identities.
       </p>
       <form className="flex flex-wrap items-end gap-3" onSubmit={(e) => {
         e.preventDefault()
         if (filtersTooLong) return
         history.reset(); changeView(current => ({ ...current, contextName: contextInput.trim() ? contextInput : '', stateFilter: stateInput.trim() }))
       }}>
-        <FilterSelect label="Repository" value={repositoryId} options={options.repositories} onChange={(value) => {
+        <FilterSelect label="Repository" value={repositoryId} options={combinedCurrentOptions(options.repositories, currentOptions?.repository_options)} onChange={(value) => {
           history.reset(); changeView(current => ({ ...current, repositoryId: value }))
         }} />
         <label className="flex flex-col gap-1 text-xs text-gray-400">
@@ -523,6 +531,7 @@ function CommitStatuses(props: LiveCheckProps & { view: CommitStatusesView; rest
           setContextInput(''); setStateInput(''); history.reset(); changeView(() => externalView('statuses'))
         }}>Clear filters</button>
       </form>
+      <CurrentPROverview projection={projection} source="statuses" />
       <CommitStatusOverview ready={ready} refreshSignal={refreshSignal} connected={connected} repositoryId={repositoryId} contextName={contextName} />
       <HistoryWarnings optionsUnavailable={optionsUnavailable} truncated={options.truncated} />
       <HistoryStatus current={current} loading="Loading commit statuses…" retry={retry} />
@@ -543,9 +552,10 @@ const activitySources: { id: ActivitySource; label: string }[] = [
 ]
 
 function ActivityPanel({ view, props, restoration, onViewChange }: { view: ExternalView; props: ExternalChecksProps; restoration: number; onViewChange: ChangeExternalView }) {
+  const projectionRefreshSignal = props.refreshSignal + (props.statusRefreshSignal ?? 0)
   switch (view.source) {
-    case 'checks': return <CheckRuns {...props} view={view} restoration={restoration} onViewChange={onViewChange} />
-    case 'statuses': return <CommitStatuses {...props} view={view} restoration={restoration} onViewChange={onViewChange} refreshSignal={props.statusRefreshSignal ?? props.refreshSignal} />
+    case 'checks': return <CheckRuns {...props} projectionRefreshSignal={projectionRefreshSignal} view={view} restoration={restoration} onViewChange={onViewChange} />
+    case 'statuses': return <CommitStatuses {...props} projectionRefreshSignal={projectionRefreshSignal} view={view} restoration={restoration} onViewChange={onViewChange} refreshSignal={props.statusRefreshSignal ?? props.refreshSignal} />
     case 'reviews': return <ReviewActivityPanel {...props} restoration={restoration} refreshSignal={props.reviewRefreshSignal ?? props.refreshSignal} />
     default: return null
   }
