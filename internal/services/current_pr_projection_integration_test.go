@@ -1047,6 +1047,8 @@ func TestCurrentGraphQLHTTPBackoffRequiresQualifiedResetAndSharedClock(t *testin
 		{name: "duplicated category", status: 429, resource: []string{"graphql", "graphql"}, remaining: []string{"0"}, reset: []string{primaryReset}, want: 15 * time.Minute},
 		{name: "duplicated remaining", status: 429, resource: []string{"graphql"}, remaining: []string{"0", "0"}, reset: []string{primaryReset}, want: 15 * time.Minute},
 		{name: "duplicated reset", status: 429, resource: []string{"graphql"}, remaining: []string{"0"}, reset: []string{primaryReset, primaryReset}, want: 15 * time.Minute},
+		{name: "exact shared reset horizon", status: 429, resource: []string{"graphql"}, remaining: []string{"0"}, reset: []string{strconv.FormatInt(now.Add(2*time.Hour).Unix(), 10)}, want: 2 * time.Hour},
+		{name: "over shared reset horizon", status: 429, resource: []string{"graphql"}, remaining: []string{"0"}, reset: []string{strconv.FormatInt(now.Add(2*time.Hour+time.Second).Unix(), 10)}, want: 15 * time.Minute},
 		{name: "far-future reset", status: 429, resource: []string{"graphql"}, remaining: []string{"0"}, reset: []string{farReset}, want: 15 * time.Minute},
 		{name: "nonzero remaining cannot extend", status: 429, resource: []string{"graphql"}, remaining: []string{"7"}, reset: []string{primaryReset}, want: 15 * time.Minute},
 		{name: "retry-after longer than qualified reset", status: 503, retry: []string{"3600"}, resource: []string{"graphql"}, remaining: []string{"0"}, reset: []string{primaryReset}, want: time.Hour},

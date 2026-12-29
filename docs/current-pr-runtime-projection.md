@@ -32,7 +32,15 @@ observation cannot clear that latch. Only a distinct new reset can restore
 expanded authority after the prior qualified reset has elapsed. A live,
 untrusted window may use one cold alias in a later turn only when the points
 above reserve cover its retained observed cost; this does not restore
-expansion. Absent or expired evidence may still use a bounded cold discovery.
+expansion. Body and exhausted-header reset timestamps share the existing
+two-hour plausibility bound for the hourly GitHub primary rate window. A
+farther body reset cannot establish or extend a qualified anchor, but its
+typed remaining, limit and cost can still tighten an existing window. If
+there is no live qualified anchor, retain the numeric bounds as untrusted
+evidence for at most two hours locally, without treating that deadline as a
+provider reset. Repeated implausible observations cannot extend that hold;
+the first plausible actual reset carries its live numeric bounds forward.
+Absent or expired evidence may still use a bounded cold discovery.
 Shared HTTP 403/429
 rate-limit evidence, explicit Retry-After or GraphQL HTTP 200 rate errors
 stop the shared turn. These GraphQL rate-limit and explicit-hint refusal

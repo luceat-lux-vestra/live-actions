@@ -561,6 +561,11 @@ func (h Head) qualifiedCounts(excludeNative bool) (running, pending, terminal, s
 	return
 }
 
+// PrimaryResetHorizon is the conservative plausibility bound for the
+// hourly GitHub GraphQL quota reset, shared by body and exhausted headers.
+// It is not an inferred provider reset or permission to replenish points.
+const PrimaryResetHorizon = 2 * time.Hour
+
 type RateEvidence struct {
 	Cost, Limit, Remaining int
 	ResetAt                time.Time

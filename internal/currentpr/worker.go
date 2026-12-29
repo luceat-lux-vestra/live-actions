@@ -175,14 +175,15 @@ type Worker struct {
 	finalizedStatuses map[int64]*generation
 	// Ordinary dispatched refusals rotate their repositories behind other
 	// eligible tasks, without retrying a request in the failed turn.
-	refused            map[int64]bool
-	cursor             int64
-	rate               RateEvidence
-	rateWindowAnchor   time.Time
-	rateWindowDisputed bool
-	rateTrusted        bool
-	mixedRate          bool
-	rateCostCeiling    int
+	refused             map[int64]bool
+	cursor              int64
+	rate                RateEvidence
+	rateWindowAnchor    time.Time
+	rateWindowDisputed  bool
+	rateUnanchoredUntil time.Time
+	rateTrusted         bool
+	mixedRate           bool
+	rateCostCeiling     int
 }
 
 func repoScope(inv database.CurrentPRRepositoryInventory) (map[int64]database.CurrentPRRepository, int, bool) {
@@ -422,29 +423,61 @@ func (w *Worker) observeRate(body []byte, now time.Time) bool {
 		w.rateTrusted = false
 		return false
 	}
+	if newRate.ResetAt.After(now.Add(PrimaryResetHorizon)) {
+		w.retainImplausibleRate(newRate, now)
+		return false
+	}
 	qualified := w.matchesRateWindow(newRate.ResetAt)
 	if !w.rate.ResetAt.After(now) && !qualified {
-		// Only a distinct reset after the prior qualified window has
-		// elapsed may establish new point authority.
+		// Only a distinct plausible reset after the prior qualified
+		// window has elapsed may establish new point authority. When
+		// the prior numeric evidence has no qualified anchor, carry its
+		// conservative bounds into the first plausible actual window.
+		if w.unanchoredRateLive(now) {
+			w.mergeRateBounds(&newRate)
+		} else {
+			w.mixedRate = false
+			w.rateCostCeiling = 0
+		}
 		w.rateWindowAnchor = newRate.ResetAt
 		w.rateWindowDisputed = false
-		w.mixedRate = false
-		w.rateCostCeiling = 0
+		w.rateUnanchoredUntil = time.Time{}
 	} else {
 		w.mergeOverlappingRate(&newRate, qualified)
 		// A later matching observation does not disprove an earlier
 		// contradictory reset. Keep the window disputed until rollover.
 		w.rateWindowDisputed = w.rateWindowDisputed || !qualified
-		if w.rateWindowDisputed || w.mixedRate {
-			w.rate = newRate
-			w.rateTrusted = false
-			return false
-		}
 	}
 	w.rateCostCeiling = max(w.rateCostCeiling, newRate.Cost)
 	w.rate = newRate
-	w.rateTrusted = true
-	return newRate.reserveAvailable(now)
+	w.rateTrusted = !w.rateWindowDisputed && !w.mixedRate
+	return w.rateTrusted && newRate.reserveAvailable(now)
+}
+
+// Without a qualified actual reset, retain typed numeric bounds only for a
+// bounded local hold. Repetition cannot extend it or create a fake anchor.
+func (w *Worker) unanchoredRateLive(now time.Time) bool {
+	return w.rateWindowAnchor.IsZero() && w.rateUnanchoredUntil.After(now)
+}
+
+func (w *Worker) retainImplausibleRate(next RateEvidence, now time.Time) {
+	w.rateTrusted = false
+	if w.rate.ResetAt.After(now) {
+		w.mergeOverlappingRate(&next, false)
+		w.rateWindowDisputed = true
+	} else {
+		if w.unanchoredRateLive(now) {
+			w.mergeRateBounds(&next)
+		} else {
+			w.mixedRate = false
+			w.rateCostCeiling = next.Cost
+			w.rateUnanchoredUntil = now.Add(PrimaryResetHorizon)
+		}
+		w.rateWindowAnchor = time.Time{}
+		w.rateWindowDisputed = false
+		next.ResetAt = time.Time{}
+	}
+	w.rate = next
 }
 
 func (w *Worker) matchesRateWindow(reset time.Time) bool {
@@ -458,13 +491,17 @@ func (w *Worker) matchesRateWindow(reset time.Time) bool {
 // limit latch or observed maximum cost. A larger discrepancy may tighten
 // those bounds, but cannot extend the qualified expiry or enable expansion.
 func (w *Worker) mergeOverlappingRate(next *RateEvidence, qualified bool) {
+	w.mergeRateBounds(next)
+	if !qualified || next.ResetAt.Before(w.rate.ResetAt) {
+		next.ResetAt = w.rate.ResetAt
+	}
+}
+
+func (w *Worker) mergeRateBounds(next *RateEvidence) {
 	next.Remaining = min(next.Remaining, w.rate.Remaining)
 	w.mixedRate = w.mixedRate || next.Limit != w.rate.Limit
 	next.Limit = max(next.Limit, w.rate.Limit)
 	w.rateCostCeiling = max(w.rateCostCeiling, next.Cost)
-	if !qualified || next.ResetAt.Before(w.rate.ResetAt) {
-		next.ResetAt = w.rate.ResetAt
-	}
 }
 
 // Advance operates on one owner's single shared wire turn with caller-held
@@ -516,7 +553,8 @@ func (w *Worker) Advance(ctx context.Context, inv database.CurrentPRRepositoryIn
 }
 
 func (w *Worker) aliasAllowance(now time.Time, used int) int {
-	if w.rate.valid(now) {
+	liveRate := w.rate.valid(now)
+	if liveRate || w.unanchoredRateLive(now) {
 		available := w.rate.Remaining - max(100, w.rate.Limit/5)
 		cost := max(1, w.rateCostCeiling)
 		// A new turn must not grant even a cold alias if known live
@@ -524,7 +562,7 @@ func (w *Worker) aliasAllowance(now time.Time, used int) int {
 		if available < cost {
 			return 0
 		}
-		if w.rateTrusted {
+		if liveRate && w.rateTrusted {
 			// Conservative planning allowance from actual sampled cost,
 			// not a promise of future provider charging.
 			return min(maxAliases, available/cost)
