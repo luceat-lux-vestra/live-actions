@@ -168,9 +168,11 @@ func (g *generation) coverageComplete() bool {
 
 type Worker struct {
 	pending, finished map[int64]*generation
-	// Completed status evidence is independent of the app-ownership
-	// classification. These immutable generations retain their original age.
-	statusFallback map[int64]*generation
+	// The finalized check and status lanes share immutable generations
+	// when both were sampled together, but their publication eligibility
+	// is independent. A contradiction cannot leave the affected lane
+	// qualified while an unrelated HEAD/page is still being refreshed.
+	finalizedStatuses map[int64]*generation
 	// Ordinary dispatched refusals rotate their repositories behind other
 	// eligible tasks, without retrying a request in the failed turn.
 	refused         map[int64]bool
@@ -218,6 +220,9 @@ func (w *Worker) reconcileScope(repos map[int64]database.CurrentPRRepository, no
 		w.pending = map[int64]*generation{}
 		w.finished = map[int64]*generation{}
 	}
+	if w.finalizedStatuses == nil {
+		w.finalizedStatuses = map[int64]*generation{}
+	}
 	for id, g := range w.pending {
 		r, ok := repos[id]
 		if !ok || r != g.record || now.Before(g.started) || now.Sub(g.started) >= ttl {
@@ -231,10 +236,10 @@ func (w *Worker) reconcileScope(repos map[int64]database.CurrentPRRepository, no
 			delete(w.finished, id)
 		}
 	}
-	for id, g := range w.statusFallback {
+	for id, g := range w.finalizedStatuses {
 		r, ok := repos[id]
 		if !ok || !g.fresh(r, now, ttl) {
-			delete(w.statusFallback, id)
+			delete(w.finalizedStatuses, id)
 		}
 	}
 	for id := range w.refused {
@@ -395,10 +400,10 @@ func (w *Worker) finish(now time.Time, done map[int64]bool) {
 		if g.completeWork() {
 			g.rejectRepeatedNodes()
 			g.finished = now
+			// A newly finalized sample supersedes both prior lanes,
+			// even when it is explicitly incomplete.
 			w.finished[id] = g
-			// A newly finalized sample supersedes the prior status-only
-			// observation, even when it is explicitly incomplete.
-			delete(w.statusFallback, id)
+			w.finalizedStatuses[id] = g
 			delete(w.refused, id)
 			delete(w.pending, id)
 			w.cursor = id
@@ -565,10 +570,7 @@ func (w *Worker) applyQualifiedBatch(tasks []task, heads bool, request BatchRequ
 				_ = t.head.add(data, t.head.pages.next, receipts)
 			}
 			t.repo.enforceEvidenceCap()
-			if previous := w.statusFallback[t.record.ID]; previous != nil &&
-				(t.repo.inventory.Failed || conflictsWithStatusHead(previous.heads[t.head.SHA], t.head)) {
-				delete(w.statusFallback, t.record.ID)
-			}
+			w.invalidateFinalizedForHead(t)
 			continue
 		}
 		if len(data) == 0 {
@@ -576,21 +578,46 @@ func (w *Worker) applyQualifiedBatch(tasks []task, heads bool, request BatchRequ
 		} else {
 			_ = t.repo.inventory.add(data, t.repo.inventory.pages.next)
 		}
-		if previous := w.statusFallback[t.record.ID]; previous != nil && conflictsWithStatusInventory(previous.inventory, t.repo.inventory) {
-			delete(w.statusFallback, t.record.ID)
-		}
 		if t.repo.inventory.Failed || t.repo.inventory.pages.done {
 			t.repo.setupHeads()
 		}
+		w.invalidateFinalizedForInventory(t)
 	}
 }
 
-// A qualified new positive association that was not in the prior complete
-// inventory invalidates the older status sample immediately, even before the
-// new generation is finalized. A complete new list must also retain all old
-// associations. Unknown fork membership invalidates rather than infers scope.
-func conflictsWithStatusInventory(old, current Inventory) bool {
-	if current.Failed || current.UnknownAssociations > 0 || !current.Want.exact(old.Want) {
+// Invalidate only the affected prior publications, never mutate a finalized
+// generation that may already be read by an API caller. The next immutable
+// View publishes the removal at the bounded turn boundary even when another
+// HEAD or page is still unfinished. Whole-request refusal supplies no new
+// source observation, so it does not reach either invalidation helper.
+func (w *Worker) invalidateFinalizedForInventory(t task) {
+	id := t.record.ID
+	if previous := w.finished[id]; previous != nil && conflictsWithInventory(previous.inventory, t.repo.inventory) {
+		delete(w.finished, id)
+	}
+	if previous := w.finalizedStatuses[id]; previous != nil && conflictsWithInventory(previous.inventory, t.repo.inventory) {
+		delete(w.finalizedStatuses, id)
+	}
+}
+
+func (w *Worker) invalidateFinalizedForHead(t task) {
+	id := t.record.ID
+	if previous := w.finished[id]; previous != nil &&
+		(t.repo.inventory.Failed || conflictsWithCheckHead(previous.heads[t.head.SHA], t.head)) {
+		delete(w.finished, id)
+	}
+	if previous := w.finalizedStatuses[id]; previous != nil &&
+		(t.repo.inventory.Failed || conflictsWithStatusHead(previous.heads[t.head.SHA], t.head)) {
+		delete(w.finalizedStatuses, id)
+	}
+}
+
+// A qualified new total or association invalidates an older sample before
+// the new generation is finalized. A complete new list must also retain all
+// old associations. Unknown fork membership invalidates rather than infers scope.
+func conflictsWithInventory(old, current Inventory) bool {
+	if current.Failed || current.UnknownAssociations > 0 || !current.Want.exact(old.Want) ||
+		(current.pages.started && old.pages.started && current.pages.total != old.pages.total) {
 		return true
 	}
 	for sha, numbers := range current.Heads {
@@ -609,6 +636,25 @@ func conflictsWithStatusInventory(old, current Inventory) bool {
 		}
 	}
 	return current.complete() && len(current.Numbers) != len(old.Numbers)
+}
+
+// A newly accepted check total or row differing from the prior exact HEAD
+// invalidates only the check lane. Invalid HEAD evidence affects both lanes.
+func conflictsWithCheckHead(old, current *Head) bool {
+	if old == nil || current.Failed || !current.Want.exact(old.Want) ||
+		current.totalChecks != old.totalChecks {
+		return true
+	}
+	prior := map[string]CheckSample{}
+	for _, row := range old.Rows {
+		prior[row.NodeID] = row
+	}
+	for _, row := range current.Rows {
+		if previous, ok := prior[row.NodeID]; !ok || previous != row {
+			return true
+		}
+	}
+	return current.pages.done && len(current.Rows) != len(old.Rows)
 }
 
 // The accepted HEAD count is evidence even on a check-only first page.
@@ -653,14 +699,9 @@ func (g *generation) statusesComplete() bool {
 // generations. Independently complete immutable status samples remain at
 // their original revision and age until superseded, contradicted, or expired.
 func (w *Worker) ResetOwnership() {
-	if w.statusFallback == nil {
-		w.statusFallback = map[int64]*generation{}
-	}
-	for id, g := range w.finished {
-		if g.statusesComplete() {
-			w.statusFallback[id] = g
-		} else {
-			delete(w.statusFallback, id)
+	for id, g := range w.finalizedStatuses {
+		if !g.statusesComplete() {
+			delete(w.finalizedStatuses, id)
 		}
 	}
 	w.pending, w.finished, w.refused = nil, nil, nil
@@ -678,12 +719,11 @@ type View struct {
 func (w *Worker) View() *View {
 	finished := map[int64]*generation{}
 	statuses := map[int64]*generation{}
-	for id, g := range w.statusFallback {
+	for id, g := range w.finalizedStatuses {
 		statuses[id] = g
 	}
 	for id, g := range w.finished {
 		finished[id] = g
-		statuses[id] = g
 	}
 	return &View{finished: finished, statuses: statuses}
 }

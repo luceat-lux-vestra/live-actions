@@ -27,9 +27,10 @@ rate-limit evidence, explicit Retry-After or GraphQL HTTP 200 rate errors
 stop the shared turn. A typed HTTP 200 global refusal preserves at least
 the shared minimum stop, even if its category header is unusable; only
 a qualified exhausted GraphQL reset can extend that window. Unusable
-response evidence revokes expansion; impossible physical accounting
-invalidates the whole turn. An unknown or exhausted
-GraphQL quota never leads to a new token or unconstrained extra worker.
+response evidence revokes expansion; an omitted or null requested rate-limit
+field invalidates batch alias qualification as well. Impossible physical
+accounting invalidates the whole turn. An unknown or exhausted GraphQL quota
+never leads to a new token or unconstrained extra worker.
 
 Current open-HEAD work precedes ordinary retained-history work. Keep a
 bounded four-request history reservation (when the total can reasonably
@@ -55,11 +56,16 @@ numeric ID and exact slug must match admitted ownership. Unrelated app
 metadata changes do not invalidate native ownership proof. Changed or
 expired native ownership evidence invalidates completed check coverage until
 reacquired. Independently qualified status-only samples may survive that
-reset at their exact admitted repository revision and original age; they
-are invalidated by changed identity, PR/HEAD/status population or evidence,
-explicitly invalid new evidence, a superseding completed generation, or
-original TTL expiry. Ordinary whole-request refusal supplies no replacement
-evidence. Exact terminal native skipped row timing exception is as in the
+reset at their exact admitted repository revision and original age. During
+normal or ownership-recovery refresh, newly accepted contradictory repository
+or PR/HEAD population evidence invalidates both old lanes. Contradictory HEAD
+check/status totals or rows invalidate their affected prior lane; explicitly
+invalid HEAD evidence invalidates both. The next bounded-turn immutable
+publication reflects those removals before any unfinished generation can
+qualify, retaining only consistent prior lanes at their original age. A
+superseding completed sample or original TTL expiry also retires old evidence.
+Ordinary whole-request refusal supplies no replacement evidence. Exact
+terminal native skipped row timing exception is as in the
 independently reviewed source prototype: identity/lifecycle only, timing
 unavailable, no duration. The timing-unavailable count is scoped to the
 selected app/native check population.

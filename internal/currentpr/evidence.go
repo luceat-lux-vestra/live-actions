@@ -76,6 +76,13 @@ func qualifiedAliases(raw []byte, expected []string) (map[string]json.RawMessage
 	if e.Data == nil {
 		return nil, unverified
 	}
+	// The fixed request includes rateLimit alongside every alias. An
+	// omitted/null field is an incomplete batch, not a qualified empty
+	// repository; valid low-point responses still qualify their aliases.
+	rateLimit := bytes.TrimSpace(e.Data["rateLimit"])
+	if len(rateLimit) == 0 || bytes.Equal(rateLimit, []byte("null")) {
+		return nil, unverified
+	}
 	allowed := map[string]bool{"rateLimit": true}
 	output := map[string]json.RawMessage{}
 	for _, alias := range expected {

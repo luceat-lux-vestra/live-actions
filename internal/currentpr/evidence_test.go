@@ -65,16 +65,18 @@ func headPage(t *testing.T, r Repo, oid string, checkCount, statusCount int, nex
 
 func TestAliasPartialErrorsAndBigIDs(t *testing.T) {
 	aliases := []string{"r0", "r1", "r2", "r3"}
-	e := []byte(`{"data":{"r0":{"ok":true},"r1":{"partial":true},"r2":null},"errors":[{"path":["r1","pullRequests"]}]}`)
+	e := []byte(`{"data":{"rateLimit":{"cost":1,"limit":5000,"remaining":4999,"resetAt":"2026-01-02T01:00:00Z"},"r0":{"ok":true},"r1":{"partial":true},"r2":null},"errors":[{"path":["r1","pullRequests"]}]}`)
 	got, err := qualifiedAliases(e, aliases)
 	if err != nil || len(got) != 1 || got["r0"] == nil {
 		t.Fatalf("%v %v", got, err)
 	}
 	for _, invalid := range []string{
-		`{"data":{"r0":{}},"errors":[{"message":"no path"}]}`,
-		`{"data":{"r0":{}},"errors":[{"path":["unexpected"]}]}`,
-		`{"data":{"r0":{}},"errors":[{"path":["rateLimit"]}]}`,
-		`{"data":{"newAlias":{}}}`,
+		`{"data":{"rateLimit":{"cost":1,"limit":5000,"remaining":4999,"resetAt":"2026-01-02T01:00:00Z"},"r0":{}},"errors":[{"message":"no path"}]}`,
+		`{"data":{"rateLimit":{"cost":1,"limit":5000,"remaining":4999,"resetAt":"2026-01-02T01:00:00Z"},"r0":{}},"errors":[{"path":["unexpected"]}]}`,
+		`{"data":{"rateLimit":{"cost":1,"limit":5000,"remaining":4999,"resetAt":"2026-01-02T01:00:00Z"},"r0":{}},"errors":[{"path":["rateLimit"]}]}`,
+		`{"data":{"rateLimit":{"cost":1,"limit":5000,"remaining":4999,"resetAt":"2026-01-02T01:00:00Z"},"newAlias":{}}}`,
+		`{"data":{"r0":{}}}`,
+		`{"data":{"rateLimit":null,"r0":{}}}`,
 	} {
 		if _, err := qualifiedAliases([]byte(invalid), aliases); err == nil {
 			t.Fatalf("accepted %s", invalid)

@@ -646,3 +646,72 @@ func TestCurrentPRGraphQLBodyBackoffHeaderQualification(t *testing.T) {
 		})
 	}
 }
+
+func TestCurrentPRIntegratedProactiveScopeContradictionPublishesUnknownBeforeNewHead(t *testing.T) {
+	db, count := testProjectionDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	logical := now
+	e := models.CommitStatusEvent{ID: 1, Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, SHA: fmt.Sprintf("%040x", 10000), Context: "admitted", State: "pending", CreatedAt: now}
+	_, err := db.StoreCommitStatusObservation(ctx, e, "fixture", now)
+	require.NoError(t, err)
+	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	r.externalClock = func() time.Time { return logical }
+	r.externalDispatchWait = func(context.Context, time.Duration) error { return nil }
+	require.NoError(t, r.EnableExternalCheckVerification(db))
+	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, r.EnableCurrentPRProjection(p))
+	r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
+	graph, head, remaining := 0, 10000, 4900
+	rateOrigin := now
+	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+		require.Equal(t, http.MethodPost, req.Method, "status-only inventory has no retained check lookup")
+		graph++
+		body := syntheticGraphQLResponse(t, req, map[int][]int{1: {head}}, rateOrigin, remaining)
+		return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+	})
+	r.sweepExternalChecks(ctx)
+	require.Equal(t, 2, graph)
+	before, err := p.Summary(ctx, 0, 0, true)
+	require.NoError(t, err)
+	require.True(t, before.Checks.Complete)
+	require.Equal(t, 1, before.Checks.Running)
+	require.True(t, before.Statuses.Complete)
+	require.Equal(t, 1, before.Statuses.Pending)
+
+	// Proactively refresh while old samples remain before original TTL.
+	// A changed open HEAD is accepted, then exhausted GraphQL allowance
+	// forbids the new HEAD rollup. API must publish unknown, not old data.
+	logical = now.Add(15 * time.Minute)
+	head, remaining = 10001, 1000
+	r.sweepExternalChecks(ctx)
+	require.Equal(t, 3, graph, "only the changed inventory page may be sampled")
+	after, err := p.Summary(ctx, 0, 0, true)
+	require.NoError(t, err)
+	want := currentpr.Coverage{Repositories: 1, UnknownRepositories: 1}
+	require.Equal(t, want, after.Checks)
+	require.Equal(t, want, after.Statuses)
+	require.Empty(t, after.Active)
+	require.Empty(t, after.PendingStatuses)
+	require.Equal(t, 3, graph, "local summary never initiates provider dispatch")
+
+	// New provider quota window permits an independently fresh sample.
+	logical = now.Add(time.Hour + time.Second)
+	rateOrigin, remaining = logical, 4900
+	r.sweepExternalChecks(ctx)
+	require.Equal(t, 5, graph)
+	recovered, err := p.Summary(ctx, 0, 0, true)
+	require.NoError(t, err)
+	require.True(t, recovered.Checks.Complete)
+	require.True(t, recovered.Statuses.Complete)
+	require.Equal(t, 1, recovered.Checks.Running)
+	require.Zero(t, recovered.Statuses.Pending)
+	require.Len(t, recovered.Active, 1)
+	require.Equal(t, fmt.Sprintf("%040x", 10001), recovered.Active[0].HeadSHA)
+	require.Equal(t, 1, count("commit_status_observations"))
+	require.Zero(t, count("check_run_observations"))
+	require.Zero(t, count("external_check_verifications"))
+	require.Zero(t, count("workflow_runs"))
+}

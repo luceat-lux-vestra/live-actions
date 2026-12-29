@@ -47,8 +47,14 @@ function useObservedProjectionAge(current: ProjectionResult | null, setResult: D
   useEffect(() => {
     if (!current?.data.enabled) return
     const data = current.data
-    const elapsed = advanceAge(current.age).elapsed
-    const times = [data.checks, data.commit_statuses].map(c => remainingSampleTime(data, c, elapsed)).filter(t => t > 0)
+    const age = advanceAge(current.age)
+    // A sample can cross its deadline after render but before effect setup.
+    // Commit that expiry before deciding whether any observer is needed.
+    if (crossedExpiry(data, current.age, age)) {
+      setResult(previous => previous === current ? { ...previous, age } : previous)
+      return
+    }
+    const times = [data.checks, data.commit_statuses].map(c => remainingSampleTime(data, c, age.elapsed)).filter(t => t > 0)
     if (times.length === 0) return
     const observe = () => setResult(previous => previous === current ? { ...previous, age: advanceAge(previous.age) } : previous)
     // Resume events re-evaluate local freshness immediately. The bounded

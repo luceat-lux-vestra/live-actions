@@ -460,7 +460,7 @@ func TestCurrentGraphQLStatusFallbackConflictingOpaqueRepositoryIdentity(t *test
 	if err := current.add(repoPage(t, changed, 1, false, "", changedPull), ""); err != nil {
 		t.Fatal(err)
 	}
-	if !old.complete() || !current.complete() || !conflictsWithStatusInventory(old, current) || conflictsWithStatusInventory(old, old) {
+	if !old.complete() || !current.complete() || !conflictsWithInventory(old, current) || conflictsWithInventory(old, old) {
 		t.Fatal("same numeric identity with contradictory opaque repo must invalidate fallback")
 	}
 }
