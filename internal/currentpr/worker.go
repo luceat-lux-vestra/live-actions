@@ -474,9 +474,7 @@ func (w *Worker) Advance(ctx context.Context, inv database.CurrentPRRepositoryIn
 		before := used
 		used, qualified, canContinue, err = w.readQualifiedBatch(ctx, read, request, wireBudget, reserve, used, clock)
 		if err != nil {
-			if used > before && ctx.Err() == nil && !errors.Is(err, ErrSharedBackoff) && !errors.Is(err, ErrInvalidDispatchAccounting) {
-				w.rotateRefusedTasks(tasks)
-			}
+			w.rotateDispatchedOrdinaryRefusal(ctx, before, used, err, tasks)
 			return used, err
 		}
 		w.applyQualifiedBatch(tasks, heads, request, qualified, receipts)
@@ -542,7 +540,13 @@ func (w *Worker) readQualifiedBatch(ctx context.Context, read BoundedReader, req
 	return used, qualified, canContinue, nil
 }
 
-func (w *Worker) rotateRefusedTasks(tasks []task) {
+// rotateDispatchedOrdinaryRefusal keeps refusal classification and task
+// rotation together. A shared stop, cancellation, impossible accounting or
+// a request that was never delegated is not an ordinary repository refusal.
+func (w *Worker) rotateDispatchedOrdinaryRefusal(ctx context.Context, before, used int, err error, tasks []task) {
+	if !(used > before && ctx.Err() == nil && !errors.Is(err, ErrSharedBackoff) && !errors.Is(err, ErrInvalidDispatchAccounting)) {
+		return
+	}
 	if w.refused == nil {
 		w.refused = map[int64]bool{}
 	}

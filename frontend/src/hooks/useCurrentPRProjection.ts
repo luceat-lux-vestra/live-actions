@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import type { Dispatch, SetStateAction } from 'react'
 import { getCurrentPRSummary } from '../api/client'
 import type { CurrentPRCoverage, CurrentPRSummary } from '../api/types'
 import { useQueuedRefresh } from './useQueuedRefresh'
@@ -34,25 +35,8 @@ function crossedExpiry(data: EnabledSummary, previous: SampleAge, next: SampleAg
   })
 }
 
-export function useCurrentPRProjection(ready: boolean, refreshSignal: number, connected: boolean, repositoryId: string, appId: string, includeNative: boolean) {
-  const key = JSON.stringify([repositoryId, appId, includeNative])
-  const [result, setResult] = useState<ProjectionResult | null>(null)
-  const [errorKey, setErrorKey] = useState<string | null>(null)
-  const [retry, setRetry] = useState(0)
-  const load = useCallback(async (signal: AbortSignal) => {
-    const requestedAt = readClock()
-    try {
-      const data = await getCurrentPRSummary(repositoryId, appId, includeNative, signal)
-      if (!signal.aborted) {
-        setResult({ key, data, age: { elapsed: 0, observedAt: requestedAt } })
-        setErrorKey(null)
-      }
-    } catch {
-      if (!signal.aborted) setErrorKey(key)
-    }
-  }, [key, repositoryId, appId, includeNative])
-  useQueuedRefresh(ready, load, refreshSignal, connected, retry)
-  const current = ready && result?.key === key && errorKey !== key ? result : null
+// Observe local age separately from the projection request lifecycle.
+function useObservedProjectionAge(current: ProjectionResult | null, setResult: Dispatch<SetStateAction<ProjectionResult | null>>) {
   const observedAge = current?.data.enabled ? advanceAge(current.age) : null
   // Expiry observed by an unrelated render is also irreversible for this
   // generation. The guarded adjustment converges before children render.
@@ -80,7 +64,30 @@ export function useCurrentPRProjection(ready: boolean, refreshSignal: number, co
       window.removeEventListener('pageshow', observe)
       document.removeEventListener('visibilitychange', observe)
     }
-  }, [current])
-  return { current: current && observedAge ? { ...current, age: observedAge } : current, error: errorKey === key, retry: () => setRetry(n => n + 1) }
+  }, [current, setResult])
+  return current && observedAge ? { ...current, age: observedAge } : current
+}
+
+export function useCurrentPRProjection(ready: boolean, refreshSignal: number, connected: boolean, repositoryId: string, appId: string, includeNative: boolean) {
+  const key = JSON.stringify([repositoryId, appId, includeNative])
+  const [result, setResult] = useState<ProjectionResult | null>(null)
+  const [errorKey, setErrorKey] = useState<string | null>(null)
+  const [retry, setRetry] = useState(0)
+  const load = useCallback(async (signal: AbortSignal) => {
+    const requestedAt = readClock()
+    try {
+      const data = await getCurrentPRSummary(repositoryId, appId, includeNative, signal)
+      if (!signal.aborted) {
+        setResult({ key, data, age: { elapsed: 0, observedAt: requestedAt } })
+        setErrorKey(null)
+      }
+    } catch {
+      if (!signal.aborted) setErrorKey(key)
+    }
+  }, [key, repositoryId, appId, includeNative])
+  useQueuedRefresh(ready, load, refreshSignal, connected, retry)
+  const current = ready && result?.key === key && errorKey !== key ? result : null
+  const observed = useObservedProjectionAge(current, setResult)
+  return { current: observed, error: errorKey === key, retry: () => setRetry(n => n + 1) }
 }
 export type CurrentProjectionResult = ReturnType<typeof useCurrentPRProjection>
