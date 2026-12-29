@@ -144,7 +144,7 @@ func qualifiedCurrentGraphQLReset(h http.Header, now time.Time) time.Time {
 	}
 	reset, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64)
 	until := time.Unix(reset, 0)
-	if err != nil || !until.After(now) || until.After(now.Add(2*time.Hour)) {
+	if err != nil || !until.After(now) || until.After(now.Add(currentpr.PrimaryResetHorizon)) {
 		return time.Time{}
 	}
 	return until
