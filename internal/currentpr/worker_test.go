@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gateixeira/live-actions/internal/database"
+	"github.com/stretchr/testify/require"
 )
 
 func batchBody(t *testing.T, data map[string]json.RawMessage, points RateEvidence, errors []map[string]any) []byte {
@@ -469,20 +470,21 @@ func TestCurrentGraphQLStatusFallbackConflictingOpaqueRepositoryIdentity(t *test
 // lifecycle. Keep the sampled row intact and provide an explicit preview
 // label when the provider supplies no displayable name.
 func TestCurrentCheckPreviewNameUnavailable(t *testing.T) {
+	const unavailable = "Check name unavailable"
+	const named = " actual Name "
+	bounded := strings.Repeat("한", 256)
 	for _, tc := range []struct {
 		name           string
 		supplied       bool
 		input          any
 		sampled, label string
-		invalid        bool
 	}{
-		{name: "absent", label: "Check name unavailable"},
-		{name: "null", supplied: true, label: "Check name unavailable"},
-		{name: "empty", supplied: true, input: "", label: "Check name unavailable"},
-		{name: "whitespace", supplied: true, input: " \t", sampled: " \t", label: "Check name unavailable"},
-		{name: "named", supplied: true, input: " actual Name ", sampled: " actual Name ", label: " actual Name "},
-		{name: "bounded", supplied: true, input: strings.Repeat("한", 257), sampled: strings.Repeat("한", 256), label: strings.Repeat("한", 256)},
-		{name: "nonstring", supplied: true, input: 1, invalid: true},
+		{name: "absent", label: unavailable},
+		{name: "null", supplied: true, label: unavailable},
+		{name: "empty", supplied: true, input: "", label: unavailable},
+		{name: "whitespace", supplied: true, input: " \t", sampled: " \t", label: unavailable},
+		{name: "named", supplied: true, input: named, sampled: named, label: named},
+		{name: "bounded", supplied: true, input: bounded + "한", sampled: bounded, label: bounded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			row := check("CR_opaque", "IN_PROGRESS", alpha, sha, "provider", 8)
@@ -490,33 +492,37 @@ func TestCurrentCheckPreviewNameUnavailable(t *testing.T) {
 				row["name"] = tc.input
 			}
 			h := Head{Want: alpha, SHA: sha}
-			err := h.add(headPage(t, alpha, sha, 1, 0, false, "", row), "", nil)
-			if tc.invalid {
-				if err == nil || h.complete(false) {
-					t.Fatal("malformed name type must not qualify", err)
-				}
-				return
-			}
-			if err != nil || !h.complete(false) || len(h.Rows) != 1 || h.Rows[0].Name != tc.sampled {
-				t.Fatal("sample must preserve exact bounded provider metadata", err, h.Rows)
-			}
+			require.NoError(t, h.add(headPage(t, alpha, sha, 1, 0, false, "", row), "", nil))
+			require.True(t, h.complete(false))
+			require.Len(t, h.Rows, 1)
+			require.Equal(t, tc.sampled, h.Rows[0].Name, "sample must preserve exact bounded provider metadata")
 			before := h.Rows[0]
+
 			g := generation{inventory: Inventory{Heads: map[string][]int{sha: {7}}}}
 			var summary Summary
 			repo := database.CurrentPRRepository{ID: int64(alpha.FullDatabaseID), Name: alpha.NameWithOwner}
-			if !summary.appendCheckSummary(repo, sha, &g, &h, 8, true, true, map[int64]string{}) {
-				t.Fatal("otherwise qualified check lost")
-			}
-			if len(summary.Active) != 1 || summary.Checks.Running != 1 || summary.Checks.Pending != 0 || summary.Checks.Terminal != 0 || summary.Checks.FreshHeads != 1 {
-				t.Fatal("preview or lifecycle mismatch", summary)
-			}
-			preview := summary.Active[0]
-			if preview.Name != tc.label || preview.NodeID != "CR_opaque" || preview.HeadSHA != sha || preview.RepositoryID != repo.ID || preview.AppID != 8 || preview.Status != "IN_PROGRESS" || len(preview.PRNumbers) != 1 || preview.PRNumbers[0] != 7 {
-				t.Fatal("preview label or identity mismatch", preview)
-			}
-			if h.Rows[0] != before {
-				t.Fatal("presentation must not mutate evidence")
-			}
+			require.True(t, summary.appendCheckSummary(repo, sha, &g, &h, 8, true, true, map[int64]string{}))
+			require.Equal(t, Coverage{Running: 1, FreshHeads: 1}, summary.Checks)
+			require.Equal(t, []CheckPreview{{
+				RepositoryID: repo.ID,
+				Repository:   repo.Name,
+				HeadSHA:      sha,
+				PRNumbers:    []int{7},
+				NodeID:       "CR_opaque",
+				Name:         tc.label,
+				AppID:        8,
+				Provider:     "display provider",
+				Status:       "IN_PROGRESS",
+			}}, summary.Active, "exact preview identity and label")
+			require.Equal(t, before, h.Rows[0], "presentation must not mutate evidence")
 		})
 	}
+}
+
+func TestCurrentCheckPreviewRejectsMalformedName(t *testing.T) {
+	row := check("CR_opaque", "IN_PROGRESS", alpha, sha, "provider", 8)
+	row["name"] = 1
+	h := Head{Want: alpha, SHA: sha}
+	require.Error(t, h.add(headPage(t, alpha, sha, 1, 0, false, "", row), "", nil))
+	require.False(t, h.complete(false), "malformed name type must not qualify")
 }
