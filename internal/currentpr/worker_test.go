@@ -276,3 +276,191 @@ func TestCurrentGraphQLWorkerUnusableResponseRevokesExpansion(t *testing.T) {
 		})
 	}
 }
+
+func TestCurrentGraphQLRepeatedOrdinaryRefusalsRotateBeforeRetry(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	inv := database.CurrentPRRepositoryInventory{Repositories: []database.CurrentPRRepository{{ID: int64(alpha.FullDatabaseID), Name: alpha.NameWithOwner}, {ID: int64(beta.FullDatabaseID), Name: beta.NameWithOwner}}}
+	for _, name := range []string{"oversized", "transport"} {
+		t.Run(name, func(t *testing.T) {
+			var w Worker
+			var order []string
+			read := func(_ context.Context, req BatchRequest, _ int) (BatchPage, error) {
+				selected := req.Variables["name0"].(string)
+				order = append(order, selected)
+				if selected == "alpha" {
+					if name == "oversized" {
+						return BatchPage{Body: make([]byte, maxBody+1), ActualDispatches: 1}, nil
+					}
+					return BatchPage{ActualDispatches: 1}, fmt.Errorf("ordinary transport refusal")
+				}
+				return BatchPage{Body: batchBody(t, map[string]json.RawMessage{"a0": repoPage(t, beta, 0, false, "")},
+					RateEvidence{Cost: 1, Limit: 5000, Remaining: 4900, ResetAt: now.Add(time.Hour)}, nil), ActualDispatches: 1}, nil
+			}
+			clock := func() time.Time { return now }
+			used, err := w.Advance(context.Background(), inv, read, clock, time.Hour, 1, 0, nil)
+			if used != 1 || err == nil || len(order) != 1 || order[0] != "alpha" {
+				t.Fatal("first refusal must consume only its own turn", used, err, order)
+			}
+			used, err = w.Advance(context.Background(), inv, read, clock, time.Hour, 1, 0, nil)
+			if used != 1 || err != nil || len(order) != 2 || order[1] != "beta" {
+				t.Fatal("refused alpha must not monopolize next turn", used, err, order)
+			}
+			qualified := w.View().Summary(inv, now, time.Hour, int64(beta.FullDatabaseID), 0, true, true)
+			if !qualified.Checks.Complete || !qualified.Statuses.Complete {
+				t.Fatal("other repository must acquire complete empty evidence", qualified)
+			}
+			used, err = w.Advance(context.Background(), inv, read, clock, time.Hour, 1, 0, nil)
+			if used != 1 || err == nil || len(order) != 3 || order[2] != "alpha" {
+				t.Fatal("refused task must retain later retry opportunity", used, err, order)
+			}
+		})
+	}
+}
+
+func TestCurrentGraphQLStatusFallbackInvalidatesOnChangedInventory(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	inv := database.CurrentPRRepositoryInventory{Repositories: []database.CurrentPRRepository{{ID: int64(alpha.FullDatabaseID), Name: alpha.NameWithOwner}}}
+	clock := func() time.Time { return now }
+	var w Worker
+	read := func(_ context.Context, req BatchRequest, _ int) (BatchPage, error) {
+		data := map[string]json.RawMessage{"a0": repoPage(t, alpha, 1, false, "", pr(1, alpha, sha))}
+		if _, head := req.Variables["sha0"]; head {
+			data["a0"] = headPage(t, alpha, sha, 0, 1, false, "", status("pending", "context", "PENDING", alpha, sha))
+		}
+		return BatchPage{Body: batchBody(t, data, RateEvidence{Cost: 1, Limit: 5000, Remaining: 4900, ResetAt: now.Add(time.Hour)}, nil), ActualDispatches: 1}, nil
+	}
+	_, err := w.Advance(context.Background(), inv, read, clock, 30*time.Minute, 10, 0, nil)
+	if err != nil || !w.Summary(inv, now, 30*time.Minute, true).Statuses.Complete {
+		t.Fatal("initial status sample", err)
+	}
+	w.ResetOwnership()
+	fallback := w.Summary(inv, now, 30*time.Minute, true)
+	if fallback.Checks.Complete || !fallback.Statuses.Complete || fallback.Statuses.Pending != 1 {
+		t.Fatal("status-only fallback", fallback)
+	}
+	if fallback.Statuses.Oldest == nil || !fallback.Statuses.Oldest.Equal(now) {
+		t.Fatal("fallback must preserve original sample age", fallback)
+	}
+	fresh := w.Summary(inv, now.Add(30*time.Minute-time.Second), 30*time.Minute, true)
+	expired := w.Summary(inv, now.Add(30*time.Minute), 30*time.Minute, true)
+	if !fresh.Statuses.Complete || expired.Statuses.Complete || expired.Statuses.Pending != 0 {
+		t.Fatal("fallback must expire at original TTL, without refresh", fresh, expired)
+	}
+	now = now.Add(time.Minute)
+	_, err = w.Advance(context.Background(), inv, func(_ context.Context, req BatchRequest, _ int) (BatchPage, error) {
+		if _, head := req.Variables["sha0"]; head {
+			t.Fatal("only new inventory may fit this turn")
+		}
+		return BatchPage{Body: batchBody(t, map[string]json.RawMessage{"a0": repoPage(t, alpha, 1, false, "", pr(1, alpha, otherSHA))},
+			RateEvidence{Cost: 1, Limit: 5000, Remaining: 4899, ResetAt: now.Add(time.Hour)}, nil), ActualDispatches: 1}, nil
+	}, clock, 30*time.Minute, 1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := w.Summary(inv, now, 30*time.Minute, true)
+	if changed.Statuses.Complete || changed.Statuses.Pending != 0 {
+		t.Fatal("newly proven changed HEAD must invalidate old status before reacquisition", changed)
+	}
+}
+
+func TestCurrentGraphQLStatusFallbackInvalidatesOnContradictoryHeadPage(t *testing.T) {
+	for _, tc := range []struct {
+		name, prior, next string
+		bad               bool
+		changed           bool
+	}{
+		{"new pending", "", "PENDING", false, true},
+		{"pending terminal", "PENDING", "SUCCESS", false, true},
+		{"removed", "PENDING", "", false, true},
+		{"malformed", "PENDING", "PENDING", true, true},
+		{"unchanged", "PENDING", "PENDING", false, false},
+		{"count before status rows", "", "PENDING", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+			clock := func() time.Time { return now }
+			inv := database.CurrentPRRepositoryInventory{Repositories: []database.CurrentPRRepository{{ID: int64(alpha.FullDatabaseID), Name: alpha.NameWithOwner}}}
+			var w Worker
+			updated := false
+			read := func(_ context.Context, req BatchRequest, _ int) (BatchPage, error) {
+				data := map[string]json.RawMessage{}
+				for i, alias := range req.Aliases {
+					head, ok := req.Variables[fmt.Sprint("sha", i)]
+					if !ok {
+						data[alias] = repoPage(t, alpha, 2, false, "", pr(1, alpha, sha), pr(2, alpha, otherSHA))
+						continue
+					}
+					value := head.(string)
+					if updated && value != sha {
+						t.Fatal("second HEAD must remain unfinished at contradictory page")
+					}
+					state := ""
+					if value == sha {
+						state = tc.prior
+						if updated {
+							state = tc.next
+						}
+					}
+					if updated && tc.bad {
+						data[alias] = headPage(t, beta, value, 0, 0, false, "")
+					} else if updated && tc.name == "count before status rows" {
+						data[alias] = headPage(t, alpha, value, 1, 1, true, "next-context", check("CR_observed", "IN_PROGRESS", alpha, value, "provider", 8))
+					} else if state != "" {
+						data[alias] = headPage(t, alpha, value, 0, 1, false, "", status("pending", "context", state, alpha, value))
+					} else {
+						data[alias] = headPage(t, alpha, value, 0, 0, false, "")
+					}
+				}
+				remaining := 4900
+				if updated {
+					remaining = 1001 // only one alias permitted in the next request
+				}
+				return BatchPage{Body: batchBody(t, data, RateEvidence{Cost: 1, Limit: 5000, Remaining: remaining, ResetAt: now.Add(time.Hour)}, nil), ActualDispatches: 1}, nil
+			}
+			_, err := w.Advance(context.Background(), inv, read, clock, 30*time.Minute, 10, 0, nil)
+			if err != nil || !w.Summary(inv, now, 30*time.Minute, true).Statuses.Complete {
+				t.Fatal("initial complete two-HEAD status sample", err)
+			}
+			w.ResetOwnership()
+			updated = true
+			// Separate bounded inventory and first HEAD turns. Positive
+			// contradictory evidence must invalidate immediately even though
+			// the second HEAD/next page is not finalized.
+			_, err = w.Advance(context.Background(), inv, read, clock, 30*time.Minute, 1, 0, nil)
+			if err != nil || !w.Summary(inv, now, 30*time.Minute, true).Statuses.Complete {
+				t.Fatal("unchanged inventory should retain prior evidence", err)
+			}
+			_, err = w.Advance(context.Background(), inv, read, clock, 30*time.Minute, 1, 0, nil)
+			if err != nil || w.pending[int64(alpha.FullDatabaseID)] == nil || w.pending[int64(alpha.FullDatabaseID)].completeWork() {
+				t.Fatal("first HEAD response must leave pending generation", err)
+			}
+			got := w.Summary(inv, now, 30*time.Minute, true)
+			if tc.changed {
+				if got.Statuses.Complete || got.Statuses.Pending != 0 || got.Statuses.Terminal != 0 {
+					t.Fatal("contradictory status source must invalidate old qualified count", got)
+				}
+			} else if !got.Statuses.Complete || got.Statuses.Pending != 1 || got.Statuses.Oldest == nil || !got.Statuses.Oldest.Equal(now) {
+				t.Fatal("unchanged partial refresh should retain prior age/count", got)
+			}
+		})
+	}
+}
+
+func TestCurrentGraphQLStatusFallbackConflictingOpaqueRepositoryIdentity(t *testing.T) {
+	var old, current Inventory
+	old.Want = Repo{FullDatabaseID: alpha.FullDatabaseID, NameWithOwner: alpha.NameWithOwner}
+	current.Want = old.Want
+	changed := alpha
+	changed.ID = "R_different_opaque_identity"
+	if err := old.add(repoPage(t, alpha, 1, false, "", pr(1, alpha, sha)), ""); err != nil {
+		t.Fatal(err)
+	}
+	changedPull := pr(1, changed, sha)
+	changedPull["baseRepository"] = identity(changed)
+	if err := current.add(repoPage(t, changed, 1, false, "", changedPull), ""); err != nil {
+		t.Fatal(err)
+	}
+	if !old.complete() || !current.complete() || !conflictsWithStatusInventory(old, current) || conflictsWithStatusInventory(old, old) {
+		t.Fatal("same numeric identity with contradictory opaque repo must invalidate fallback")
+	}
+}

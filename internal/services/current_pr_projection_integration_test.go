@@ -242,8 +242,13 @@ func TestCurrentPRIntegratedZeroLegacyAndSharedRateStop(t *testing.T) {
 			overview, err := p.Summary(ctx, 0, 0, true)
 			require.NoError(t, err)
 			if name == "empty" {
-				require.True(t, overview.Checks.Complete)
-				require.True(t, overview.Statuses.Complete)
+				// A real admitted repo with no open HEADs is qualified
+				// coverage, not an unresolved or omitted repository.
+				want := currentpr.Coverage{Repositories: 1, FreshRepositories: 1, Complete: true, Oldest: &now}
+				require.Equal(t, want, overview.Checks)
+				require.Equal(t, want, overview.Statuses)
+				require.Empty(t, overview.Active)
+				require.Empty(t, overview.PendingStatuses)
 			} else {
 				require.False(t, overview.Checks.Complete)
 			}
@@ -452,7 +457,35 @@ func TestCurrentPRIntegratedNativeAdmittedOwnershipProof(t *testing.T) {
 	require.False(t, overview.Checks.Complete)
 	require.Zero(t, overview.Checks.Running)
 	require.True(t, overview.Statuses.Complete)
+	require.Equal(t, 1, overview.Statuses.Pending)
 	require.Equal(t, before, calls)
+	// First ownership-reacquisition request fails after an actual mock
+	// dispatch. Independently qualified status evidence for unchanged repo1
+	// must retain the original age even after the worker resets checks.
+	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost {
+			calls++
+		}
+		return &http.Response{StatusCode: 503, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	r.sweepExternalChecks(ctx)
+	require.Equal(t, before+1, calls)
+	overview, err = p.Summary(ctx, 4_000_000_001, 0, true)
+	require.NoError(t, err)
+	require.False(t, overview.Checks.Complete)
+	require.Zero(t, overview.Checks.Running)
+	require.True(t, overview.Statuses.Complete, "failed ownership refresh must not drop independent status evidence")
+	require.Equal(t, 1, overview.Statuses.Pending)
+	require.NotNil(t, overview.Statuses.Oldest)
+	require.True(t, overview.Statuses.Oldest.Equal(now), "ownership reset must not change the original sample age")
+	// A new admitted status revision invalidates that one local sample.
+	status := models.CommitStatusEvent{ID: 999, Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, SHA: fmt.Sprintf("%040x", 10000), Context: "external context", State: "success", CreatedAt: now}
+	_, err = db.StoreCommitStatusObservation(ctx, status, "new-status", now)
+	require.NoError(t, err)
+	overview, err = p.Summary(ctx, 4_000_000_001, 0, true)
+	require.NoError(t, err)
+	require.False(t, overview.Statuses.Complete)
+	require.Zero(t, overview.Statuses.Pending)
 }
 
 func TestCurrentPRRepositoryChoicesIncludeReviewOnlyAndRetainExactID(t *testing.T) {
@@ -479,5 +512,137 @@ func TestCurrentPRRepositoryChoicesIncludeReviewOnlyAndRetainExactID(t *testing.
 		require.Equal(t, []currentpr.RepositoryOption{{ID: statusOnly, Label: "owner/status-only"}, {ID: reviewOnly, Label: "owner/review-only"}}, current.RepositoryOptions)
 		require.False(t, current.Checks.Complete)
 		require.Empty(t, current.Active)
+	}
+}
+
+func TestCurrentPRIntegratedHTTP200GraphQLExhaustionHonorsReset(t *testing.T) {
+	db, _ := testProjectionDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	logical := now
+	e := models.CheckRunEvent{Action: "created", Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, CheckRun: models.CheckRun{ID: 22, Name: "history", HeadSHA: fmt.Sprintf("%040x", 22), Status: "queued", App: &models.CheckApp{ID: 4, Slug: "fixture"}}}
+	_, err := db.StoreCheckRunObservation(ctx, e, "history", now.Add(-time.Hour))
+	require.NoError(t, err)
+	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	r.externalClock = func() time.Time { return logical }
+	r.externalDispatchWait = func(context.Context, time.Duration) error { return nil }
+	require.NoError(t, r.EnableExternalCheckVerification(db))
+	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, r.EnableCurrentPRProjection(p))
+	r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
+	reset := now.Add(45 * time.Minute)
+	graph, rest := 0, 0
+	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			rest++
+			return &http.Response{StatusCode: 403, Header: coreHeaders(5000, 4499, now.Add(time.Hour)), Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		}
+		graph++
+		h := http.Header{}
+		h.Set("X-RateLimit-Resource", "graphql")
+		h.Set("X-RateLimit-Remaining", "0")
+		h.Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
+		return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(`{"data":null,"errors":[{"type":"RATE_LIMITED"}]}`))}, nil
+	})
+	r.sweepExternalChecks(ctx)
+	require.Equal(t, 1, graph)
+	require.Zero(t, rest)
+	require.True(t, reset.Equal(r.retryAt), "validated GraphQL exhaustion must retain reset provenance: got %s, expected %s", r.retryAt, reset)
+	require.Equal(t, int64(4500), r.externalCoreRate.remaining)
+	for _, minute := range []int{15, 30, 44} {
+		logical = now.Add(time.Duration(minute) * time.Minute)
+		r.sweepExternalChecks(ctx)
+		require.Equal(t, 1, graph)
+		require.Zero(t, rest)
+	}
+	logical = reset
+	r.sweepExternalChecks(ctx)
+	require.Equal(t, 2, graph)
+	require.Zero(t, rest)
+}
+
+func TestCurrentPRIntegratedRESTReserveDoesNotBlockGraphQL(t *testing.T) {
+	for _, remaining := range []int64{1000, 1001} {
+		t.Run(fmt.Sprint(remaining), func(t *testing.T) {
+			db, _ := testProjectionDB(t)
+			ctx := context.Background()
+			now := time.Now().UTC().Truncate(time.Second)
+			logical := now
+			e := models.CheckRunEvent{Action: "created", Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, CheckRun: models.CheckRun{ID: 22, Name: "retained", HeadSHA: fmt.Sprintf("%040x", 22), Status: "queued", App: &models.CheckApp{ID: 4, Slug: "fixture"}}}
+			_, err := db.StoreCheckRunObservation(ctx, e, "history", now.Add(-time.Hour))
+			require.NoError(t, err)
+			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+			require.NoError(t, err)
+			r.externalClock = func() time.Time { return logical }
+			r.externalDispatchWait = func(context.Context, time.Duration) error { return nil }
+			require.NoError(t, r.EnableExternalCheckVerification(db))
+			p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
+			require.NoError(t, err)
+			require.NoError(t, r.EnableCurrentPRProjection(p))
+			r.observeExternalCoreRate(coreHeaders(5000, remaining, now.Add(time.Hour)), now)
+			graph, rest := 0, 0
+			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodGet {
+					rest++
+					return &http.Response{StatusCode: 403, Header: coreHeaders(5000, 4499, now.Add(2*time.Hour)), Body: io.NopCloser(strings.NewReader("{}"))}, nil
+				}
+				graph++
+				return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(syntheticGraphQLResponse(t, req, map[int][]int{1: {10000}}, logical, 4900-graph))))}, nil
+			})
+			r.sweepExternalChecks(ctx)
+			require.Equal(t, 2, graph, "REST reserve must not stop bounded current inventory and HEAD lookup")
+			require.Zero(t, rest, "REST reserve remains enforced")
+			require.Equal(t, remaining, r.externalCoreRate.remaining)
+			overview, err := p.Summary(ctx, 0, 0, true)
+			require.NoError(t, err)
+			require.True(t, overview.Checks.Complete)
+			require.Equal(t, 1, overview.Checks.Running)
+			require.True(t, overview.Statuses.Complete)
+			require.Equal(t, 1, overview.Statuses.Pending)
+			// Restore usable core capacity in a new reset window; historical
+			// work was not discarded by the GraphQL-only turn.
+			logical = now.Add(time.Minute)
+			r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(2*time.Hour)), logical)
+			r.sweepExternalChecks(ctx)
+			require.Positive(t, rest)
+		})
+	}
+}
+
+func TestCurrentPRGraphQLBodyBackoffHeaderQualification(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, resource, remaining string
+		reset                     time.Time
+		duplicate                 bool
+		want                      time.Duration
+	}{
+		{"valid exhausted", "graphql", "0", now.Add(45 * time.Minute), false, 45 * time.Minute},
+		{"missing category", "", "0", now.Add(45 * time.Minute), false, 15 * time.Minute},
+		{"wrong category", "core", "0", now.Add(45 * time.Minute), false, 15 * time.Minute},
+		{"duplicate category", "graphql", "0", now.Add(45 * time.Minute), true, 15 * time.Minute},
+		{"not exhausted", "graphql", "5", now.Add(45 * time.Minute), false, 15 * time.Minute},
+		{"past reset", "graphql", "0", now.Add(-time.Minute), false, 15 * time.Minute},
+		{"implausible reset", "graphql", "0", now.Add(3 * time.Hour), false, 15 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &RunReconciler{interval: 15 * time.Minute, externalClock: func() time.Time { return now }}
+			h := http.Header{}
+			if tc.resource != "" {
+				h.Set("X-RateLimit-Resource", tc.resource)
+			}
+			if tc.duplicate {
+				h.Add("X-RateLimit-Resource", tc.resource)
+			}
+			h.Set("X-RateLimit-Remaining", tc.remaining)
+			h.Set("X-RateLimit-Reset", strconv.FormatInt(tc.reset.Unix(), 10))
+			body := `{"data":null,"errors":[{"type":"RATE_LIMITED"}]}`
+			page, err := r.readCurrentGraphQLResponse(&http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(body))}, currentpr.BatchPage{ActualDispatches: 1})
+			require.NoError(t, err)
+			require.Equal(t, body, string(page.Body))
+			require.Equal(t, tc.want, r.retryAt.Sub(now))
+		})
 	}
 }

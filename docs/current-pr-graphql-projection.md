@@ -1,6 +1,13 @@
-# Current open-PR projection, GraphQL-first local implementation
+# Historical GraphQL-first projection prototype
 
-This local candidate adds an injected-reader worker and an admitted numeric
+**Historical prototype snapshot:** this document records the isolated initial
+worker qualification before runtime integration. The current optional server,
+shared reconciler, API and frontend design is documented in
+[current-pr-runtime-projection.md](current-pr-runtime-projection.md).
+The earlier integration checklist below is historical, not additional work
+to repeat; actual production activation remains a distinct qualified step.
+
+At that prototype stage, this local candidate adds an injected-reader worker and an admitted numeric
 repository discovery query. It is not wired into the server, production
 reconciler, HTTP API, frontend, or any deployment. No new database table
 or historical observation is created. The separately qualified REST inventory
@@ -108,7 +115,7 @@ after, raw check count remains290, and no historical API verification,
 commit status, native workflow run, admission receipt or completion is
 created. No actual GitHub query is executed by these tests.
 
-## Remaining integration gates
+## Historical integration gates recorded at prototype qualification
 
 - Choose GraphQL as the current projection only after the owner-authorized
   existing deployment token's read scope and actual multi-head mixed/rerun

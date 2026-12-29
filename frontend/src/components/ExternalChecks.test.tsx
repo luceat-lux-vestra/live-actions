@@ -977,21 +977,77 @@ describe('ExternalChecks', () => {
     const data = currentFixture()
     data.freshness_seconds = 2
     getCurrentPRSummary.mockResolvedValue(data)
-    const clock = vi.spyOn(performance, 'now')
-    clock.mockReturnValue(100)
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(100)
+    const wall = vi.spyOn(Date, 'now').mockReturnValue(100_000)
     const { rerender } = render(<ExternalChecks ready refreshSignal={0} connected />)
     const current = screen.getByRole('region', { name: 'Current open-PR check runs' })
     try {
       expect(await within(current).findByText('5')).toBeInTheDocument()
       clock.mockReturnValue(2200)
+      wall.mockReturnValue(90_000)
       rerender(<ExternalChecks ready refreshSignal={0} connected />)
       expect(within(current).getByText('Sample expired — current counts unknown')).toBeInTheDocument()
       expect(within(current).queryByRole('table')).not.toBeInTheDocument()
       expect(getCurrentPRSummary).toHaveBeenCalledTimes(1)
       expect(getExternalCheckVerification).not.toHaveBeenCalled()
-    } finally { clock.mockRestore() }
+    } finally {
+      wall.mockRestore()
+      clock.mockRestore()
+    }
   })
 
+
+  it('expires the sampled overview on browser wake even if the monotonic clock stopped, without reviving on wall rollback', async () => {
+    const data = currentFixture()
+    data.freshness_seconds = 2
+    getCurrentPRSummary.mockResolvedValue(data)
+    const monotonic = vi.spyOn(performance, 'now').mockReturnValue(100)
+    const wall = vi.spyOn(Date, 'now').mockReturnValue(100_000)
+    const { rerender } = render(<ExternalChecks ready refreshSignal={0} connected />)
+    const current = screen.getByRole('region', { name: 'Current open-PR check runs' })
+    try {
+      expect(await within(current).findByText('5')).toBeInTheDocument()
+      wall.mockReturnValue(102_200)
+      act(() => window.dispatchEvent(new Event('focus')))
+      expect(within(current).getByText('Sample expired — current counts unknown')).toBeInTheDocument()
+      expect(within(current).queryByRole('table')).not.toBeInTheDocument()
+      wall.mockReturnValue(99_900)
+      monotonic.mockReturnValue(101)
+      rerender(<ExternalChecks ready refreshSignal={0} connected />)
+      expect(within(current).getByText('Sample expired — current counts unknown')).toBeInTheDocument()
+      expect(within(current).queryByText('5')).not.toBeInTheDocument()
+      expect(getCurrentPRSummary).toHaveBeenCalledTimes(1)
+      expect(getExternalCheckVerification).not.toHaveBeenCalled()
+    } finally {
+      wall.mockRestore()
+      monotonic.mockRestore()
+    }
+  })
+
+  it('rechecks wall-clock expiry with a bounded local timer even without a wake event', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    const monotonic = vi.spyOn(performance, 'now').mockReturnValue(100)
+    try {
+      const data = currentFixture()
+      data.freshness_seconds = 20
+      getCurrentPRSummary.mockResolvedValue(data)
+      render(<ExternalChecks ready refreshSignal={0} connected />)
+      await act(async () => { await Promise.resolve() })
+      const current = screen.getByRole('region', { name: 'Current open-PR check runs' })
+      expect(within(current).getByText('5')).toBeInTheDocument()
+      // Advance only wall time as a stand-in for a suspended monotonic clock;
+      // no focus, visibility or provider event is emitted.
+      vi.setSystemTime(Date.now() + 30_000)
+      await act(async () => { vi.advanceTimersByTime(5000); await Promise.resolve() })
+      expect(within(current).getByText('Sample expired — current counts unknown')).toBeInTheDocument()
+      expect(within(current).queryByRole('table')).not.toBeInTheDocument()
+      expect(getCurrentPRSummary).toHaveBeenCalledTimes(1)
+    } finally {
+      cleanup()
+      monotonic.mockRestore()
+      vi.useRealTimers()
+    }
+  })
 
   it('automatically hides an expiring current sample between local refreshes', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance', 'Date'] })

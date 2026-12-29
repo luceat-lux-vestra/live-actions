@@ -16,7 +16,7 @@ import (
 // This source-shaped worker owns a single current API projection and never
 // modifies the historical database. The network reader is deliberately
 // injected: its owner must use the existing shared physical dispatch transport
-// and authorized read-only GraphQL endpoint. No new production route is wired.
+// and authorized read-only GraphQL endpoint. No independent polling or mutation.
 type BatchRequest struct {
 	Query     string
 	Variables map[string]any
@@ -168,11 +168,17 @@ func (g *generation) coverageComplete() bool {
 
 type Worker struct {
 	pending, finished map[int64]*generation
-	cursor            int64
-	rate              RateEvidence
-	rateTrusted       bool
-	mixedRate         bool
-	rateCostCeiling   int
+	// Completed status evidence is independent of the app-ownership
+	// classification. These immutable generations retain their original age.
+	statusFallback map[int64]*generation
+	// Ordinary dispatched refusals rotate their repositories behind other
+	// eligible tasks, without retrying a request in the failed turn.
+	refused         map[int64]bool
+	cursor          int64
+	rate            RateEvidence
+	rateTrusted     bool
+	mixedRate       bool
+	rateCostCeiling int
 }
 
 func repoScope(inv database.CurrentPRRepositoryInventory) (map[int64]database.CurrentPRRepository, int, bool) {
@@ -216,6 +222,7 @@ func (w *Worker) reconcileScope(repos map[int64]database.CurrentPRRepository, no
 		r, ok := repos[id]
 		if !ok || r != g.record || now.Before(g.started) || now.Sub(g.started) >= ttl {
 			delete(w.pending, id)
+			delete(w.refused, id)
 			w.cursor = id
 		}
 	}
@@ -224,7 +231,19 @@ func (w *Worker) reconcileScope(repos map[int64]database.CurrentPRRepository, no
 			delete(w.finished, id)
 		}
 	}
+	for id, g := range w.statusFallback {
+		r, ok := repos[id]
+		if !ok || !g.fresh(r, now, ttl) {
+			delete(w.statusFallback, id)
+		}
+	}
+	for id := range w.refused {
+		if _, ok := repos[id]; !ok {
+			delete(w.refused, id)
+		}
+	}
 }
+
 func sortedIDs[T any](m map[int64]T) []int64 {
 	ids := make([]int64, 0, len(m))
 	for id := range m {
@@ -234,7 +253,18 @@ func sortedIDs[T any](m map[int64]T) []int64 {
 	return ids
 }
 func (w *Worker) selectTasks(repos map[int64]database.CurrentPRRepository, now time.Time, ttl time.Duration, limit int, done map[int64]bool) ([]task, bool) {
-	// Complete HEAD work already discovered before opening more repositories.
+	tasks, heads := w.selectEligibleTasks(repos, now, ttl, limit, done)
+	if len(tasks) > 0 || len(w.refused) == 0 {
+		return tasks, heads
+	}
+	// Other available tasks have received their opportunity. Reset the
+	// rotation before retrying a refused repository in a later sweep.
+	w.refused = nil
+	return w.selectEligibleTasks(repos, now, ttl, limit, done)
+}
+
+func (w *Worker) selectEligibleTasks(repos map[int64]database.CurrentPRRepository, now time.Time, ttl time.Duration, limit int, done map[int64]bool) ([]task, bool) {
+	// Complete eligible HEAD work already discovered before opening more repositories.
 	tasks := w.pendingHeadTasks(limit)
 	if len(tasks) > 0 {
 		return tasks, true
@@ -249,6 +279,9 @@ func (w *Worker) selectTasks(repos map[int64]database.CurrentPRRepository, now t
 func (w *Worker) pendingHeadTasks(limit int) []task {
 	tasks := []task{}
 	for _, id := range sortedIDs(w.pending) {
+		if w.refused[id] {
+			continue
+		}
 		g := w.pending[id]
 		for _, sha := range sortedHeadSHAs(g.heads) {
 			h := g.heads[sha]
@@ -267,6 +300,9 @@ func (w *Worker) pendingHeadTasks(limit int) []task {
 func (w *Worker) pendingInventoryTasks(limit int) []task {
 	tasks := []task{}
 	for _, id := range sortedIDs(w.pending) {
+		if w.refused[id] {
+			continue
+		}
 		g := w.pending[id]
 		if !g.inventoryDone {
 			tasks = append(tasks, task{g.record, g, nil})
@@ -302,7 +338,7 @@ func (w *Worker) newInventoryTasks(repos map[int64]database.CurrentPRRepository,
 	// Missing scope first, then proactive refresh with otherwise spare capacity.
 	for phase := 0; phase < 2; phase++ {
 		for _, id := range ids {
-			if done[id] || w.pending[id] != nil {
+			if done[id] || w.pending[id] != nil || w.refused[id] {
 				continue
 			}
 			g := w.finished[id]
@@ -360,6 +396,10 @@ func (w *Worker) finish(now time.Time, done map[int64]bool) {
 			g.rejectRepeatedNodes()
 			g.finished = now
 			w.finished[id] = g
+			// A newly finalized sample supersedes the prior status-only
+			// observation, even when it is explicitly incomplete.
+			delete(w.statusFallback, id)
+			delete(w.refused, id)
 			delete(w.pending, id)
 			w.cursor = id
 			done[id] = true
@@ -431,11 +471,15 @@ func (w *Worker) Advance(ctx context.Context, inv database.CurrentPRRepositoryIn
 		}
 		var qualified map[string]json.RawMessage
 		var canContinue bool
+		before := used
 		used, qualified, canContinue, err = w.readQualifiedBatch(ctx, read, request, wireBudget, reserve, used, clock)
 		if err != nil {
+			if used > before && ctx.Err() == nil && !errors.Is(err, ErrSharedBackoff) && !errors.Is(err, ErrInvalidDispatchAccounting) {
+				w.rotateRefusedTasks(tasks)
+			}
 			return used, err
 		}
-		applyQualifiedBatch(tasks, heads, request, qualified, receipts)
+		w.applyQualifiedBatch(tasks, heads, request, qualified, receipts)
 		w.finish(clock().UTC(), done)
 		if !canContinue {
 			return used, nil
@@ -498,7 +542,16 @@ func (w *Worker) readQualifiedBatch(ctx context.Context, read BoundedReader, req
 	return used, qualified, canContinue, nil
 }
 
-func applyQualifiedBatch(tasks []task, heads bool, request BatchRequest, qualified map[string]json.RawMessage, receipts map[string]AppReceipt) {
+func (w *Worker) rotateRefusedTasks(tasks []task) {
+	if w.refused == nil {
+		w.refused = map[int64]bool{}
+	}
+	for _, t := range tasks {
+		w.refused[t.record.ID] = true
+	}
+}
+
+func (w *Worker) applyQualifiedBatch(tasks []task, heads bool, request BatchRequest, qualified map[string]json.RawMessage, receipts map[string]AppReceipt) {
 	for i, t := range tasks {
 		data := qualified[request.Aliases[i]]
 		if heads {
@@ -508,6 +561,10 @@ func applyQualifiedBatch(tasks []task, heads bool, request BatchRequest, qualifi
 				_ = t.head.add(data, t.head.pages.next, receipts)
 			}
 			t.repo.enforceEvidenceCap()
+			if previous := w.statusFallback[t.record.ID]; previous != nil &&
+				(t.repo.inventory.Failed || conflictsWithStatusHead(previous.heads[t.head.SHA], t.head)) {
+				delete(w.statusFallback, t.record.ID)
+			}
 			continue
 		}
 		if len(data) == 0 {
@@ -515,27 +572,116 @@ func applyQualifiedBatch(tasks []task, heads bool, request BatchRequest, qualifi
 		} else {
 			_ = t.repo.inventory.add(data, t.repo.inventory.pages.next)
 		}
+		if previous := w.statusFallback[t.record.ID]; previous != nil && conflictsWithStatusInventory(previous.inventory, t.repo.inventory) {
+			delete(w.statusFallback, t.record.ID)
+		}
 		if t.repo.inventory.Failed || t.repo.inventory.pages.done {
 			t.repo.setupHeads()
 		}
 	}
 }
 
-// Reset invalidates all samples when the trusted app-ownership evidence set
-// changes. The next bounded sweep reacquires its repository generations.
-func (w *Worker) Reset() { w.pending = nil; w.finished = nil; w.cursor = 0 }
+// A qualified new positive association that was not in the prior complete
+// inventory invalidates the older status sample immediately, even before the
+// new generation is finalized. A complete new list must also retain all old
+// associations. Unknown fork membership invalidates rather than infers scope.
+func conflictsWithStatusInventory(old, current Inventory) bool {
+	if current.Failed || current.UnknownAssociations > 0 || !current.Want.exact(old.Want) {
+		return true
+	}
+	for sha, numbers := range current.Heads {
+		prior := old.Heads[sha]
+		for _, number := range numbers {
+			found := false
+			for _, n := range prior {
+				if n == number {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return true
+			}
+		}
+	}
+	return current.complete() && len(current.Numbers) != len(old.Numbers)
+}
 
-// View copies the map of finalized immutable generations. Later worker
-// activity never mutates a published generation. Readers compare each sample
-// to a fresh admitted inventory revision and age.
-type View struct{ finished map[int64]*generation }
+// The accepted HEAD count is evidence even on a check-only first page.
+// Every observed status must agree with the prior exact HEAD sample; an
+// invalid HEAD or newly observed disagreement cannot leave an old qualified
+// zero (or old pending count) visible while other pages remain unfinished.
+func conflictsWithStatusHead(old, current *Head) bool {
+	if old == nil || current.Failed || !current.Want.exact(old.Want) ||
+		current.totalStatuses != old.totalStatuses {
+		return true
+	}
+	prior := map[string]StatusSample{}
+	for _, row := range old.StatusRows {
+		prior[row.NodeID] = row
+	}
+	for _, row := range current.StatusRows {
+		if previous, ok := prior[row.NodeID]; !ok || previous != row {
+			return true
+		}
+	}
+	for context := range current.contexts {
+		if !old.contexts[context] {
+			return true
+		}
+	}
+	return current.pages.done && len(current.StatusRows) != len(old.StatusRows)
+}
+
+func (g *generation) statusesComplete() bool {
+	if !g.inventory.complete() {
+		return false
+	}
+	for _, h := range g.heads {
+		if !h.complete(false) {
+			return false
+		}
+	}
+	return true
+}
+
+// ResetOwnership discards ownership-dependent check evidence and in-flight
+// generations. Independently complete immutable status samples remain at
+// their original revision and age until superseded, contradicted, or expired.
+func (w *Worker) ResetOwnership() {
+	if w.statusFallback == nil {
+		w.statusFallback = map[int64]*generation{}
+	}
+	for id, g := range w.finished {
+		if g.statusesComplete() {
+			w.statusFallback[id] = g
+		} else {
+			delete(w.statusFallback, id)
+		}
+	}
+	w.pending, w.finished, w.refused = nil, nil, nil
+	w.cursor = 0
+}
+
+// View copies maps of finalized immutable generations. Later worker
+// activity never mutates a published generation. Readers compare each lane
+// sample to fresh admitted inventory revision and its original age.
+type View struct {
+	finished map[int64]*generation
+	statuses map[int64]*generation
+}
 
 func (w *Worker) View() *View {
 	finished := map[int64]*generation{}
+	statuses := map[int64]*generation{}
+	for id, g := range w.statusFallback {
+		statuses[id] = g
+	}
 	for id, g := range w.finished {
 		finished[id] = g
+		statuses[id] = g
 	}
-	return &View{finished: finished}
+	return &View{finished: finished, statuses: statuses}
 }
 
 type Coverage struct {
@@ -601,18 +747,22 @@ func (v *View) Summary(inv database.CurrentPRRepositoryInventory, now time.Time,
 	opts := map[int64]string{}
 	for _, id := range sortedIDs(repos) {
 		r := repos[id]
-		var g *generation
+		var checks, statuses *generation
 		if v != nil {
-			g = v.finished[id]
+			checks, statuses = v.finished[id], v.statuses[id]
 		}
-		if g == nil || !g.fresh(r, now, ttl) {
+		if checks == nil || !checks.fresh(r, now, ttl) {
 			s.Checks.Complete = false
-			s.Statuses.Complete = false
 			s.Checks.UnknownRepositories++
-			s.Statuses.UnknownRepositories++
-			continue
+		} else {
+			s.appendRepositoryChecks(r, checks, appID, excludeNative, appOwnershipCurrent, opts)
 		}
-		s.appendRepositorySummary(r, g, appID, excludeNative, appOwnershipCurrent, opts)
+		if statuses == nil || !statuses.fresh(r, now, ttl) {
+			s.Statuses.Complete = false
+			s.Statuses.UnknownRepositories++
+		} else {
+			s.appendRepositoryStatuses(r, statuses)
+		}
 	}
 	if !appOwnershipCurrent {
 		s.Checks.Complete = false
@@ -652,19 +802,24 @@ func summaryScope(inv database.CurrentPRRepositoryInventory, repoID int64) (map[
 	return repos, Coverage{Repositories: count, UnknownRepositories: unknown, Complete: valid, Truncated: truncated}, options
 }
 
-func (s *Summary) appendRepositorySummary(r database.CurrentPRRepository, g *generation, appID int64, excludeNative, appOwnershipCurrent bool, opts map[int64]string) {
-	cOK, stOK := g.inventory.complete() && appOwnershipCurrent, g.inventory.complete()
+func (s *Summary) appendRepositoryChecks(r database.CurrentPRRepository, g *generation, appID int64, excludeNative, appOwnershipCurrent bool, opts map[int64]string) {
+	ok := g.inventory.complete() && appOwnershipCurrent
 	for _, sha := range sortedHeadSHAs(g.heads) {
-		h := g.heads[sha]
 		s.Checks.Heads++
-		s.Statuses.Heads++
-		ok := s.appendCheckSummary(r, sha, g, h, appID, excludeNative, appOwnershipCurrent, opts)
-		sok := s.appendStatusSummary(r, sha, h)
-		cOK = cOK && ok
-		stOK = stOK && sok
+		qualified := s.appendCheckSummary(r, sha, g, g.heads[sha], appID, excludeNative, appOwnershipCurrent, opts)
+		ok = ok && qualified
 	}
-	update(&s.Checks, cOK, g.started)
-	update(&s.Statuses, stOK, g.started)
+	update(&s.Checks, ok, g.started)
+}
+
+func (s *Summary) appendRepositoryStatuses(r database.CurrentPRRepository, g *generation) {
+	ok := g.inventory.complete()
+	for _, sha := range sortedHeadSHAs(g.heads) {
+		s.Statuses.Heads++
+		qualified := s.appendStatusSummary(r, sha, g.heads[sha])
+		ok = ok && qualified
+	}
+	update(&s.Statuses, ok, g.started)
 }
 
 // Selection preserves provider options from the qualified source, even
@@ -697,12 +852,10 @@ func (s *Summary) appendCheckSummary(r database.CurrentPRRepository, sha string,
 		return false
 	}
 	s.Checks.FreshHeads++
-	for _, row := range h.Rows {
-		if row.TimingUnavailable && (appID == 0 || appID == row.AppID) {
+	for _, row := range selected {
+		if row.TimingUnavailable {
 			s.Checks.TimingUnavailable++
 		}
-	}
-	for _, row := range selected {
 		switch row.Status {
 		case "IN_PROGRESS":
 			s.Checks.Running++

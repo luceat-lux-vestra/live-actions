@@ -113,10 +113,12 @@ func (p *CurrentPRProjection) advance(ctx context.Context, read currentpr.Bounde
 		return 0, err
 	}
 	if !p.hasDigest || digest != p.digest {
-		p.worker.Reset()
+		p.worker.ResetOwnership()
 		p.digest = digest
 		p.hasDigest = true
-		p.view.Store(nil)
+		// Publish check invalidation immediately while retaining independently
+		// qualified status samples at their original identity and age.
+		p.view.Store(&currentPRPublished{view: p.worker.View(), ownership: digest})
 	}
 	used, err := p.worker.Advance(ctx, inv, read, p.clock, p.ttl, wireBudget, reserve, receipts)
 	// The view contains only finalized generations, including explicitly

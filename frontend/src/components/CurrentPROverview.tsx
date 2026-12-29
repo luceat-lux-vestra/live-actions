@@ -69,9 +69,9 @@ function CurrentStatusRows({ data, fresh }: { data: EnabledSummary; fresh: boole
   </>
 }
 
-function SampledOverview({ data, received, source }: { data: EnabledSummary; received: number; source: 'checks' | 'statuses' }) {
+function SampledOverview({ data, elapsed, source }: { data: EnabledSummary; elapsed: number; source: 'checks' | 'statuses' }) {
   const c = source === 'checks' ? data.checks : data.commit_statuses
-  const fresh = remainingSampleTime(data, c, received) > 0
+  const fresh = remainingSampleTime(data, c, elapsed) > 0
   return <>
     <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
       {source === 'checks' && <Count label="Running" value={c.running} complete={c.complete} fresh={fresh} />}
@@ -89,7 +89,7 @@ export function CurrentPROverview({ projection, source }: { projection: CurrentP
   const title = source === 'checks' ? 'Current open-PR check runs' : 'Current open-PR commit statuses'
   return <section aria-label={title} className="space-y-2 rounded-lg border border-indigo-900/70 p-3">
     <h2 className="text-sm font-semibold text-gray-100">{title}</h2>
-    {data?.enabled && result ? <SampledOverview data={data} received={result.received} source={source} /> : <p role="status" className="text-xs text-amber-400">
+    {data?.enabled && result ? <SampledOverview data={data} elapsed={result.age.elapsed} source={source} /> : <p role="status" className="text-xs text-amber-400">
       {projection.error ? 'Current projection unavailable. Counts unknown.' : data?.enabled === false ? 'Current projection disabled. Counts unknown.' : 'Current projection not yet available. Counts unknown.'}
       {' '}Retained evidence below is not a live total. {projection.error && <button type="button" className="underline" onClick={projection.retry}>Retry current overview</button>}
     </p>}

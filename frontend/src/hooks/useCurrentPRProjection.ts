@@ -3,11 +3,35 @@ import { getCurrentPRSummary } from '../api/client'
 import type { CurrentPRCoverage, CurrentPRSummary } from '../api/types'
 import { useQueuedRefresh } from './useQueuedRefresh'
 
-interface ProjectionResult { key: string; data: CurrentPRSummary; received: number }
+type EnabledSummary = Extract<CurrentPRSummary, { enabled: true }>
+interface LocalClock { monotonic: number; wall: number }
+interface SampleAge { elapsed: number; observedAt: LocalClock }
+interface ProjectionResult { key: string; data: CurrentPRSummary; age: SampleAge }
 
-export function remainingSampleTime(data: Extract<CurrentPRSummary, { enabled: true }>, coverage: CurrentPRCoverage, received: number) {
+const readClock = (): LocalClock => ({ monotonic: performance.now(), wall: Date.now() })
+
+// The monotonic clock resists wall-clock changes but may suspend during OS
+// sleep. The greater elapsed delta is conservative; accumulating observed
+// intervals also prevents a later wall-clock rollback from reviving a sample.
+function advanceAge(age: SampleAge): SampleAge {
+  const now = readClock()
+  return { elapsed: age.elapsed + Math.max(0, now.monotonic - age.observedAt.monotonic, now.wall - age.observedAt.wall), observedAt: now }
+}
+
+function sampleLifetime(data: EnabledSummary, coverage: CurrentPRCoverage) {
   if (!coverage.oldest_sample) return 0
-  return data.freshness_seconds * 1000 - (Date.parse(data.as_of) - Date.parse(coverage.oldest_sample)) - (performance.now() - received)
+  return data.freshness_seconds * 1000 - (Date.parse(data.as_of) - Date.parse(coverage.oldest_sample))
+}
+
+export function remainingSampleTime(data: EnabledSummary, coverage: CurrentPRCoverage, elapsed: number) {
+  return sampleLifetime(data, coverage) - elapsed
+}
+
+function crossedExpiry(data: EnabledSummary, previous: SampleAge, next: SampleAge) {
+  return [data.checks, data.commit_statuses].some(coverage => {
+    const lifetime = sampleLifetime(data, coverage)
+    return previous.elapsed < lifetime && next.elapsed >= lifetime
+  })
 }
 
 export function useCurrentPRProjection(ready: boolean, refreshSignal: number, connected: boolean, repositoryId: string, appId: string, includeNative: boolean) {
@@ -15,13 +39,12 @@ export function useCurrentPRProjection(ready: boolean, refreshSignal: number, co
   const [result, setResult] = useState<ProjectionResult | null>(null)
   const [errorKey, setErrorKey] = useState<string | null>(null)
   const [retry, setRetry] = useState(0)
-  const [, setExpiryTick] = useState(0)
   const load = useCallback(async (signal: AbortSignal) => {
-    const requestedAt = performance.now()
+    const requestedAt = readClock()
     try {
       const data = await getCurrentPRSummary(repositoryId, appId, includeNative, signal)
       if (!signal.aborted) {
-        setResult({ key, data, received: requestedAt })
+        setResult({ key, data, age: { elapsed: 0, observedAt: requestedAt } })
         setErrorKey(null)
       }
     } catch {
@@ -30,15 +53,34 @@ export function useCurrentPRProjection(ready: boolean, refreshSignal: number, co
   }, [key, repositoryId, appId, includeNative])
   useQueuedRefresh(ready, load, refreshSignal, connected, retry)
   const current = ready && result?.key === key && errorKey !== key ? result : null
+  const observedAge = current?.data.enabled ? advanceAge(current.age) : null
+  // Expiry observed by an unrelated render is also irreversible for this
+  // generation. The guarded adjustment converges before children render.
+  if (current?.data.enabled && observedAge && crossedExpiry(current.data, current.age, observedAge)) {
+    setResult({ ...current, age: observedAge })
+  }
+
   useEffect(() => {
     if (!current?.data.enabled) return
     const data = current.data
-    const times = [data.checks, data.commit_statuses].map(c => remainingSampleTime(data, c, current.received)).filter(t => t > 0)
-    // A browser may sit between refreshes. Expire even without an SSE signal;
-    // this local timer never dispatches any request.
-    const timers = times.map(t => setTimeout(() => setExpiryTick(n => n + 1), Math.min(Math.ceil(t) + 1, 2147483647)))
-    return () => timers.forEach(clearTimeout)
+    const elapsed = advanceAge(current.age).elapsed
+    const times = [data.checks, data.commit_statuses].map(c => remainingSampleTime(data, c, elapsed)).filter(t => t > 0)
+    if (times.length === 0) return
+    const observe = () => setResult(previous => previous === current ? { ...previous, age: advanceAge(previous.age) } : previous)
+    // Resume events re-evaluate local freshness immediately. The bounded
+    // timer handles clock suspension even if no visibility/focus event arrives.
+    // Neither path dispatches any local or provider request.
+    const timer = setTimeout(observe, Math.min(5000, Math.ceil(Math.min(...times)) + 1))
+    window.addEventListener('focus', observe)
+    window.addEventListener('pageshow', observe)
+    document.addEventListener('visibilitychange', observe)
+    return () => {
+      clearTimeout(timer)
+      window.removeEventListener('focus', observe)
+      window.removeEventListener('pageshow', observe)
+      document.removeEventListener('visibilitychange', observe)
+    }
   }, [current])
-  return { current, error: errorKey === key, retry: () => setRetry(n => n + 1) }
+  return { current: current && observedAge ? { ...current, age: observedAge } : current, error: errorKey === key, retry: () => setRetry(n => n + 1) }
 }
 export type CurrentProjectionResult = ReturnType<typeof useCurrentPRProjection>

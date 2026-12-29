@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -91,15 +92,41 @@ func (r *RunReconciler) readCurrentGraphQLResponse(resp *http.Response, page cur
 		}
 		return page, fmt.Errorf("current PR lookup HTTP %d", resp.StatusCode)
 	}
-	if resource := resp.Header.Get("X-RateLimit-Resource"); len(resp.Header.Values("X-RateLimit-Resource")) > 1 || (resource != "" && resource != "graphql") {
-		return page, fmt.Errorf("current PR lookup rate category unverified")
-	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReconciliationResponseBytes+1))
 	if err != nil || len(body) > maxReconciliationResponseBytes {
 		return page, fmt.Errorf("current PR response unavailable or oversized")
 	}
+	// A typed global refusal stops both lanes even if its quota-category
+	// header is unavailable or contradictory; only qualified GraphQL
+	// headers may extend that shared window to an explicit primary reset.
+	if currentpr.BodyHasSharedBackoff(body) {
+		r.applyCurrentGraphQLBodyBackoff()
+		r.extendCurrentGraphQLReset(resp.Header)
+		page.Body = body
+		return page, nil
+	}
+	if resource := resp.Header.Get("X-RateLimit-Resource"); len(resp.Header.Values("X-RateLimit-Resource")) > 1 || (resource != "" && resource != "graphql") {
+		return page, fmt.Errorf("current PR lookup rate category unverified")
+	}
 	page.Body = body
 	return page, nil
+}
+
+// The fixed GraphQL route has independent primary points. Respect a
+// qualified exhausted GraphQL reset header without using REST core evidence
+// or shortening the shared refusal window.
+func (r *RunReconciler) extendCurrentGraphQLReset(h http.Header) {
+	if len(h.Values("X-RateLimit-Resource")) != 1 || h.Get("X-RateLimit-Resource") != "graphql" ||
+		len(h.Values("X-RateLimit-Remaining")) != 1 || h.Get("X-RateLimit-Remaining") != "0" ||
+		len(h.Values("X-RateLimit-Reset")) != 1 {
+		return
+	}
+	reset, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64)
+	until := time.Unix(reset, 0)
+	now := r.externalTime()
+	if err == nil && until.After(now) && !until.After(now.Add(2*time.Hour)) && until.After(r.retryAt) {
+		r.retryAt = until
+	}
 }
 
 func (r *RunReconciler) applyCurrentGraphQLBodyBackoff() {

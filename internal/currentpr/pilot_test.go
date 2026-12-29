@@ -51,11 +51,19 @@ func TestCurrentGraphQLWorkerSanitizedPublicPilot(t *testing.T) {
 		t.Fatal(e, n)
 	}
 	s := w.Summary(inv, now, time.Minute*30, true)
-	if !s.Checks.Complete || !s.Statuses.Complete || s.Checks.Running != 0 || s.Checks.Pending != 0 || s.Checks.Terminal != 10 || s.Statuses.Terminal != 5 || s.Checks.TimingUnavailable != 12 {
+	if !s.Checks.Complete || !s.Statuses.Complete || s.Checks.Running != 0 || s.Checks.Pending != 0 || s.Checks.Terminal != 10 || s.Statuses.Terminal != 5 || s.Checks.TimingUnavailable != 0 {
 		t.Fatal("sanitized exact shape mismatch", s)
 	}
 	all := w.Summary(inv, now, time.Minute*30, false)
-	if !all.Checks.Complete || all.Checks.Terminal != 60 {
+	if !all.Checks.Complete || all.Checks.Terminal != 60 || all.Checks.TimingUnavailable != 12 {
 		t.Fatal("native-inclusive mismatch", all)
+	}
+	external := w.View().Summary(inv, now, 30*time.Minute, int64(alpha.FullDatabaseID), 2, false, true)
+	if !external.Checks.Complete || external.Checks.Terminal == 0 || external.Checks.TimingUnavailable != 0 {
+		t.Fatal("provider selection must not inherit another supplier's unavailable timing", external)
+	}
+	native := w.View().Summary(inv, now, 30*time.Minute, int64(alpha.FullDatabaseID), 1, false, true)
+	if !native.Checks.Complete || native.Checks.Terminal != 50 || native.Checks.TimingUnavailable != 12 {
+		t.Fatal("selected native timing must remain visible", native)
 	}
 }

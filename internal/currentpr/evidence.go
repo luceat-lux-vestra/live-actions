@@ -44,6 +44,22 @@ type envelope struct {
 	}
 }
 
+func (e envelope) hasSharedBackoff() bool {
+	for _, v := range e.Errors {
+		if v.Type == "RATE_LIMITED" || v.Type == "ABUSE_DETECTED" {
+			return true
+		}
+	}
+	return false
+}
+
+// BodyHasSharedBackoff lets the transport preserve same-response reset
+// headers before the worker processes a global HTTP-200 GraphQL refusal.
+func BodyHasSharedBackoff(raw []byte) bool {
+	var e envelope
+	return json.Unmarshal(raw, &e) == nil && e.hasSharedBackoff()
+}
+
 // Only a known alias with non-null data and no associated error is eligible.
 // A top-level/unattributable error (incl missing rate-limit field) invalidates
 // the whole batch. Individual alias errors cannot make them zero.
@@ -54,10 +70,8 @@ func qualifiedAliases(raw []byte, expected []string) (map[string]json.RawMessage
 	}
 	// A provider can return a global rate-limit error with null/absent
 	// data. Preserve shared stop semantics before inspecting aliases.
-	for _, v := range e.Errors {
-		if v.Type == "RATE_LIMITED" || v.Type == "ABUSE_DETECTED" {
-			return nil, ErrSharedBackoff
-		}
+	if e.hasSharedBackoff() {
+		return nil, ErrSharedBackoff
 	}
 	if e.Data == nil {
 		return nil, unverified

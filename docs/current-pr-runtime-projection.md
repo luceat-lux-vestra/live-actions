@@ -24,15 +24,24 @@ Actual GraphQL dispatches count against the same physical turn cap but do not
 debit or change REST core quota observations. GraphQL primary point evidence
 and same-window low-water reserve remain separate. Shared HTTP 403/429
 rate-limit evidence, explicit Retry-After or GraphQL HTTP 200 rate errors
-stop the shared turn. Unusable response evidence revokes expansion; impossible
-physical accounting invalidates the whole turn. An unknown or exhausted
+stop the shared turn. A typed HTTP 200 global refusal preserves at least
+the shared minimum stop, even if its category header is unusable; only
+a qualified exhausted GraphQL reset can extend that window. Unusable
+response evidence revokes expansion; impossible physical accounting
+invalidates the whole turn. An unknown or exhausted
 GraphQL quota never leads to a new token or unconstrained extra worker.
 
 Current open-HEAD work precedes ordinary retained-history work. Keep a
 bounded four-request history reservation (when the total can reasonably
 support it), and preserve full-width opportunities for deferred exact legacy
-work; very small allowances alternate whole current/history turns. This may
-reduce complete current coverage and is reported as unknown/incomplete.
+work; very small usable REST allowances alternate whole current/history turns.
+When the REST allowance falls below two, the independent GraphQL lane can
+use at most ten physical dispatches under the same pacing/wall/backoff cap,
+with no legacy dispatch or REST debit. Deferred history remains available
+when REST capacity returns. An ordinary dispatched refusal or oversized
+response stops the current turn and rotates the affected repository behind
+other eligible work before a later retry. These bounds may reduce complete
+current coverage and are reported as unknown/incomplete.
 The current inventory also runs when zero legacy check identities are
 retained. The legacy and native paths are unchanged in meaning: no current
 API row is written as a synthetic observed event, completion, workflow metric
@@ -44,10 +53,16 @@ exclusion is the existing native GitHub Actions predicate; no provider
 roster, guessed slug-only ownership or new app API calls. The GraphQL app
 numeric ID and exact slug must match admitted ownership. Unrelated app
 metadata changes do not invalidate native ownership proof. Changed or
-expired native ownership evidence invalidates the prior completed view;
-until reacquired, affected check coverage is unverified. Exact terminal
-native skipped row timing exception is as in the independently reviewed
-source prototype: identity/lifecycle only, timing unavailable, no duration.
+expired native ownership evidence invalidates completed check coverage until
+reacquired. Independently qualified status-only samples may survive that
+reset at their exact admitted repository revision and original age; they
+are invalidated by changed identity, PR/HEAD/status population or evidence,
+explicitly invalid new evidence, a superseding completed generation, or
+original TTL expiry. Ordinary whole-request refusal supplies no replacement
+evidence. Exact terminal native skipped row timing exception is as in the
+independently reviewed source prototype: identity/lifecycle only, timing
+unavailable, no duration. The timing-unavailable count is scoped to the
+selected app/native check population.
 
 ## Read API and filters
 
@@ -94,8 +109,11 @@ status and status-context/native state text filters apply to retained history.
 Current app and repository options are combined by exact ID with legacy choices;
 unsafe legacy numbers are not promoted to a new identity. Existing local refresh
 coordination aborts superseded requests and expiry is also enforced locally
-without any provider polling. Only the local current projection endpoint is
-read; old or malformed API responses do not substitute a live zero.
+without any provider polling. Client freshness uses conservatively accumulated
+monotonic and wall-clock elapsed time from request start; local wake events
+and a bounded timer re-evaluate expiry, without reviving an expired generation.
+Only the local current projection endpoint is read; old or malformed API
+responses do not substitute a live zero.
 
 ## Actual local qualification
 
