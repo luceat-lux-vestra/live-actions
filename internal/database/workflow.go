@@ -589,7 +589,7 @@ func (db *DBWrapper) CleanupOldData(ctx context.Context, retentionPeriod time.Du
 	}
 
 	// Clean up old metrics snapshots
-	if _, err := tx.Exec("DELETE FROM metrics_snapshots WHERE timestamp < ?", cutoffTime); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM metrics_snapshots WHERE timestamp < ?", cutoff.UTC().Format("2006-01-02 15:04:05")); err != nil {
 		return 0, 0, 0, fmt.Errorf("failed to delete old metrics snapshots: %w", err)
 	}
 
@@ -606,13 +606,13 @@ func (db *DBWrapper) CleanupOldData(ctx context.Context, retentionPeriod time.Du
 // for longer than the given threshold as 'stale'. This handles cases
 // where webhook events were missed and jobs are left in a non-terminal state.
 func (db *DBWrapper) CleanupStaleJobs(ctx context.Context, threshold time.Duration) (int64, error) {
-	cutoffTime := time.Now().Add(-threshold).Format(time.RFC3339)
+	cutoffTime := time.Now().UTC().Add(-threshold).Format(time.RFC3339)
 
 	result, err := db.writeDB.ExecContext(ctx, `
 		UPDATE workflow_jobs
 		SET status = 'stale', completed_at = CURRENT_TIMESTAMP
 		WHERE status IN ('queued', 'in_progress')
-		AND created_at < ?`, cutoffTime)
+		AND julianday(created_at) < julianday(?)`, cutoffTime)
 	if err != nil {
 		return 0, fmt.Errorf("failed to mark stale jobs: %w", err)
 	}

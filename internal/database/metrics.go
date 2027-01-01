@@ -48,6 +48,16 @@ func (d *DBWrapper) GetMetricsHistory(ctx context.Context, since time.Duration) 
 	return snapshots, rows.Err()
 }
 
+// Native workflow timestamps preserve provider RFC3339 offsets. Use
+// an indexed, deliberately early text bound only as a scan prefilter;
+// the exact predicate compares instants with julianday. A 26-hour guard
+// covers any valid ±23:59 offset, permissive Go parser boundary values,
+// and legacy UTC timestamps. No accepted instant is excluded by the prefilter.
+func nativeJobTimeCutoffs(since time.Duration) (coarse, exact string) {
+	cutoff := time.Now().UTC().Add(-since)
+	return cutoff.Add(-26 * time.Hour).Format(time.RFC3339), cutoff.Format(time.RFC3339)
+}
+
 // GetMetricsSummary computes running_jobs, queued_jobs, avg_queue_time, and peak_demand
 // from the database for the given time window.
 func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) (map[string]float64, models.MetricsUpdateEvent, error) {
@@ -70,27 +80,30 @@ func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) 
 	result["queued_runs"] = float64(counts.QueuedRuns)
 
 	// workflow_jobs stores timestamps as RFC3339
-	jobsCutoff := time.Now().UTC().Add(-since).Format(time.RFC3339)
+	jobsCoarseCutoff, jobsCutoff := nativeJobTimeCutoffs(since)
 
 	// Average queue time: average seconds between created_at and started_at for
-	// jobs that started within the period.
+	// jobs that actually started within the period, excluding skipped and invalid timing.
 	var avgQueue float64
 	err = d.readDB.QueryRowContext(ctx, `SELECT COALESCE(AVG(
 		(julianday(started_at) - julianday(created_at)) * 86400
 	), 0) FROM workflow_jobs
-	WHERE started_at IS NOT NULL AND started_at >= ?`, jobsCutoff).Scan(&avgQueue)
+	WHERE started_at IS NOT NULL AND started_at >= ? AND julianday(started_at) >= julianday(?) AND COALESCE(conclusion, '') <> 'skipped'
+		AND julianday(started_at) >= julianday(created_at)`, jobsCoarseCutoff, jobsCutoff).Scan(&avgQueue)
 	if err != nil {
 		return result, models.MetricsUpdateEvent{}, fmt.Errorf("failed to get avg queue time: %w", err)
 	}
 	result["avg_queue_time"] = avgQueue
 
 	// Average run time: average seconds between started_at and completed_at for
-	// jobs that completed within the period.
+	// jobs that actually completed within the period, excluding inferred stale, skipped and invalid timing.
 	var avgRun float64
 	err = d.readDB.QueryRowContext(ctx, `SELECT COALESCE(AVG(
 		(julianday(completed_at) - julianday(started_at)) * 86400
 	), 0) FROM workflow_jobs
-	WHERE completed_at IS NOT NULL AND started_at IS NOT NULL AND completed_at >= ?`, jobsCutoff).Scan(&avgRun)
+	WHERE status = 'completed' AND completed_at IS NOT NULL AND started_at IS NOT NULL AND completed_at >= ? AND julianday(completed_at) >= julianday(?)
+		AND COALESCE(conclusion, '') <> 'skipped'
+		AND julianday(completed_at) >= julianday(started_at)`, jobsCoarseCutoff, jobsCutoff).Scan(&avgRun)
 	if err != nil {
 		return result, models.MetricsUpdateEvent{}, fmt.Errorf("failed to get avg run time: %w", err)
 	}
