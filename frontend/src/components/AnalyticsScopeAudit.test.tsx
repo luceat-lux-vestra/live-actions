@@ -1,0 +1,81 @@
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { FailureAnalytics } from "./FailureAnalytics"
+import { LabelDemand } from "./LabelDemand"
+import type { FailureAnalyticsResponse, LabelDemandResponse } from "../api/types"
+
+const { getFailureAnalytics, getLabelDemand } = vi.hoisted(() => ({
+  getFailureAnalytics: vi.fn(), getLabelDemand: vi.fn(),
+}))
+vi.mock("../api/client", () => ({ getFailureAnalytics, getLabelDemand }))
+vi.mock("recharts", () => {
+  const Stub = () => null
+  return { ResponsiveContainer: Stub, BarChart: Stub, Bar: Stub, AreaChart: Stub, Area: Stub, XAxis: Stub, YAxis: Stub, Tooltip: Stub, CartesianGrid: Stub }
+})
+const failures = (n: number): FailureAnalyticsResponse => ({
+  summary: { total_completed: n, total_failed: 0, total_cancelled: 0, failure_rate: 0, top_failing_jobs: [] }, trend: [],
+})
+const labels = (label: string): LabelDemandResponse => ({
+  summary: [{ label, total_jobs: 1, running: 1, queued: 0, avg_queue_seconds: 0 }], trend: [],
+})
+
+describe("analytics scope response races — audit", () => {
+  afterEach(() => {cleanup(); vi.resetAllMocks()})
+  it("does not show a previous repository failure result after a newer scope", async () => {
+    let resolveA!: (value: FailureAnalyticsResponse) => void
+    getFailureAnalytics.mockImplementationOnce(() => new Promise(resolve => { resolveA=resolve }))
+      .mockResolvedValueOnce(failures(22))
+    const {rerender} = render(<FailureAnalytics ready repo="owner/a" />)
+    const previous = getFailureAnalytics.mock.calls[0][2] as AbortSignal
+    rerender(<FailureAnalytics ready repo="owner/b" />)
+    expect(previous.aborted).toBe(true)
+    expect(await screen.findByText("22")).toBeInTheDocument()
+    await act(async () => { resolveA(failures(11)); await Promise.resolve() })
+    expect(within(screen.getByText("Total Completed").parentElement!).getByText("22")).toBeInTheDocument()
+    expect(screen.queryByText("11")).not.toBeInTheDocument()
+  })
+  it("does not show a previous repository label result after a newer scope", async () => {
+    let resolveA!: (value: LabelDemandResponse) => void
+    getLabelDemand.mockImplementationOnce(() => new Promise(resolve => { resolveA=resolve }))
+      .mockResolvedValueOnce(labels("new-scope-arm64"))
+    const {rerender} = render(<LabelDemand ready repo="owner/a" />)
+    const previous = getLabelDemand.mock.calls[0][2] as AbortSignal
+    rerender(<LabelDemand ready repo="owner/b" />)
+    expect(previous.aborted).toBe(true)
+    expect((await screen.findAllByText("new-scope-arm64")).length).toBeGreaterThan(0)
+    await act(async () => { resolveA(labels("old-scope-arm64")); await Promise.resolve() })
+    expect(screen.queryAllByText("new-scope-arm64").length).toBeGreaterThan(0)
+    expect(screen.queryAllByText("old-scope-arm64")).toHaveLength(0)
+  })
+  it("hides the old result while a different period loads, and requests it once", async () => {
+    let resolveWeek!: (value: FailureAnalyticsResponse) => void
+    getFailureAnalytics.mockResolvedValueOnce(failures(22))
+      .mockImplementationOnce(() => new Promise(resolve => { resolveWeek=resolve }))
+    const {unmount} = render(<FailureAnalytics ready repo="owner/a" />)
+    expect(await screen.findByText("22")).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button",{ name:"1w" }))
+    expect(screen.queryByText("22")).not.toBeInTheDocument()
+    expect(screen.getByRole("status")).toHaveTextContent("Loading analytics")
+    await waitFor(() => expect(getFailureAnalytics).toHaveBeenCalledTimes(2))
+    expect(getFailureAnalytics).toHaveBeenLastCalledWith("week","owner/a",expect.any(AbortSignal))
+    await act(async () => {resolveWeek(failures(33));await Promise.resolve()})
+    expect(screen.getByText("33")).toBeInTheDocument()
+    const latest=getFailureAnalytics.mock.calls[1][2] as AbortSignal
+    unmount()
+    expect(latest.aborted).toBe(true)
+  })
+  it("a failed new repository read is unknown, not old data or a false zero", async () => {
+    getFailureAnalytics.mockResolvedValueOnce(failures(22)).mockRejectedValueOnce(new Error("unavailable"))
+    const {rerender}=render(<FailureAnalytics ready repo="owner/a" />)
+    expect(await screen.findByText("22")).toBeInTheDocument()
+    rerender(<FailureAnalytics ready repo="owner/b" />)
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load analytics")
+    expect(screen.queryByText("22")).not.toBeInTheDocument()
+    expect(within(screen.getByText("Total Completed").parentElement!).getByText("—")).toBeInTheDocument()
+  })
+  it("describes the first-label grouping without claiming a job counts once per label", () => {
+    render(<LabelDemand ready={false} repo="" />)
+    expect(screen.getByText(/first recorded runner label/)).toBeInTheDocument()
+  })
+
+})

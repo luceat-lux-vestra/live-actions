@@ -218,15 +218,17 @@ export async function getMetrics(period: Period, signal?: AbortSignal): Promise<
 export async function getFailureAnalytics(
   period: Period,
   repo = '',
+  signal?: AbortSignal,
 ): Promise<FailureAnalyticsResponse> {
-  return fetchJson(`/api/analytics/failures?period=${period}${repoParam(repo)}`)
+  return fetchJson(`/api/analytics/failures?period=${period}${repoParam(repo)}`, signal)
 }
 
 export async function getLabelDemand(
   period: Period,
   repo = '',
+  signal?: AbortSignal,
 ): Promise<LabelDemandResponse> {
-  return fetchJson(`/api/analytics/labels?period=${period}${repoParam(repo)}`)
+  return fetchJson(`/api/analytics/labels?period=${period}${repoParam(repo)}`, signal)
 }
 
 export async function getRepositories(): Promise<RepositoriesResponse> {

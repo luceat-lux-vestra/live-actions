@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useMemo } from 'react'
 import { clsx } from 'clsx'
 import {
   ResponsiveContainer,
@@ -10,9 +10,10 @@ import {
   CartesianGrid,
 } from 'recharts'
 import { getLabelDemand } from '../api/client'
+import { useScopedAnalytics } from '../hooks/useScopedAnalytics'
 import { Card } from './Card'
 import { PERIODS, formatTime, formatSeconds } from '../utils/format'
-import type { LabelDemandResponse, Period } from '../api/types'
+import type { Period } from '../api/types'
 
 const CHART_COLORS = [
   '#34d399', '#60a5fa', '#fbbf24', '#f87171', '#a78bfa',
@@ -26,20 +27,7 @@ interface Props {
 
 export function LabelDemand({ ready, repo }: Props) {
   const [period, setPeriod] = useState<Period>('day')
-  const [data, setData] = useState<LabelDemandResponse | null>(null)
-
-  const load = useCallback((p: Period) => {
-    getLabelDemand(p, repo)
-      .then(setData)
-      .catch((err) => console.error('Failed to load label demand', err))
-  }, [repo])
-
-  useEffect(() => {
-    if (!ready) return
-    load(period)
-    const interval = setInterval(() => load(period), 30_000)
-    return () => clearInterval(interval)
-  }, [period, load, ready])
+  const { data, error } = useScopedAnalytics(ready, repo, period, getLabelDemand)
 
   const labels = useMemo(() => {
     if (!data?.summary) return []
@@ -68,6 +56,9 @@ export function LabelDemand({ ready, repo }: Props) {
 
   return (
     <div className="space-y-6">
+      {error && <p role="alert" className="text-sm text-amber-400">Could not load analytics for this repository and period. Retrying automatically.</p>}
+      {!data && !error && <p role="status" className="text-sm text-gray-400">Loading analytics for this repository and period…</p>}
+      <p className="text-xs text-gray-400">Jobs with labels are grouped by the first recorded runner label; each job counts once, not once per label.</p>
       {/* Current demand per label */}
       {activeLabels.length > 0 && (
         <div>
@@ -93,10 +84,7 @@ export function LabelDemand({ ready, repo }: Props) {
             {PERIODS.map((p) => (
               <button
                 key={p.value}
-                onClick={() => {
-                  setPeriod(p.value)
-                  load(p.value)
-                }}
+                onClick={() => setPeriod(p.value)}
                 className={clsx(
                   'rounded-md px-3 py-1.5 text-xs font-medium transition-colors',
                   period === p.value
@@ -113,7 +101,7 @@ export function LabelDemand({ ready, repo }: Props) {
         <div className="h-[240px] sm:h-[320px]">
           {trendData.length === 0 ? (
             <div className="flex h-full items-center justify-center">
-              <span className="text-sm text-gray-600">No data available for this period</span>
+              <span className="text-sm text-gray-600">{data ? 'No data available for this period' : 'No loaded result for this scope'}</span>
             </div>
           ) : (
             <ResponsiveContainer width="100%" height="100%">
@@ -205,7 +193,7 @@ export function LabelDemand({ ready, repo }: Props) {
               {summary.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="py-8 text-center text-sm text-gray-600">
-                    No data available for this period
+                    {data ? 'No data available for this period' : 'No loaded result for this scope'}
                   </td>
                 </tr>
               ) : (

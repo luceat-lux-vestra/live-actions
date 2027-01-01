@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useMemo } from 'react'
 import { clsx } from 'clsx'
 import {
   ResponsiveContainer,
@@ -11,9 +11,10 @@ import {
 } from 'recharts'
 import { ExternalLink } from 'lucide-react'
 import { getFailureAnalytics } from '../api/client'
+import { useScopedAnalytics } from '../hooks/useScopedAnalytics'
 import { Card } from './Card'
 import { PERIODS, formatTime } from '../utils/format'
-import type { FailureAnalyticsResponse, Period } from '../api/types'
+import type { Period } from '../api/types'
 
 interface Props {
   ready: boolean
@@ -22,23 +23,7 @@ interface Props {
 
 export function FailureAnalytics({ ready, repo }: Props) {
   const [period, setPeriod] = useState<Period>('day')
-  const [data, setData] = useState<FailureAnalyticsResponse | null>(null)
-
-  const load = useCallback(
-    (p: Period) => {
-      getFailureAnalytics(p, repo)
-        .then(setData)
-        .catch((err) => console.error('Failed to load failure analytics', err))
-    },
-    [repo],
-  )
-
-  useEffect(() => {
-    if (!ready) return
-    load(period)
-    const interval = setInterval(() => load(period), 30_000)
-    return () => clearInterval(interval)
-  }, [period, load, ready])
+  const { data, error } = useScopedAnalytics(ready, repo, period, getFailureAnalytics)
 
   const trendData = useMemo(() => {
     if (!data?.trend) return []
@@ -54,20 +39,22 @@ export function FailureAnalytics({ ready, repo }: Props) {
 
   return (
     <div className="space-y-6">
+      {error && <p role="alert" className="text-sm text-amber-400">Could not load analytics for this repository and period. Retrying automatically.</p>}
+      {!data && !error && <p role="status" className="text-sm text-gray-400">Loading analytics for this repository and period…</p>}
       {/* Summary Cards */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <Card label="Total Completed" value={summary?.total_completed ?? 0} />
+        <Card label="Total Completed" value={summary?.total_completed ?? '—'} />
         <Card
           label="Total Failures"
-          value={summary?.total_failed ?? 0}
+          value={summary?.total_failed ?? '—'}
           accent={summary?.total_failed ? 'red' : 'default'}
         />
         <Card
           label="Failure Rate"
-          value={`${(summary?.failure_rate ?? 0).toFixed(1)}%`}
+          value={summary ? `${summary.failure_rate.toFixed(1)}%` : '—'}
           accent={summary?.failure_rate && summary.failure_rate > 10 ? 'red' : 'default'}
         />
-        <Card label="Cancelled" value={summary?.total_cancelled ?? 0} />
+        <Card label="Cancelled" value={summary?.total_cancelled ?? '—'} />
       </div>
 
       {/* Failure Trend Chart */}
@@ -78,10 +65,7 @@ export function FailureAnalytics({ ready, repo }: Props) {
             {PERIODS.map((p) => (
               <button
                 key={p.value}
-                onClick={() => {
-                  setPeriod(p.value)
-                  load(p.value)
-                }}
+                onClick={() => setPeriod(p.value)}
                 className={clsx(
                   'rounded-md px-3 py-1.5 text-xs font-medium transition-colors',
                   period === p.value
@@ -98,7 +82,7 @@ export function FailureAnalytics({ ready, repo }: Props) {
         <div className="h-[240px] sm:h-[320px]">
           {trendData.length === 0 ? (
             <div className="flex h-full items-center justify-center">
-              <span className="text-sm text-gray-600">No data available for this period</span>
+              <span className="text-sm text-gray-600">{data ? 'No data available for this period' : 'No loaded result for this scope'}</span>
             </div>
           ) : (
             <ResponsiveContainer width="100%" height="100%">
@@ -176,7 +160,7 @@ export function FailureAnalytics({ ready, repo }: Props) {
               {(!summary?.top_failing_jobs || summary.top_failing_jobs.length === 0) ? (
                 <tr>
                   <td colSpan={4} className="py-8 text-center text-sm text-gray-600">
-                    No failures in this period
+                    {data ? 'No failures in this period' : 'No loaded result for this scope'}
                   </td>
                 </tr>
               ) : (
