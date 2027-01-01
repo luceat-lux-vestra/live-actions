@@ -42,6 +42,8 @@ const LabelTrendChart = ({ labels, trendData, period, onPeriodChange, emptyMessa
         {PERIODS.map((p) => (
           <button
             key={p.value}
+            type="button"
+            aria-pressed={period === p.value}
             onClick={() => onPeriodChange(p.value)}
             className={clsx(
               'rounded-md px-3 py-1.5 text-xs font-medium transition-colors',

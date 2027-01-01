@@ -151,6 +151,8 @@ export const FailureAnalytics = ({ ready, repo }: Props) => {
             {PERIODS.map((p) => (
               <button
                 key={p.value}
+                type="button"
+                aria-pressed={period === p.value}
                 onClick={() => setPeriod(p.value)}
                 className={clsx(
                   'rounded-md px-3 py-1.5 text-xs font-medium transition-colors',

@@ -2,8 +2,11 @@ import { useCallback, useState } from 'react'
 import type { Period } from '../api/types'
 import { useQueuedRefresh } from './useQueuedRefresh'
 
+type Scope = { ready: boolean; key: string }
+type AnalyticsState<T> = { scope: Scope; data: T | null; error: boolean }
+
 // Reuse one-at-a-time local refresh and cancellation; every displayed result
-// belongs to the selected repository and time period.
+// belongs to the current uninterrupted repository and time-period selection.
 export const useScopedAnalytics = <T,>(
   ready: boolean,
   repo: string,
@@ -11,22 +14,31 @@ export const useScopedAnalytics = <T,>(
   fetchData: (period: Period, repo: string, signal?: AbortSignal) => Promise<T>,
 ) => {
   const key = JSON.stringify([repo, period])
-  const [result, setResult] = useState<{ key: string; data: T } | null>(null)
-  const [errorKey, setErrorKey] = useState<string | null>(null)
+  const [state, setState] = useState<AnalyticsState<T>>({
+    scope: { ready, key }, data: null, error: false,
+  })
+  const scopeChanged = state.scope.ready !== ready || state.scope.key !== key
+  if (scopeChanged) {
+    // Reset during render, before the new scope commits. Revisiting a key
+    // (or re-enabling readiness) must start a new generation, not a cache hit.
+    setState({ scope: { ready, key }, data: null, error: false })
+  }
+  const scope = state.scope
   const load = useCallback(async (signal: AbortSignal) => {
     try {
       const data = await fetchData(period, repo, signal)
       if (signal.aborted) return
-      setResult({ key, data })
-      setErrorKey(null)
+      setState(previous => previous.scope === scope ? { scope, data, error: false } : previous)
     } catch {
-      if (!signal.aborted) setErrorKey(key)
+      if (!signal.aborted) {
+        setState(previous => previous.scope === scope ? { ...previous, error: true } : previous)
+      }
     }
-  }, [fetchData, period, repo, key])
+  }, [fetchData, period, repo, scope])
   // Preserve the former 30-second periodic analytics refresh; no provider
   // polling and no additional interval beside the shared queued refresh.
   useQueuedRefresh(ready, load, 0, false, 0)
-  const error = ready && errorKey === key
-  const data = ready && !error && result?.key === key ? result.data : null
+  const error = ready && !scopeChanged && state.error
+  const data = ready && !scopeChanged && !error ? state.data : null
   return { data, error }
 }
