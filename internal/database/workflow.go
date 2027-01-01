@@ -371,10 +371,10 @@ func (db *DBWrapper) GetWorkflowRunsPaginated(ctx context.Context, page int, lim
 		return nil, 0, err
 	}
 
-	queryArgs := append(args, limit, offset)
+	args = append(args, limit, offset)
 	rows, err := db.readDB.QueryContext(ctx,
 		"SELECT id, name, status, repository, html_url, display_title, conclusion, created_at, run_started_at, updated_at, run_attempt FROM workflow_runs "+where+" ORDER BY created_at DESC LIMIT ? OFFSET ?",
-		queryArgs...)
+		args...)
 	if err != nil {
 		return nil, 0, err
 	}
