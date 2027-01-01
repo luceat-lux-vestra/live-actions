@@ -19,6 +19,12 @@ const labels = (label: string): LabelDemandResponse => ({
   summary: [{ label, total_jobs: 1, running: 1, queued: 0, avg_queue_seconds: 0 }], trend: [],
 })
 
+const totalCompletedCard = () => {
+  const card = screen.getByText("Total Completed").parentElement
+  if (!card) throw new Error("Total Completed card is absent")
+  return within(card)
+}
+
 describe("analytics scope response races — audit", () => {
   afterEach(() => {cleanup(); vi.resetAllMocks()})
   it("does not show a previous repository failure result after a newer scope", async () => {
@@ -31,7 +37,7 @@ describe("analytics scope response races — audit", () => {
     expect(previous.aborted).toBe(true)
     expect(await screen.findByText("22")).toBeInTheDocument()
     await act(async () => { resolveA(failures(11)); await Promise.resolve() })
-    expect(within(screen.getByText("Total Completed").parentElement!).getByText("22")).toBeInTheDocument()
+    expect(totalCompletedCard().getByText("22")).toBeInTheDocument()
     expect(screen.queryByText("11")).not.toBeInTheDocument()
   })
   it("does not show a previous repository label result after a newer scope", async () => {
@@ -71,11 +77,11 @@ describe("analytics scope response races — audit", () => {
     rerender(<FailureAnalytics ready repo="owner/b" />)
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not load analytics")
     expect(screen.queryByText("22")).not.toBeInTheDocument()
-    expect(within(screen.getByText("Total Completed").parentElement!).getByText("—")).toBeInTheDocument()
+    expect(totalCompletedCard().getByText("—")).toBeInTheDocument()
   })
   it("describes the first-label grouping without claiming a job counts once per label", () => {
     render(<LabelDemand ready={false} repo="" />)
-    expect(screen.getByText(/first recorded runner label/)).toBeInTheDocument()
+    expect(screen.getByText(/within the selected period.*first recorded runner label/)).toBeInTheDocument()
   })
 
 })

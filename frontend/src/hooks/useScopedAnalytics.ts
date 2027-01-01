@@ -4,12 +4,12 @@ import { useQueuedRefresh } from './useQueuedRefresh'
 
 // Reuse one-at-a-time local refresh and cancellation; every displayed result
 // belongs to the selected repository and time period.
-export function useScopedAnalytics<T>(
+export const useScopedAnalytics = <T,>(
   ready: boolean,
   repo: string,
   period: Period,
   fetchData: (period: Period, repo: string, signal?: AbortSignal) => Promise<T>,
-) {
+) => {
   const key = JSON.stringify([repo, period])
   const [result, setResult] = useState<{ key: string; data: T } | null>(null)
   const [errorKey, setErrorKey] = useState<string | null>(null)

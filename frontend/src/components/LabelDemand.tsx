@@ -12,6 +12,7 @@ import {
 import { getLabelDemand } from '../api/client'
 import { useScopedAnalytics } from '../hooks/useScopedAnalytics'
 import { Card } from './Card'
+import { AnalyticsScopeNotice } from './AnalyticsScopeNotice'
 import { PERIODS, formatTime, formatSeconds } from '../utils/format'
 import type { Period } from '../api/types'
 
@@ -53,16 +54,16 @@ export function LabelDemand({ ready, repo }: Props) {
 
   const summary = data?.summary ?? []
   const activeLabels = summary.filter((s) => s.running > 0 || s.queued > 0)
+  const emptyMessage = data ? 'No data available for this period' : 'No loaded result for this scope'
 
   return (
     <div className="space-y-6">
-      {error && <p role="alert" className="text-sm text-amber-400">Could not load analytics for this repository and period. Retrying automatically.</p>}
-      {!data && !error && <p role="status" className="text-sm text-gray-400">Loading analytics for this repository and period…</p>}
-      <p className="text-xs text-gray-400">Jobs with labels are grouped by the first recorded runner label; each job counts once, not once per label.</p>
+      <AnalyticsScopeNotice error={error} loaded={data !== null} />
+      <p className="text-xs text-gray-400">Jobs created within the selected period are grouped by the first recorded runner label; each labelled job counts once, not once per label.</p>
       {/* Current demand per label */}
       {activeLabels.length > 0 && (
         <div>
-          <h3 className="mb-3 text-sm font-semibold text-gray-200">Current Demand</h3>
+          <h3 className="mb-3 text-sm font-semibold text-gray-200">Current Demand (Selected Period)</h3>
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
             {activeLabels.map((s) => (
               <Card
@@ -101,7 +102,7 @@ export function LabelDemand({ ready, repo }: Props) {
         <div className="h-[240px] sm:h-[320px]">
           {trendData.length === 0 ? (
             <div className="flex h-full items-center justify-center">
-              <span className="text-sm text-gray-600">{data ? 'No data available for this period' : 'No loaded result for this scope'}</span>
+              <span className="text-sm text-gray-600">{emptyMessage}</span>
             </div>
           ) : (
             <ResponsiveContainer width="100%" height="100%">
@@ -193,7 +194,7 @@ export function LabelDemand({ ready, repo }: Props) {
               {summary.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="py-8 text-center text-sm text-gray-600">
-                    {data ? 'No data available for this period' : 'No loaded result for this scope'}
+                    {emptyMessage}
                   </td>
                 </tr>
               ) : (

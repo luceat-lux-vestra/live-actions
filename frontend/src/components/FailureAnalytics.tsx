@@ -13,13 +13,31 @@ import { ExternalLink } from 'lucide-react'
 import { getFailureAnalytics } from '../api/client'
 import { useScopedAnalytics } from '../hooks/useScopedAnalytics'
 import { Card } from './Card'
+import { AnalyticsScopeNotice } from './AnalyticsScopeNotice'
 import { PERIODS, formatTime } from '../utils/format'
-import type { Period } from '../api/types'
+import type { FailureAnalyticsSummary, Period } from '../api/types'
 
 interface Props {
   ready: boolean
   repo: string
 }
+
+const FailureSummaryCards = ({ summary }: { summary?: FailureAnalyticsSummary }) => (
+  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+    <Card label="Total Completed" value={summary?.total_completed ?? '—'} />
+    <Card
+      label="Total Failures"
+      value={summary?.total_failed ?? '—'}
+      accent={summary?.total_failed ? 'red' : 'default'}
+    />
+    <Card
+      label="Failure Rate"
+      value={summary ? `${summary.failure_rate.toFixed(1)}%` : '—'}
+      accent={summary?.failure_rate && summary.failure_rate > 10 ? 'red' : 'default'}
+    />
+    <Card label="Cancelled" value={summary?.total_cancelled ?? '—'} />
+  </div>
+)
 
 export function FailureAnalytics({ ready, repo }: Props) {
   const [period, setPeriod] = useState<Period>('day')
@@ -39,23 +57,8 @@ export function FailureAnalytics({ ready, repo }: Props) {
 
   return (
     <div className="space-y-6">
-      {error && <p role="alert" className="text-sm text-amber-400">Could not load analytics for this repository and period. Retrying automatically.</p>}
-      {!data && !error && <p role="status" className="text-sm text-gray-400">Loading analytics for this repository and period…</p>}
-      {/* Summary Cards */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <Card label="Total Completed" value={summary?.total_completed ?? '—'} />
-        <Card
-          label="Total Failures"
-          value={summary?.total_failed ?? '—'}
-          accent={summary?.total_failed ? 'red' : 'default'}
-        />
-        <Card
-          label="Failure Rate"
-          value={summary ? `${summary.failure_rate.toFixed(1)}%` : '—'}
-          accent={summary?.failure_rate && summary.failure_rate > 10 ? 'red' : 'default'}
-        />
-        <Card label="Cancelled" value={summary?.total_cancelled ?? '—'} />
-      </div>
+      <AnalyticsScopeNotice error={error} loaded={data !== null} />
+      <FailureSummaryCards summary={summary} />
 
       {/* Failure Trend Chart */}
       <div className="rounded-xl border border-gray-800 bg-gray-900 p-5">

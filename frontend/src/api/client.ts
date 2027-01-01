@@ -215,20 +215,20 @@ export async function getMetrics(period: Period, signal?: AbortSignal): Promise<
   return fetchJson(`/api/metrics/query_range?period=${period}`, signal)
 }
 
-export async function getFailureAnalytics(
+export const getFailureAnalytics = async (
   period: Period,
   repo = '',
   signal?: AbortSignal,
-): Promise<FailureAnalyticsResponse> {
-  return fetchJson(`/api/analytics/failures?period=${period}${repoParam(repo)}`, signal)
+): Promise<FailureAnalyticsResponse> => {
+  return await fetchJson(`/api/analytics/failures?period=${period}${repoParam(repo)}`, signal)
 }
 
-export async function getLabelDemand(
+export const getLabelDemand = async (
   period: Period,
   repo = '',
   signal?: AbortSignal,
-): Promise<LabelDemandResponse> {
-  return fetchJson(`/api/analytics/labels?period=${period}${repoParam(repo)}`, signal)
+): Promise<LabelDemandResponse> => {
+  return await fetchJson(`/api/analytics/labels?period=${period}${repoParam(repo)}`, signal)
 }
 
 export async function getRepositories(): Promise<RepositoriesResponse> {
