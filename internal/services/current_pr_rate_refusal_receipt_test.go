@@ -36,7 +36,7 @@ func TestCurrentPRRefusalRetainsIndependentQuotaReceipt(t *testing.T) {
 			ctx := context.Background()
 			now := time.Now().UTC().Truncate(time.Second)
 			logical := now
-			r, p := testStatusQuotaProjection(t, ctx, now, func() time.Time { return logical }, func(context.Context, time.Duration) error { return nil }, 1, "observed", "status")
+			r, p := testStatusQuotaProjection(ctx, t, now, func() time.Time { return logical }, func(context.Context, time.Duration) error { return nil }, 1, "observed", "status")
 			calls := 0
 			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
 				require.Equal(t, http.MethodPost, req.Method)
@@ -74,7 +74,7 @@ func TestCurrentPRExhaustedTypedRefusalPreservesPriorWindow(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	logical := now
-	r, p := testStatusQuotaProjection(t, ctx, now, func() time.Time { return logical }, func(context.Context, time.Duration) error { return nil }, 1, "observed", "status")
+	r, p := testStatusQuotaProjection(ctx, t, now, func() time.Time { return logical }, func(context.Context, time.Duration) error { return nil }, 1, "observed", "status")
 	calls := 0
 	shorterReset := now.Add(30 * time.Minute)
 	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {

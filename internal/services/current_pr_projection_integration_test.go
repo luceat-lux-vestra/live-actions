@@ -51,7 +51,7 @@ func testProjectionReconciler(t *testing.T, db *database.DBWrapper, clock func()
 
 // Seed only the repository identity through the original commit-status
 // observation path. No retained check identities or notification writes.
-func seedProjectionStatus(t *testing.T, ctx context.Context, db *database.DBWrapper, now time.Time, head int, statusContext, delivery string) {
+func seedProjectionStatus(ctx context.Context, t *testing.T, db *database.DBWrapper, now time.Time, head int, statusContext, delivery string) {
 	t.Helper()
 	e := models.CommitStatusEvent{ID: 1, Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, SHA: fmt.Sprintf("%040x", head), Context: statusContext, State: "pending", CreatedAt: now}
 	_, err := db.StoreCommitStatusObservation(ctx, e, delivery, now)
@@ -60,10 +60,10 @@ func seedProjectionStatus(t *testing.T, ctx context.Context, db *database.DBWrap
 
 // Standard status-only quota scenario: use the same stored fixture,
 // explicit fake clock, and initial independent REST receipt.
-func testStatusQuotaProjection(t *testing.T, ctx context.Context, now time.Time, clock func() time.Time, wait func(context.Context, time.Duration) error, head int, statusContext, delivery string) (*RunReconciler, *CurrentPRProjection) {
+func testStatusQuotaProjection(ctx context.Context, t *testing.T, now time.Time, clock func() time.Time, wait func(context.Context, time.Duration) error, head int, statusContext, delivery string) (*RunReconciler, *CurrentPRProjection) {
 	t.Helper()
 	db, _ := testProjectionDB(t)
-	seedProjectionStatus(t, ctx, db, now, head, statusContext, delivery)
+	seedProjectionStatus(ctx, t, db, now, head, statusContext, delivery)
 	r, p := testProjectionReconciler(t, db, clock, wait)
 	r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
 	return r, p
@@ -72,7 +72,7 @@ func testStatusQuotaProjection(t *testing.T, ctx context.Context, now time.Time,
 // Seed the exact retained check used by the HTTP refusal, tiny quota and
 // interrupted-history integration scenarios. Its identity/timestamps must
 // match the corresponding synthetic REST response.
-func seedProjectionHistory(t *testing.T, ctx context.Context, db *database.DBWrapper, now time.Time) (models.CheckRunEvent, time.Time) {
+func seedProjectionHistory(ctx context.Context, t *testing.T, db *database.DBWrapper, now time.Time) (models.CheckRunEvent, time.Time) {
 	t.Helper()
 	event := externalCheckStateFixture().Observation.Event
 	event.Repository = models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}
@@ -307,7 +307,7 @@ func TestCurrentPRIntegratedZeroLegacyAndSharedRateStop(t *testing.T) {
 			now := time.Now().UTC().Truncate(time.Second)
 			logical := now
 			// Status-only repository inventory has zero legacy check observation IDs.
-			r, p := testStatusQuotaProjection(t, ctx, now, func() time.Time { return logical }, nil, 1, "observed", "status")
+			r, p := testStatusQuotaProjection(ctx, t, now, func() time.Time { return logical }, nil, 1, "observed", "status")
 			calls := 0
 			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
 				calls++
@@ -363,7 +363,7 @@ func TestCurrentPRIntegratedExplicitRetryAfterStopsBothLanes(t *testing.T) {
 			// time so every Retry-After gate must use one consistent anchor.
 			now := time.Now().UTC().Truncate(time.Second).Add(3 * time.Hour)
 			logical := now
-			seedProjectionHistory(t, ctx, db, now)
+			seedProjectionHistory(ctx, t, db, now)
 			r, p := testProjectionReconciler(t, db, func() time.Time { return logical }, func(_ context.Context, d time.Duration) error { logical = logical.Add(d); return nil })
 			r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
 			graph, rest := 0, 0
@@ -407,8 +407,8 @@ func TestCurrentPRIntegratedTinyQuotaAlternatesWholeTurns(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	logical := now
-	event, started := seedProjectionHistory(t, ctx, db, now)
-	r, p := testProjectionReconciler(t, db, func() time.Time { return logical }, func(_ context.Context, d time.Duration) error { return nil })
+	event, started := seedProjectionHistory(ctx, t, db, now)
+	r, p := testProjectionReconciler(t, db, func() time.Time { return logical }, func(context.Context, time.Duration) error { return nil })
 	r.observeExternalCoreRate(coreHeaders(5000, 1002, logical.Add(15*time.Minute)), logical)
 	graph, rest := 0, 0
 	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
@@ -683,7 +683,7 @@ func TestCurrentPRIntegratedProactiveScopeContradictionPublishesUnknownBeforeNew
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	logical := now
-	seedProjectionStatus(t, ctx, db, now, 10000, "admitted", "fixture")
+	seedProjectionStatus(ctx, t, db, now, 10000, "admitted", "fixture")
 	r, p := testProjectionReconciler(t, db, func() time.Time { return logical }, func(context.Context, time.Duration) error { return nil })
 	r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
 	graph, head, remaining := 0, 10000, 4900
@@ -773,7 +773,7 @@ func TestCurrentPRIntegratedWallStopReservesWholeHistoryNext(t *testing.T) {
 			ctx := context.Background()
 			now := time.Now().UTC().Truncate(time.Second)
 			logical := now
-			event, started := seedProjectionHistory(t, ctx, db, now)
+			event, started := seedProjectionHistory(ctx, t, db, now)
 			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
 			require.NoError(t, err)
 			r.externalClock = func() time.Time { return logical }
@@ -896,7 +896,7 @@ func TestCurrentPRWallHistoryPromiseSurvivesInterruptedReservedTurn(t *testing.T
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	logical := now
-	event, started := seedProjectionHistory(t, ctx, db, now)
+	event, started := seedProjectionHistory(ctx, t, db, now)
 	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
 	require.NoError(t, err)
 	r.externalClock = func() time.Time { return logical }
@@ -970,7 +970,7 @@ func TestCurrentPRWallHistoryPromiseSettlesCompleteEmptyScan(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	logical := now
-	seedProjectionHistory(t, ctx, db, now)
+	seedProjectionHistory(ctx, t, db, now)
 	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
 	require.NoError(t, err)
 	r.externalClock = func() time.Time { return logical }

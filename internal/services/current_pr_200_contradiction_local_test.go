@@ -36,7 +36,7 @@ func TestCurrentPRHTTP200ContradictoryQuotaStopsExpansion(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			now := time.Now().UTC().Truncate(time.Second)
-			r, p := testStatusQuotaProjection(t, ctx, now, func() time.Time { return now }, func(context.Context, time.Duration) error { return nil }, 10000, "admitted", "fixture")
+			r, p := testStatusQuotaProjection(ctx, t, now, func() time.Time { return now }, func(context.Context, time.Duration) error { return nil }, 10000, "admitted", "fixture")
 			graph := 0
 			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
 				require.Equal(t, http.MethodPost, req.Method)
