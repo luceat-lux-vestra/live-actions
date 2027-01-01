@@ -46,7 +46,7 @@ This integration branch builds on [upstream Live Actions](https://github.com/gat
 - Label summary table with total jobs, current running/queued counts, and average queue time
 
 #### **⚡ Runner Analytics**
-- Monitor workflow queue times and peak demand periods; dashboard duration averages exclude skipped jobs, inferred stale completions and reversed timestamps
+- Monitor workflow queue times and peak demand periods; dashboard duration averages exclude skipped jobs, inferred stale completions and reversed timestamps. New native job and run timestamps are stored in UTC. Legacy time fields unparseable by SQLite remain unqualified for time-window analytics and age-based cleanup; existing data is not rewritten
 
 #### **📡 Prometheus Metrics**
 - `/metrics` endpoint for integration with existing observability platforms

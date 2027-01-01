@@ -234,6 +234,7 @@ func TestJobReconciliationMissingLinkParentSnapshotGuard(t *testing.T) {
 	_, err := db.AddOrUpdateRun(ctx, run, now)
 	require.NoError(t, err)
 	job := newJob(1, models.JobStatusStale)
+	job.CreatedAt = now.Add(-time.Minute) // completion must not precede fixture creation
 	job.RunID = 10
 	job.HtmlUrl = ""
 	_, err = db.AddOrUpdateJob(ctx, job, now)

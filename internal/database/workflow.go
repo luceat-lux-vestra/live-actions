@@ -189,7 +189,7 @@ func (db *DBWrapper) MutateWorkflowJobForDelivery(ctx context.Context, workflowJ
 			run_id = excluded.run_id,
 			run_attempt = excluded.run_attempt`,
 		workflowJob.ID, string(workflowJob.Name), string(workflowJob.Status), labelsToJSON(workflowJob.Labels),
-		workflowJob.HtmlUrl, string(workflowJob.Conclusion), workflowJob.CreatedAt.Format(time.RFC3339), formatNullableTime(workflowJob.StartedAt), formatNullableTime(workflowJob.CompletedAt), workflowJob.RunID, workflowJob.RunAttempt,
+		workflowJob.HtmlUrl, string(workflowJob.Conclusion), workflowJob.CreatedAt.UTC().Format(time.RFC3339), formatNullableTime(workflowJob.StartedAt), formatNullableTime(workflowJob.CompletedAt), workflowJob.RunID, workflowJob.RunAttempt,
 	)
 
 	if err != nil {
@@ -315,7 +315,7 @@ func (db *DBWrapper) MutateWorkflowRunForDelivery(ctx context.Context, workflowR
 			run_attempt = excluded.run_attempt`,
 		workflowRun.ID, string(workflowRun.Name), string(workflowRun.Status), string(workflowRun.RepositoryName),
 		string(workflowRun.HtmlUrl), string(workflowRun.DisplayTitle), string(workflowRun.Conclusion),
-		workflowRun.CreatedAt.Format(time.RFC3339), formatNullableTime(workflowRun.RunStartedAt), formatNullableTime(workflowRun.UpdatedAt), workflowRun.RunAttempt,
+		workflowRun.CreatedAt.UTC().Format(time.RFC3339), formatNullableTime(workflowRun.RunStartedAt), formatNullableTime(workflowRun.UpdatedAt), workflowRun.RunAttempt,
 	)
 
 	if err != nil {
@@ -684,12 +684,14 @@ func (db *DBWrapper) ObserveJobCounts(ctx context.Context) (models.MetricsUpdate
 	return counts, nil
 }
 
-// formatNullableTime formats a time.Time as RFC3339 string, returning nil for zero times
+// formatNullableTime writes a native timestamp in canonical UTC RFC3339.
+// SQLite date functions do not parse every numeric offset accepted by Go.
+// Preserve the instant at storage time, and keep absent evidence NULL.
 func formatNullableTime(t time.Time) interface{} {
 	if t.IsZero() {
 		return nil
 	}
-	return t.Format(time.RFC3339)
+	return t.UTC().Format(time.RFC3339)
 }
 
 // parseTime parses an RFC3339 string into time.Time, returning zero time on failure

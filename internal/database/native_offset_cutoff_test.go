@@ -9,10 +9,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Existing databases may contain pre-normalization timestamp strings.
+// Seed those exact legacy rows explicitly rather than bypassing the new
+// write contract in production code.
+func seedLegacyOffsetJob(ctx context.Context, t *testing.T, db *DBWrapper, job models.WorkflowJob, now time.Time) {
+	t.Helper()
+	_, err := db.AddOrUpdateJob(ctx, job, now)
+	require.NoError(t, err)
+	legacyNullable := func(ts time.Time) any {
+		if ts.IsZero() {
+			return nil
+		}
+		return ts.Format(time.RFC3339)
+	}
+	_, err = db.writeDB.ExecContext(ctx, "UPDATE workflow_jobs SET created_at=?, started_at=?, completed_at=? WHERE id=?",
+		job.CreatedAt.Format(time.RFC3339), legacyNullable(job.StartedAt), legacyNullable(job.CompletedAt), job.ID)
+	require.NoError(t, err)
+}
+
 // Stored RFC3339 timestamps can carry offsets. The text ordering of an
 // instant is not chronological under mixed offsets or compared with UTC.
 func TestNativeAuditAnalyticsUsesInstantNotWallTime(t *testing.T) {
-	db := newTestDB(t)
+	db := newTestDB(t).(*DBWrapper)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	recent := newJob(1, models.JobStatusCompleted)
@@ -28,14 +46,13 @@ func TestNativeAuditAnalyticsUsesInstantNotWallTime(t *testing.T) {
 	old.Conclusion = "success"
 	old.Labels = []string{"old"}
 	for _, job := range []models.WorkflowJob{recent, old} {
-		_, err := db.AddOrUpdateJob(ctx, job, now)
-		require.NoError(t, err)
+		seedLegacyOffsetJob(ctx, t, db, job, now)
 	}
-	wrapper := db.(*DBWrapper)
+	wrapper := db
 	var recentStored, oldStored string
 	require.NoError(t, wrapper.readDB.QueryRowContext(ctx, "SELECT created_at FROM workflow_jobs WHERE id=1").Scan(&recentStored))
 	require.NoError(t, wrapper.readDB.QueryRowContext(ctx, "SELECT created_at FROM workflow_jobs WHERE id=2").Scan(&oldStored))
-	t.Logf("accepted stored RFC3339 timestamps recent=%s old=%s cutoff=%s", recentStored, oldStored, now.Add(-time.Hour).Format(time.RFC3339))
+	t.Logf("legacy stored RFC3339 timestamps recent=%s old=%s cutoff=%s", recentStored, oldStored, now.Add(-time.Hour).Format(time.RFC3339))
 	require.Contains(t, recentStored, "-07:00")
 	require.Contains(t, oldStored, "+09:00")
 	m, _, err := db.GetMetricsSummary(ctx, time.Hour)
@@ -62,7 +79,7 @@ func TestNativeAuditAnalyticsUsesInstantNotWallTime(t *testing.T) {
 }
 
 func TestNativeAuditStaleCleanupUsesInstantNotWallTime(t *testing.T) {
-	db := newTestDB(t)
+	db := newTestDB(t).(*DBWrapper)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	recent := newJob(1, models.JobStatusInProgress)
@@ -72,8 +89,7 @@ func TestNativeAuditStaleCleanupUsesInstantNotWallTime(t *testing.T) {
 	old.CreatedAt = now.Add(-4 * time.Hour).In(time.FixedZone("East", 9*3600))
 	old.StartedAt = old.CreatedAt.Add(time.Minute)
 	for _, job := range []models.WorkflowJob{recent, old} {
-		_, err := db.AddOrUpdateJob(ctx, job, now)
-		require.NoError(t, err)
+		seedLegacyOffsetJob(ctx, t, db, job, now)
 	}
 	count, err := db.CleanupStaleJobs(ctx, time.Hour)
 	require.NoError(t, err)

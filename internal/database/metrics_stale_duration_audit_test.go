@@ -196,6 +196,9 @@ func TestAuditRetentionPreservesNewerSameDateNativeSnapshots(t *testing.T) {
 	require.NoError(t, db.readDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM metrics_snapshots").Scan(&remaining))
 	t.Logf("same UTC retention-date snapshots after cleanup=%d, expected 1", remaining)
 	require.Equal(t, 1, remaining)
+	var survivor string
+	require.NoError(t, db.readDB.QueryRowContext(ctx, "SELECT timestamp FROM metrics_snapshots").Scan(&survivor))
+	require.Equal(t, boundary.Add(time.Hour).Format("2006-01-02 15:04:05"), survivor, "the newer timestamp, not the old one, must survive")
 }
 
 func TestAuditSkippedJobHasNoMeasuredExecutionOrQueueDuration(t *testing.T) {
