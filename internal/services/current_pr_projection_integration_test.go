@@ -76,6 +76,30 @@ func runtimeCommit(n int, head string) map[string]any {
 func runtimePage(nodes []any) map[string]any {
 	return map[string]any{"totalCount": len(nodes), "pageInfo": map[string]any{"hasNextPage": false, "endCursor": "terminal"}, "nodes": nodes}
 }
+
+// Fixture-only matching actual-response quota receipt. Explicitly
+// contradictory / absent header tests construct their own headers.
+func matchingGraphQLReceipt(t *testing.T, body []byte) *http.Response {
+	t.Helper()
+	var envelope struct {
+		Data struct {
+			RateLimit struct {
+				Limit, Remaining int
+				ResetAt          time.Time
+			}
+		}
+	}
+	require.NoError(t, json.Unmarshal(body, &envelope))
+	rate := envelope.Data.RateLimit
+	require.Positive(t, rate.Limit)
+	h := http.Header{}
+	h.Set("X-RateLimit-Resource", "graphql")
+	h.Set("X-RateLimit-Limit", strconv.Itoa(rate.Limit))
+	h.Set("X-RateLimit-Remaining", strconv.Itoa(rate.Remaining))
+	h.Set("X-RateLimit-Reset", strconv.FormatInt(rate.ResetAt.Unix(), 10))
+	return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(string(body)))}
+}
+
 func syntheticGraphQLResponse(t *testing.T, req *http.Request, heads map[int][]int, now time.Time, remaining int) []byte {
 	t.Helper()
 	require.Equal(t, http.MethodPost, req.Method)
@@ -180,8 +204,7 @@ func TestCurrentPRIntegratedSharedTransportAndHistoricalParity(t *testing.T) {
 			// Exercise empty provider display names across the real projection
 			// boundary without relaxing its identity or lifecycle evidence.
 			b = []byte(strings.ReplaceAll(string(b), `"name":"new external check"`, `"name":""`))
-			h := http.Header{"X-Ratelimit-Resource": {"graphql"}}
-			return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
+			return matchingGraphQLReceipt(t, b), nil
 		}
 		require.Equal(t, http.MethodGet, req.Method)
 		rest++
@@ -381,7 +404,7 @@ func TestCurrentPRIntegratedTinyQuotaAlternatesWholeTurns(t *testing.T) {
 	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
 		if req.Method == http.MethodPost {
 			graph++
-			return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(syntheticGraphQLResponse(t, req, map[int][]int{1: {10000}}, now, 4900-graph))))}, nil
+			return matchingGraphQLReceipt(t, syntheticGraphQLResponse(t, req, map[int][]int{1: {10000}}, now, 4900-graph)), nil
 		}
 		rest++
 		b := projectionHistoryResponse(t, req, event, started, now)
@@ -452,7 +475,7 @@ func TestCurrentPRIntegratedNativeAdmittedOwnershipProof(t *testing.T) {
 		}
 		b, err = json.Marshal(body)
 		require.NoError(t, err)
-		return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
+		return matchingGraphQLReceipt(t, b), nil
 	})
 	r.sweepExternalChecks(ctx)
 	overview, err := p.Summary(ctx, 4_000_000_001, 0, true)
@@ -608,7 +631,7 @@ func TestCurrentPRIntegratedRESTReserveDoesNotBlockGraphQL(t *testing.T) {
 					return &http.Response{StatusCode: 403, Header: coreHeaders(5000, 4499, now.Add(2*time.Hour)), Body: io.NopCloser(strings.NewReader("{}"))}, nil
 				}
 				graph++
-				return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(syntheticGraphQLResponse(t, req, map[int][]int{1: {10000}}, logical, 4900-graph))))}, nil
+				return matchingGraphQLReceipt(t, syntheticGraphQLResponse(t, req, map[int][]int{1: {10000}}, logical, 4900-graph)), nil
 			})
 			r.sweepExternalChecks(ctx)
 			require.Equal(t, 2, graph, "REST reserve must not stop bounded current inventory and HEAD lookup")
@@ -689,7 +712,7 @@ func TestCurrentPRIntegratedProactiveScopeContradictionPublishesUnknownBeforeNew
 		require.Equal(t, http.MethodPost, req.Method, "status-only inventory has no retained check lookup")
 		graph++
 		body := syntheticGraphQLResponse(t, req, map[int][]int{1: {head}}, rateOrigin, remaining)
-		return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+		return matchingGraphQLReceipt(t, body), nil
 	})
 	r.sweepExternalChecks(ctx)
 	require.Equal(t, 2, graph)
@@ -813,7 +836,7 @@ func TestCurrentPRIntegratedWallStopReservesWholeHistoryNext(t *testing.T) {
 						// GraphQL request, then history reaches pacing.
 						heads = nil
 					}
-					return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(syntheticGraphQLResponse(t, req, heads, logical, 4900-graph))))}, nil
+					return matchingGraphQLReceipt(t, syntheticGraphQLResponse(t, req, heads, logical, 4900-graph)), nil
 				}
 				require.Equal(t, http.MethodGet, req.Method)
 				rest++
@@ -920,7 +943,7 @@ func TestCurrentPRWallHistoryPromiseSurvivesInterruptedReservedTurn(t *testing.T
 				cancelFirst(errExternalCheckSweepDeadline)
 				return nil, req.Context().Err()
 			}
-			return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(syntheticGraphQLResponse(t, req, nil, logical, 4900-graph))))}, nil
+			return matchingGraphQLReceipt(t, syntheticGraphQLResponse(t, req, nil, logical, 4900-graph)), nil
 		}
 		require.Equal(t, http.MethodGet, req.Method)
 		rest++
@@ -987,7 +1010,7 @@ func TestCurrentPRWallHistoryPromiseSettlesCompleteEmptyScan(t *testing.T) {
 	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
 		require.Equal(t, http.MethodPost, req.Method, "complete empty history selection must not dispatch REST")
 		graph++
-		return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(syntheticGraphQLResponse(t, req, nil, logical, 4900-graph))))}, nil
+		return matchingGraphQLReceipt(t, syntheticGraphQLResponse(t, req, nil, logical, 4900-graph)), nil
 	})
 	r.observeExternalCoreRate(coreHeaders(5000, 1010, logical.Add(15*time.Minute)), logical)
 	r.sweepExternalChecks(ctx)

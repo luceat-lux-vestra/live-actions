@@ -888,6 +888,9 @@ describe('ExternalChecks', () => {
     const history = screen.getByRole('region', { name: 'Check overview' })
     expect(await within(history).findByText('93')).toBeInTheDocument()
     expect(within(history).getByText('197')).toBeInTheDocument()
+    expect(within(history).getByText('Last observed running')).toBeInTheDocument()
+    expect(within(history).getByText('Stale nonterminal evidence')).toBeInTheDocument()
+    expect(within(history).getByText(/completion was not observed/)).toBeInTheDocument()
     expect(within(history).queryByText('5')).not.toBeInTheDocument()
     expect(screen.getByRole('option', { name: 'owner/review-only (9007199254740993)' })).toBeInTheDocument()
     expect(screen.getByRole('option', { name: 'New provider (9223372036854775807)' })).toBeInTheDocument()
@@ -936,13 +939,13 @@ describe('ExternalChecks', () => {
     expect(within(current).queryByRole('table')).not.toBeInTheDocument()
   })
 
-  it('distinguishes partial lower bounds and unknown zero from a qualified zero', async () => {
+  it('distinguishes partial sampled counts and unknown zero from a qualified zero', async () => {
     const data = currentFixture()
     data.checks = { ...data.checks, complete: false, fresh_repositories: 18, unknown_repositories: 1, truncated: true }
     getCurrentPRSummary.mockResolvedValueOnce(data)
     const { rerender } = render(<ExternalChecks ready refreshSignal={0} connected />)
     const current = screen.getByRole('region', { name: 'Current open-PR check runs' })
-    expect(await within(current).findByText('At least 5')).toBeInTheDocument()
+    expect(await within(current).findByText('5 sampled (partial)')).toBeInTheDocument()
     expect(within(current).getAllByText('—')).toHaveLength(2)
     expect(within(current).getByText(/Scope truncated/)).toBeInTheDocument()
     expect(within(current).queryByText('No active checks in this complete sample.')).not.toBeInTheDocument()

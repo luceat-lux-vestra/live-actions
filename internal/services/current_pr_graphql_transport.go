@@ -79,6 +79,7 @@ func (r *RunReconciler) currentGraphQLRequest(ctx context.Context, request curre
 
 func (r *RunReconciler) readCurrentGraphQLResponse(resp *http.Response, page currentpr.BatchPage) (currentpr.BatchPage, error) {
 	defer resp.Body.Close()
+	page.RequireRateHeader = true
 	// Explicit provider retry guidance is shared across current and
 	// historical lookups, even on non-rate-specific HTTP responses.
 	if hasCurrentGraphQLRetryAfter(resp.Header) {
@@ -92,8 +93,18 @@ func (r *RunReconciler) readCurrentGraphQLResponse(resp *http.Response, page cur
 		}
 		return page, fmt.Errorf("current PR lookup HTTP %d", resp.StatusCode)
 	}
+	// A qualified exhausted header is an immediate shared stop even if
+	// HTTP 200 carries a body that cannot be read or safely decoded.
+	exhausted := !qualifiedCurrentGraphQLReset(resp.Header, r.externalTime()).IsZero()
+	if exhausted {
+		r.applyCurrentGraphQLBackoff(resp.Header)
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReconciliationResponseBytes+1))
 	if err != nil || len(body) > maxReconciliationResponseBytes {
+		if exhausted {
+			page.RateHeader = parseCurrentGraphQLRate(resp.Header, r.externalTime())
+			return page, currentpr.ErrSharedBackoff
+		}
 		return page, fmt.Errorf("current PR response unavailable or oversized")
 	}
 	// A typed global refusal stops both lanes even if its quota-category
@@ -107,8 +118,35 @@ func (r *RunReconciler) readCurrentGraphQLResponse(resp *http.Response, page cur
 	if resource := resp.Header.Get("X-RateLimit-Resource"); len(resp.Header.Values("X-RateLimit-Resource")) > 1 || (resource != "" && resource != "graphql") {
 		return page, fmt.Errorf("current PR lookup rate category unverified")
 	}
+	// Even an HTTP-200 data response may consume the last actual point.
+	// An exact exhausted GraphQL header is an immediate shared stop, not
+	// authority for another dispatch based on a contradictory JSON receipt.
+	page.RateHeader = parseCurrentGraphQLRate(resp.Header, r.externalTime())
 	page.Body = body
+	if exhausted {
+		return page, currentpr.ErrSharedBackoff
+	}
 	return page, nil
+}
+
+// Typed primary quota evidence for successful GraphQL data only. No REST
+// category, duplicate/missing/malformed value, or implausible reset can
+// authorize expansion. Receipt validation does not rewrite GraphQL data.
+func parseCurrentGraphQLRate(h http.Header, now time.Time) *currentpr.HeaderRateEvidence {
+	if len(h.Values("X-RateLimit-Resource")) != 1 || h.Get("X-RateLimit-Resource") != "graphql" ||
+		len(h.Values("X-RateLimit-Limit")) != 1 || len(h.Values("X-RateLimit-Remaining")) != 1 ||
+		len(h.Values("X-RateLimit-Reset")) != 1 {
+		return nil
+	}
+	limit, e1 := strconv.Atoi(h.Get("X-RateLimit-Limit"))
+	remaining, e2 := strconv.Atoi(h.Get("X-RateLimit-Remaining"))
+	reset, e3 := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64)
+	at := time.Unix(reset, 0)
+	if e1 != nil || e2 != nil || e3 != nil || limit <= 0 || remaining < 0 || remaining > limit ||
+		!at.After(now) || at.After(now.Add(currentpr.PrimaryResetHorizon)) {
+		return nil
+	}
+	return &currentpr.HeaderRateEvidence{Limit: limit, Remaining: remaining, ResetAt: at}
 }
 
 // An ambiguous Retry-After still signals a shared stop, but only one

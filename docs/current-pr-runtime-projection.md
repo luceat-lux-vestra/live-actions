@@ -22,7 +22,16 @@ read-only GraphQL POST to the trusted GitHub endpoint is admitted by the
 optional adapter, with generated query/variables and no redirect following.
 Actual GraphQL dispatches count against the same physical turn cap but do not
 debit or change REST core quota observations. GraphQL primary point evidence
-and same-window low-water reserve remain separate. While a qualified GraphQL
+and same-window low-water reserve remain separate. On successful GraphQL
+HTTP responses, point expansion requires independently typed body rateLimit
+and single GraphQL-category limit/remaining/reset headers. Limits must
+agree and actual reset timestamps must be within one second of each other
+and the plausibility horizon; retain minimum remaining balance. A missing
+or unusable source can only tighten known numeric bounds, cannot establish
+a reset anchor, and revokes same-turn expansion. A contradictory pair
+disputes an existing live window and preserves its conservative bounds.
+Even HTTP 200 with a qualified exhausted GraphQL header stops the shared
+turn and retains the reset/backoff and usable low-water evidence. While a qualified GraphQL
 reset is still in the future, keep the first reset as a fixed anchor and the
 latest qualified reset (at most one second from that anchor). Preserve the
 lowest remaining balance, largest limit and maximum observed cost across
