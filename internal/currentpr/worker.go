@@ -479,6 +479,21 @@ func validPageRateHeader(header *HeaderRateEvidence, now time.Time) bool {
 		!header.ResetAt.After(now.Add(PrimaryResetHorizon))
 }
 
+// ExhaustedHeaderReset grants only shared-stop extension, not dispatch
+// authority. A missing/unreadable typed body leaves independently qualified
+// header evidence usable; a contradictory typed pair cannot extend the stop.
+func ExhaustedHeaderReset(header *HeaderRateEvidence, raw []byte, now time.Time) time.Time {
+	if !validPageRateHeader(header, now) || header.Remaining != 0 {
+		return time.Time{}
+	}
+	if body, ok := readRateEvidence(raw, now); ok {
+		if _, agree := reconcilePageRatePair(body, *header, now); !agree {
+			return time.Time{}
+		}
+	}
+	return header.ResetAt
+}
+
 // Independently typed receipts can only tighten numeric bounds. Only an
 // agreeing nearby reset pair can grant the worker a qualified anchor.
 func reconcilePageRatePair(body RateEvidence, header HeaderRateEvidence, now time.Time) (RateEvidence, bool) {
@@ -664,6 +679,19 @@ func (w *Worker) aliasAllowance(now time.Time, used int) int {
 	return 1
 }
 
+// Refused responses cannot publish aliases or expand authority, but a real
+// delegated response can still carry independently usable bounds. Never
+// decode an oversized body, including one from an injected reader.
+func (w *Worker) retainRefusedPageRate(page BatchPage, now time.Time) {
+	if len(page.Body) > maxBody {
+		page.Body = nil
+	}
+	if page.ActualDispatches > 0 && page.RequireRateHeader && page.RateHeader != nil {
+		w.observePageRate(page, now)
+	}
+	w.rateTrusted = false
+}
+
 func (w *Worker) readQualifiedBatch(ctx context.Context, read BoundedReader, request BatchRequest, wireBudget, reserve, used int, clock func() time.Time) (int, map[string]json.RawMessage, bool, error) {
 	remaining := wireBudget - reserve - used
 	page, err := read(ctx, request, remaining)
@@ -678,10 +706,7 @@ func (w *Worker) readQualifiedBatch(ctx context.Context, read BoundedReader, req
 		// Any actual refusal can stop before data publication but must
 		// retain independently qualified quota evidence. Refusal itself
 		// still revokes expansion and never publishes alias data.
-		if page.ActualDispatches > 0 && page.RequireRateHeader && page.RateHeader != nil {
-			w.observePageRate(page, clock().UTC())
-		}
-		w.rateTrusted = false
+		w.retainRefusedPageRate(page, clock().UTC())
 		if ctx.Err() != nil {
 			return used, nil, false, ctx.Err()
 		}
@@ -694,7 +719,7 @@ func (w *Worker) readQualifiedBatch(ctx context.Context, read BoundedReader, req
 		return wireBudget, nil, false, ErrInvalidDispatchAccounting
 	}
 	if len(page.Body) > maxBody {
-		w.rateTrusted = false
+		w.retainRefusedPageRate(page, clock().UTC())
 		return used, nil, false, unverified
 	}
 	canContinue := w.observePageRate(page, clock().UTC())

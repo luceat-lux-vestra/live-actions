@@ -580,6 +580,7 @@ func TestCurrentPRIntegratedHTTP200GraphQLExhaustionHonorsReset(t *testing.T) {
 		graph++
 		h := http.Header{}
 		h.Set("X-RateLimit-Resource", "graphql")
+		h.Set("X-RateLimit-Limit", "5000")
 		h.Set("X-RateLimit-Remaining", "0")
 		h.Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
 		return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(`{"data":null,"errors":[{"type":"RATE_LIMITED"}]}`))}, nil
@@ -597,8 +598,10 @@ func TestCurrentPRIntegratedHTTP200GraphQLExhaustionHonorsReset(t *testing.T) {
 	}
 	logical = reset
 	r.sweepExternalChecks(ctx)
-	require.Equal(t, 2, graph)
-	require.Zero(t, rest)
+	// A complete header independently retains a zero-point unanchored
+	// bound; the shared stop ending does not create new GraphQL authority.
+	require.Equal(t, 1, graph)
+	require.Positive(t, rest, "independent REST work may resume at the shared reset")
 }
 
 func TestCurrentPRIntegratedRESTReserveDoesNotBlockGraphQL(t *testing.T) {
@@ -667,6 +670,7 @@ func TestCurrentPRGraphQLBodyBackoffHeaderQualification(t *testing.T) {
 			if tc.duplicate {
 				h.Add("X-RateLimit-Resource", tc.resource)
 			}
+			h.Set("X-RateLimit-Limit", "5000")
 			h.Set("X-RateLimit-Remaining", tc.remaining)
 			h.Set("X-RateLimit-Reset", strconv.FormatInt(tc.reset.Unix(), 10))
 			body := `{"data":null,"errors":[{"type":"RATE_LIMITED"}]}`
@@ -1064,6 +1068,7 @@ func TestCurrentGraphQLHTTPBackoffRequiresQualifiedResetAndSharedClock(t *testin
 			h := http.Header{
 				http.CanonicalHeaderKey("Retry-After"):           tc.retry,
 				http.CanonicalHeaderKey("X-RateLimit-Resource"):  tc.resource,
+				http.CanonicalHeaderKey("X-RateLimit-Limit"):     {"5000"},
 				http.CanonicalHeaderKey("X-RateLimit-Remaining"): tc.remaining,
 				http.CanonicalHeaderKey("X-RateLimit-Reset"):     tc.reset,
 			}

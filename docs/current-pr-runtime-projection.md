@@ -30,8 +30,11 @@ and the plausibility horizon; retain minimum remaining balance. A missing
 or unusable source can only tighten known numeric bounds, cannot establish
 a reset anchor, and revokes same-turn expansion. A contradictory pair
 disputes an existing live window and preserves its conservative bounds.
-Even HTTP 200 with a qualified exhausted GraphQL header stops the shared
-turn and retains the reset/backoff and usable low-water evidence. While a qualified GraphQL
+Even HTTP 200 with an explicit exhausted GraphQL header stops the shared
+turn and retains independently usable low-water evidence. The primary reset
+extends the minimum shared stop only with a complete qualified header and no
+contradictory typed body receipt; an unavailable body does not invalidate an
+independently qualified header. While a qualified GraphQL
 reset is still in the future, keep the first reset as a fixed anchor and the
 latest qualified reset (at most one second from that anchor). Preserve the
 lowest remaining balance, largest limit and maximum observed cost across
@@ -58,8 +61,9 @@ stop, even if category headers are unusable. Independently qualified header
 quota bounds survive typed body refusal, explicit retry guidance, HTTP
 failure, or unavailable body; these constrain future cold dispatches without
 authorizing expansion or publishing alias data from a refused response. A single valid Retry-After
-seconds value or a qualified exhausted GraphQL reset may extend but never
-shorten that window; contradictory or unrelated reset headers cannot.
+seconds value or a complete qualified exhausted GraphQL reset may extend but
+never shorten that window; a contradictory typed body or unrelated reset
+header cannot authorize the primary extension.
 Unusable
 response evidence revokes expansion; an omitted or null requested
 rateLimit object invalidates batch alias qualification as well. Missing or
@@ -150,8 +154,9 @@ frequent UI refresh. Browser reads must not cause provider polling.
 The frontend composes with the integrated navigation contract without
 changing routing, including functional URL-derived updates and transient
 history restoration. A primary Current open-PR panel renders
-qualified sampled counts only while complete and fresh; partial nonzero counts
-are lower bounds and partial zero/disabled/refusal/expiry are unknown. Current
+qualified sampled counts only while complete and fresh. Partial nonzero
+counts are observation-time samples, not live lower bounds; partial
+zero/disabled/refusal/expiry are unknown. Current
 checks and commit statuses remain separate, with the latter never assigning a
 review provider or running state. The existing retained reconciliation, raw
 history and observed preview stay explicitly labeled and unchanged in meaning.

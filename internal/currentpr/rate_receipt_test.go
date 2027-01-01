@@ -1,6 +1,7 @@
 package currentpr
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
@@ -84,5 +85,22 @@ func TestRuntimeGraphQLQuotaHeaderOnlyCannotEstablishAuthority(t *testing.T) {
 	page := BatchPage{Body: []byte(`{"data":{"rateLimit":{"cost":null}}}`), RequireRateHeader: true, RateHeader: runtimeRateReceipt(5000, 50, reset)}
 	if w.observePageRate(page, now) || w.rateTrusted || !w.rateWindowAnchor.IsZero() || w.rate.Remaining != 50 || w.aliasAllowance(now, 0) != 0 {
 		t.Fatalf("header-only restraint incorrect: %+v", w)
+	}
+}
+
+// The actual HTTP adapter already rejects oversize bodies, but the worker
+// also owns a bounded reader contract. A future/injected reader may hand it
+// an over-limit response despite an independently qualified HTTP receipt.
+func TestOversizedBoundedReaderRetainsQualifiedHeader(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	for _, refusal := range []error{nil, ErrSharedBackoff} {
+		w := &Worker{}
+		read := func(context.Context, BatchRequest, int) (BatchPage, error) {
+			return BatchPage{Body: make([]byte, maxBody+1), RateHeader: runtimeRateReceipt(5000, 50, now.Add(time.Hour)), RequireRateHeader: true, ActualDispatches: 1}, refusal
+		}
+		used, aliases, expand, err := w.readQualifiedBatch(context.Background(), read, BatchRequest{}, 2, 0, 0, func() time.Time { return now })
+		if used != 1 || aliases != nil || expand || err == nil || w.rateTrusted || w.rate.Remaining != 50 || w.aliasAllowance(now.Add(time.Minute), 0) != 0 {
+			t.Fatalf("oversized body lost independent header: used=%d aliases=%v expansion=%v err=%v rate=%+v", used, aliases, expand, err, w.rate)
+		}
 	}
 }

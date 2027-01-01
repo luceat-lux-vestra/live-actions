@@ -315,7 +315,7 @@ func (r *RunReconciler) runCurrentProjectionTurn(ctx context.Context, e *externa
 
 func (r *RunReconciler) stopAfterCurrentTurn(ctx context.Context, err error, historyEmpty, tiny bool, used int) bool {
 	if errors.Is(err, currentpr.ErrSharedBackoff) {
-		r.applyCurrentGraphQLBackoff(nil)
+		r.applyCurrentGraphQLBackoff(nil, nil)
 		return true
 	}
 	if errors.Is(err, currentpr.ErrInvalidDispatchAccounting) || ctx.Err() != nil || r.externalTime().Before(r.retryAt) {

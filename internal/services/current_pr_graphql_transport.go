@@ -83,51 +83,48 @@ func (r *RunReconciler) readCurrentGraphQLResponse(resp *http.Response, page cur
 	// A header-only receipt can constrain quota on every actual response,
 	// independently of status or the ability to read/qualify its body.
 	page.RateHeader = parseCurrentGraphQLRate(resp.Header, r.externalTime())
-	// Explicit provider retry guidance is shared across current and
-	// historical lookups, even on non-rate-specific HTTP responses.
-	if hasCurrentGraphQLRetryAfter(resp.Header) {
-		r.applyCurrentGraphQLBackoff(resp.Header)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReconciliationResponseBytes+1))
+	bodyAvailable := err == nil && len(body) <= maxReconciliationResponseBytes
+	if bodyAvailable {
+		page.Body = body
+	}
+	// Defer primary-reset extension until the bounded response has been
+	// inspected. Explicit Retry-After and HTTP refusal still stop both lanes.
+	if hasCurrentGraphQLRetryAfter(resp.Header) || currentGraphQLHTTPRateRefusal(resp, page.Body) {
+		r.applyCurrentGraphQLBackoff(resp.Header, page.Body)
 		return page, currentpr.ErrSharedBackoff
 	}
 	if resp.StatusCode != http.StatusOK {
-		if isReconciliationRateLimited(resp) {
-			r.applyCurrentGraphQLBackoff(resp.Header)
-			return page, currentpr.ErrSharedBackoff
-		}
 		return page, fmt.Errorf("current PR lookup HTTP %d", resp.StatusCode)
 	}
-	// A qualified exhausted header is an immediate shared stop even if
-	// HTTP 200 carries a body that cannot be read or safely decoded.
-	exhausted := !qualifiedCurrentGraphQLReset(resp.Header, r.externalTime()).IsZero()
-	if exhausted {
-		r.applyCurrentGraphQLBackoff(resp.Header)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReconciliationResponseBytes+1))
-	if err != nil || len(body) > maxReconciliationResponseBytes {
-		if exhausted {
-			return page, currentpr.ErrSharedBackoff
-		}
-		return page, fmt.Errorf("current PR response unavailable or oversized")
-	}
-	// A typed global refusal stops both lanes even if its quota-category
-	// header is unavailable or contradictory; only qualified GraphQL
-	// headers may extend that shared window to an explicit primary reset.
-	if currentpr.BodyHasSharedBackoff(body) {
-		r.applyCurrentGraphQLBackoff(resp.Header)
-		page.Body = body
+	// A typed global refusal stops both lanes regardless of the presence or
+	// agreement of a quota receipt. The worker processes the same body.
+	if currentpr.BodyHasSharedBackoff(page.Body) {
+		r.applyCurrentGraphQLBackoff(resp.Header, page.Body)
 		return page, nil
+	}
+	// Exhaustion stops this turn even if the receipt is incomplete or its
+	// bounded body cannot be read. Only independent, noncontradictory
+	// primary evidence may extend the stop beyond the minimum.
+	if currentGraphQLExhausted(resp.Header, page.RateHeader) {
+		r.applyCurrentGraphQLBackoff(resp.Header, page.Body)
+		return page, currentpr.ErrSharedBackoff
+	}
+	if !bodyAvailable {
+		return page, fmt.Errorf("current PR response unavailable or oversized")
 	}
 	if resource := resp.Header.Get("X-RateLimit-Resource"); len(resp.Header.Values("X-RateLimit-Resource")) > 1 || (resource != "" && resource != "graphql") {
 		return page, fmt.Errorf("current PR lookup rate category unverified")
 	}
-	// Even an HTTP-200 data response may consume the last actual point.
-	// An exact exhausted GraphQL header is an immediate shared stop, not
-	// authority for another dispatch based on a contradictory JSON receipt.
-	page.Body = body
-	if exhausted {
-		return page, currentpr.ErrSharedBackoff
-	}
 	return page, nil
+}
+
+// Reuse the existing HTTP refusal classifier without rereading the network
+// stream: it only inspects the bounded response copy for a 403 message.
+func currentGraphQLHTTPRateRefusal(resp *http.Response, body []byte) bool {
+	copyResponse := *resp
+	copyResponse.Body = io.NopCloser(bytes.NewReader(body))
+	return isReconciliationRateLimited(&copyResponse)
 }
 
 // Typed primary quota evidence from an actual GraphQL HTTP response. A
@@ -173,33 +170,26 @@ func currentGraphQLRetryAfterUntil(h http.Header, now time.Time) time.Time {
 	return now.Add(time.Duration(seconds) * time.Second)
 }
 
-// A qualified exhausted GraphQL reset header may extend the shared stop.
-// Never derive the current lane's primary reset from REST core,
-// ambiguous headers, or an otherwise unusable reset timestamp.
-func qualifiedCurrentGraphQLReset(h http.Header, now time.Time) time.Time {
-	if len(h.Values("X-RateLimit-Resource")) != 1 || h.Get("X-RateLimit-Resource") != "graphql" ||
-		len(h.Values("X-RateLimit-Remaining")) != 1 || h.Get("X-RateLimit-Remaining") != "0" ||
-		len(h.Values("X-RateLimit-Reset")) != 1 {
-		return time.Time{}
+// An explicit exhausted GraphQL category still signals a shared stop
+// without a usable limit or reset. This evidence alone cannot extend it.
+func currentGraphQLExhausted(h http.Header, receipt *currentpr.HeaderRateEvidence) bool {
+	if receipt != nil {
+		return receipt.Remaining == 0
 	}
-	reset, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64)
-	until := time.Unix(reset, 0)
-	if err != nil || !until.After(now) || until.After(now.Add(currentpr.PrimaryResetHorizon)) {
-		return time.Time{}
-	}
-	return until
+	return len(h.Values("X-RateLimit-Resource")) == 1 && h.Get("X-RateLimit-Resource") == "graphql" &&
+		len(h.Values("X-RateLimit-Remaining")) == 1 && h.Get("X-RateLimit-Remaining") == "0"
 }
 
 // All GraphQL refusals use the same shared external clock as dispatch
 // eligibility. Valid Retry-After or qualified GraphQL reset evidence can
 // extend the minimum stop, but no response shortens an established window.
-func (r *RunReconciler) applyCurrentGraphQLBackoff(h http.Header) {
+func (r *RunReconciler) applyCurrentGraphQLBackoff(h http.Header, body []byte) {
 	now := r.externalTime()
 	until := now.Add(max(r.interval, time.Minute))
 	if retryAfter := currentGraphQLRetryAfterUntil(h, now); retryAfter.After(until) {
 		until = retryAfter
 	}
-	if reset := qualifiedCurrentGraphQLReset(h, now); reset.After(until) {
+	if reset := currentpr.ExhaustedHeaderReset(parseCurrentGraphQLRate(h, now), body, now); reset.After(until) {
 		until = reset
 	}
 	if until.After(r.retryAt) {
