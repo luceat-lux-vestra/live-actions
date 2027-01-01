@@ -79,36 +79,95 @@ func (r *RunReconciler) currentGraphQLRequest(ctx context.Context, request curre
 
 func (r *RunReconciler) readCurrentGraphQLResponse(resp *http.Response, page currentpr.BatchPage) (currentpr.BatchPage, error) {
 	defer resp.Body.Close()
-	// Explicit provider retry guidance is shared across current and
-	// historical lookups, even on non-rate-specific HTTP responses.
-	if hasCurrentGraphQLRetryAfter(resp.Header) {
-		r.applyCurrentGraphQLBackoff(resp.Header)
-		return page, currentpr.ErrSharedBackoff
+	page.RequireRateHeader = true
+	// A header-only receipt can constrain quota on every actual response,
+	// independently of status or the ability to read/qualify its body.
+	page.RateHeader = parseCurrentGraphQLRate(resp.Header, r.externalTime())
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReconciliationResponseBytes+1))
+	bodyAvailable := err == nil && len(body) <= maxReconciliationResponseBytes
+	if bodyAvailable {
+		page.Body = body
 	}
-	if resp.StatusCode != http.StatusOK {
-		if isReconciliationRateLimited(resp) {
-			r.applyCurrentGraphQLBackoff(resp.Header)
+	// Defer primary-reset extension until the bounded response has been
+	// inspected. Explicit Retry-After and HTTP refusal still stop both lanes.
+	if retryAfter := hasCurrentGraphQLRetryAfter(resp.Header); retryAfter || resp.StatusCode != http.StatusOK {
+		// Complete, bounded JSON may be delivered with a read error. It can
+		// identify a refusal or disprove reset extension, but must not be
+		// copied into page.Body or used to publish alias evidence.
+		refusalBody := boundedCurrentGraphQLRefusalBody(body)
+		if retryAfter || currentGraphQLHTTPRateRefusal(resp, refusalBody) {
+			r.applyCurrentGraphQLBackoff(resp.Header, refusalBody)
 			return page, currentpr.ErrSharedBackoff
 		}
 		return page, fmt.Errorf("current PR lookup HTTP %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReconciliationResponseBytes+1))
-	if err != nil || len(body) > maxReconciliationResponseBytes {
-		return page, fmt.Errorf("current PR response unavailable or oversized")
+	refusalBody := page.Body
+	if !bodyAvailable {
+		refusalBody = boundedCurrentGraphQLRefusalBody(body)
 	}
-	// A typed global refusal stops both lanes even if its quota-category
-	// header is unavailable or contradictory; only qualified GraphQL
-	// headers may extend that shared window to an explicit primary reset.
-	if currentpr.BodyHasSharedBackoff(body) {
-		r.applyCurrentGraphQLBackoff(resp.Header)
-		page.Body = body
+	// A typed global refusal stops both lanes regardless of the presence or
+	// agreement of a quota receipt. If the read failed, preserve only this
+	// refusal decision and never let the worker publish the partial body.
+	if currentpr.BodyHasSharedBackoff(refusalBody) {
+		r.applyCurrentGraphQLBackoff(resp.Header, refusalBody)
+		if !bodyAvailable {
+			return page, currentpr.ErrSharedBackoff
+		}
 		return page, nil
+	}
+	// Exhaustion stops this turn even if the receipt is incomplete or its
+	// bounded body cannot be read. Only independent, noncontradictory
+	// primary evidence may extend the stop beyond the minimum.
+	if currentGraphQLExhausted(resp.Header, page.RateHeader) {
+		r.applyCurrentGraphQLBackoff(resp.Header, refusalBody)
+		return page, currentpr.ErrSharedBackoff
+	}
+	if !bodyAvailable {
+		return page, fmt.Errorf("current PR response unavailable or oversized")
 	}
 	if resource := resp.Header.Get("X-RateLimit-Resource"); len(resp.Header.Values("X-RateLimit-Resource")) > 1 || (resource != "" && resource != "graphql") {
 		return page, fmt.Errorf("current PR lookup rate category unverified")
 	}
-	page.Body = body
 	return page, nil
+}
+
+// Require one complete bounded JSON document before interpreting refusal
+// text. Incomplete, malformed or oversized bytes convey no such evidence;
+// explicit HTTP status and retry headers are handled independently.
+func boundedCurrentGraphQLRefusalBody(body []byte) []byte {
+	if len(body) <= maxReconciliationResponseBytes && json.Valid(body) {
+		return body
+	}
+	return nil
+}
+
+// Reuse the existing HTTP refusal classifier without rereading the network
+// stream: it only inspects the bounded response copy for a 403 message.
+func currentGraphQLHTTPRateRefusal(resp *http.Response, body []byte) bool {
+	copyResponse := *resp
+	copyResponse.Body = io.NopCloser(bytes.NewReader(body))
+	return isReconciliationRateLimited(&copyResponse)
+}
+
+// Typed primary quota evidence from an actual GraphQL HTTP response. A
+// receipt alone can constrain bounds, never authorize expansion. No REST
+// category, duplicate/missing/malformed value, or implausible reset is
+// eligible. Receipt validation does not rewrite GraphQL data.
+func parseCurrentGraphQLRate(h http.Header, now time.Time) *currentpr.HeaderRateEvidence {
+	if len(h.Values("X-RateLimit-Resource")) != 1 || h.Get("X-RateLimit-Resource") != "graphql" ||
+		len(h.Values("X-RateLimit-Limit")) != 1 || len(h.Values("X-RateLimit-Remaining")) != 1 ||
+		len(h.Values("X-RateLimit-Reset")) != 1 {
+		return nil
+	}
+	limit, e1 := strconv.Atoi(h.Get("X-RateLimit-Limit"))
+	remaining, e2 := strconv.Atoi(h.Get("X-RateLimit-Remaining"))
+	reset, e3 := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64)
+	at := time.Unix(reset, 0)
+	if e1 != nil || e2 != nil || e3 != nil || limit <= 0 || remaining < 0 || remaining > limit ||
+		!at.After(now) || at.After(now.Add(currentpr.PrimaryResetHorizon)) {
+		return nil
+	}
+	return &currentpr.HeaderRateEvidence{Limit: limit, Remaining: remaining, ResetAt: at}
 }
 
 // An ambiguous Retry-After still signals a shared stop, but only one
@@ -133,33 +192,26 @@ func currentGraphQLRetryAfterUntil(h http.Header, now time.Time) time.Time {
 	return now.Add(time.Duration(seconds) * time.Second)
 }
 
-// A qualified exhausted GraphQL reset header may extend the shared stop.
-// Never derive the current lane's primary reset from REST core,
-// ambiguous headers, or an otherwise unusable reset timestamp.
-func qualifiedCurrentGraphQLReset(h http.Header, now time.Time) time.Time {
-	if len(h.Values("X-RateLimit-Resource")) != 1 || h.Get("X-RateLimit-Resource") != "graphql" ||
-		len(h.Values("X-RateLimit-Remaining")) != 1 || h.Get("X-RateLimit-Remaining") != "0" ||
-		len(h.Values("X-RateLimit-Reset")) != 1 {
-		return time.Time{}
+// An explicit exhausted GraphQL category still signals a shared stop
+// without a usable limit or reset. This evidence alone cannot extend it.
+func currentGraphQLExhausted(h http.Header, receipt *currentpr.HeaderRateEvidence) bool {
+	if receipt != nil {
+		return receipt.Remaining == 0
 	}
-	reset, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64)
-	until := time.Unix(reset, 0)
-	if err != nil || !until.After(now) || until.After(now.Add(currentpr.PrimaryResetHorizon)) {
-		return time.Time{}
-	}
-	return until
+	return len(h.Values("X-RateLimit-Resource")) == 1 && h.Get("X-RateLimit-Resource") == "graphql" &&
+		len(h.Values("X-RateLimit-Remaining")) == 1 && h.Get("X-RateLimit-Remaining") == "0"
 }
 
 // All GraphQL refusals use the same shared external clock as dispatch
 // eligibility. Valid Retry-After or qualified GraphQL reset evidence can
 // extend the minimum stop, but no response shortens an established window.
-func (r *RunReconciler) applyCurrentGraphQLBackoff(h http.Header) {
+func (r *RunReconciler) applyCurrentGraphQLBackoff(h http.Header, body []byte) {
 	now := r.externalTime()
 	until := now.Add(max(r.interval, time.Minute))
 	if retryAfter := currentGraphQLRetryAfterUntil(h, now); retryAfter.After(until) {
 		until = retryAfter
 	}
-	if reset := qualifiedCurrentGraphQLReset(h, now); reset.After(until) {
+	if reset := currentpr.ExhaustedHeaderReset(parseCurrentGraphQLRate(h, now), body, now); reset.After(until) {
 		until = reset
 	}
 	if until.After(r.retryAt) {
