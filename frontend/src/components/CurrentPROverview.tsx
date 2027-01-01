@@ -17,7 +17,7 @@ export function combinedCurrentOptions(history: CheckRunOption[], current: Curre
 
 function countText(value: number, complete: boolean, fresh: boolean) {
   if (!fresh || (!complete && value === 0)) return '—'
-  return complete ? String(value) : `At least ${value}`
+  return complete ? String(value) : `${value} sampled (partial)`
 }
 function Count({ label, value, complete, fresh }: { label: string; value: number; complete: boolean; fresh: boolean }) {
   return <div className="rounded-xl border border-gray-800 bg-gray-900 p-4">
@@ -28,12 +28,12 @@ function Count({ label, value, complete, fresh }: { label: string; value: number
 function Coverage({ coverage, fresh, ttl, asOf }: { coverage: CurrentPRCoverage; fresh: boolean; ttl: number; asOf: string }) {
   return <div className="space-y-1 text-xs text-gray-400">
     <p role="status" className={fresh && coverage.complete ? 'text-emerald-400' : 'text-amber-400'}>
-      {fresh && coverage.complete ? 'Complete sampled scope' : !fresh && coverage.oldest_sample ? 'Sample expired — current counts unknown' : 'Incomplete sampled scope — absence is unknown'}
+      {fresh && coverage.complete ? 'Complete sampled scope' : !fresh && coverage.oldest_sample ? 'Sample expired — current counts unknown' : 'Incomplete sampled scope — current total unknown'}
     </p>
     <p>{fresh ? 'Sample coverage: ' : 'At the last API read: '}{coverage.fresh_repositories}/{coverage.repositories} repositories qualified; {coverage.unknown_repositories} unknown. {coverage.fresh_heads}/{coverage.known_heads} known distinct HEADs qualified.</p>
     {coverage.truncated && <p>Scope truncated: additional repositories are unqualified.</p>}
     <p>Oldest sample: {coverage.oldest_sample ? new Date(coverage.oldest_sample).toLocaleString() : 'Not sampled'}; expiry {Math.round(ttl / 60)} min. API read as of {new Date(asOf).toLocaleString()}.</p>
-    <p>Counts are sampled from open pull-request HEADs in the admitted repository scope, not continuous provider activity or organization-wide coverage.</p>
+    <p>Counts are sampled from open pull-request HEADs in the admitted repository scope at different observation times. A partial sampled count is not a live lower bound; this is not continuous provider activity or organization-wide coverage.</p>
   </div>
 }
 type EnabledSummary = Extract<CurrentPRSummary, { enabled: true }>
