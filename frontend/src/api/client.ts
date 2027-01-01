@@ -71,12 +71,12 @@ async function withRequestDeadline<T>(
   }
 }
 
-function getCsrfToken(): string | null {
+const getCsrfToken = (): string | null => {
   return csrfToken
 }
 
 // Fetch /api/csrf to get the CSRF token and set the cookie
-export async function initCsrf(): Promise<void> {
+export const initCsrf = async (): Promise<void> => {
   if (getCsrfToken()) return
   await refreshCsrf()
 }
@@ -141,11 +141,11 @@ async function refreshCsrf(signal?: AbortSignal, rejectedToken?: string | null):
   await waitForRefresh(activeRefresh, signal)
 }
 
-function headers(): Record<string, string> {
+const headers = (): Record<string, string> => {
   const csrf = getCsrfToken()
-  const h: Record<string, string> = { 'Content-Type': 'application/json' }
-  if (csrf) h['X-CSRF-Token'] = csrf
-  return h
+  const requestHeaders: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (csrf) requestHeaders['X-CSRF-Token'] = csrf
+  return requestHeaders
 }
 
 async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
@@ -183,7 +183,7 @@ async function fetchJsonWithinDeadline<T>(url: string, signal: AbortSignal): Pro
   return res.json()
 }
 
-function repoParam(repo: string): string {
+const repoParam = (repo: string): string => {
   return repo ? `&repo=${encodeURIComponent(repo)}` : ''
 }
 
@@ -211,8 +211,8 @@ export async function getWorkflowJobs(
   }
 }
 
-export async function getMetrics(period: Period, signal?: AbortSignal): Promise<MetricsResponse> {
-  return fetchJson(`/api/metrics/query_range?period=${period}`, signal)
+export const getMetrics = async (period: Period, signal?: AbortSignal): Promise<MetricsResponse> => {
+  return await fetchJson(`/api/metrics/query_range?period=${period}`, signal)
 }
 
 export const getFailureAnalytics = async (
@@ -231,8 +231,8 @@ export const getLabelDemand = async (
   return await fetchJson(`/api/analytics/labels?period=${period}${repoParam(repo)}`, signal)
 }
 
-export async function getRepositories(): Promise<RepositoriesResponse> {
-  return fetchJson('/api/repositories')
+export const getRepositories = async (): Promise<RepositoriesResponse> => {
+  return await fetchJson('/api/repositories')
 }
 
 export function getCheckRunOptions(signal?: AbortSignal): Promise<CheckRunOptions> {
