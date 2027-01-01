@@ -338,6 +338,8 @@ const runHasJobStatus = "EXISTS (SELECT 1 FROM workflow_jobs WHERE " + runJobSta
 // GetWorkflowRunsPaginated retrieves workflow runs with pagination support.
 // If repo is non-empty, results are filtered to that repository.
 // If status is non-empty, results are filtered to that status/conclusion.
+// Order known creation instants newest first, with unknown legacy times last
+// and stable ID ordering for equal or unknown instants.
 func (db *DBWrapper) GetWorkflowRunsPaginated(ctx context.Context, page int, limit int, repo string, status string) ([]models.WorkflowRun, int, error) {
 	offset := (page - 1) * limit
 
@@ -373,7 +375,7 @@ func (db *DBWrapper) GetWorkflowRunsPaginated(ctx context.Context, page int, lim
 
 	args = append(args, limit, offset)
 	rows, err := db.readDB.QueryContext(ctx,
-		"SELECT id, name, status, repository, html_url, display_title, conclusion, created_at, run_started_at, updated_at, run_attempt FROM workflow_runs "+where+" ORDER BY created_at DESC LIMIT ? OFFSET ?",
+		"SELECT id, name, status, repository, html_url, display_title, conclusion, created_at, run_started_at, updated_at, run_attempt FROM workflow_runs "+where+" ORDER BY julianday(created_at) DESC, id DESC LIMIT ? OFFSET ?",
 		args...)
 	if err != nil {
 		return nil, 0, err
@@ -426,8 +428,10 @@ func (db *DBWrapper) GetRepositories(ctx context.Context) ([]string, error) {
 	return repos, nil
 }
 
+// Within each run attempt, sort by known creation instants, then by ID.
+// Keep the attempt precedence even when legacy timestamps are unparseable.
 func (db *DBWrapper) GetWorkflowJobsByRunID(ctx context.Context, runID int64) ([]models.WorkflowJob, error) {
-	rows, err := db.readDB.QueryContext(ctx, "SELECT id, name, run_id, status, labels, html_url, conclusion, created_at, started_at, completed_at, run_attempt FROM workflow_jobs WHERE run_id = ? ORDER BY run_attempt DESC, created_at DESC, id DESC", runID)
+	rows, err := db.readDB.QueryContext(ctx, "SELECT id, name, run_id, status, labels, html_url, conclusion, created_at, started_at, completed_at, run_attempt FROM workflow_jobs WHERE run_id = ? ORDER BY run_attempt DESC, julianday(created_at) DESC, id DESC", runID)
 	if err != nil {
 		return nil, err
 	}
