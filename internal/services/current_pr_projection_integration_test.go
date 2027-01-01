@@ -34,10 +34,45 @@ func testProjectionDB(t *testing.T) (*database.DBWrapper, func(string) int) {
 	}
 }
 
+// Test-only standard reconciler setup. Each scenario supplies its own clock
+// and pacing policy; special stores/callbacks stay local to their tests.
+func testProjectionReconciler(t *testing.T, db *database.DBWrapper, clock func() time.Time, wait func(context.Context, time.Duration) error) (*RunReconciler, *CurrentPRProjection) {
+	t.Helper()
+	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	r.externalClock = clock
+	r.externalDispatchWait = wait
+	require.NoError(t, r.EnableExternalCheckVerification(db))
+	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, r.EnableCurrentPRProjection(p))
+	return r, p
+}
+
+// Seed only the repository identity through the original commit-status
+// observation path. No retained check identities or notification writes.
+func seedProjectionStatus(ctx context.Context, t *testing.T, db *database.DBWrapper, now time.Time, head int, statusContext, delivery string) {
+	t.Helper()
+	e := models.CommitStatusEvent{ID: 1, Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, SHA: fmt.Sprintf("%040x", head), Context: statusContext, State: "pending", CreatedAt: now}
+	_, err := db.StoreCommitStatusObservation(ctx, e, delivery, now)
+	require.NoError(t, err)
+}
+
+// Standard status-only quota scenario: use the same stored fixture,
+// explicit fake clock, and initial independent REST receipt.
+func testStatusQuotaProjection(ctx context.Context, t *testing.T, now time.Time, clock func() time.Time, wait func(context.Context, time.Duration) error, head int, statusContext, delivery string) (*RunReconciler, *CurrentPRProjection) {
+	t.Helper()
+	db, _ := testProjectionDB(t)
+	seedProjectionStatus(ctx, t, db, now, head, statusContext, delivery)
+	r, p := testProjectionReconciler(t, db, clock, wait)
+	r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
+	return r, p
+}
+
 // Seed the exact retained check used by the HTTP refusal, tiny quota and
 // interrupted-history integration scenarios. Its identity/timestamps must
 // match the corresponding synthetic REST response.
-func seedProjectionHistory(t *testing.T, ctx context.Context, db *database.DBWrapper, now time.Time) (models.CheckRunEvent, time.Time) {
+func seedProjectionHistory(ctx context.Context, t *testing.T, db *database.DBWrapper, now time.Time) (models.CheckRunEvent, time.Time) {
 	t.Helper()
 	event := externalCheckStateFixture().Observation.Event
 	event.Repository = models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}
@@ -76,6 +111,30 @@ func runtimeCommit(n int, head string) map[string]any {
 func runtimePage(nodes []any) map[string]any {
 	return map[string]any{"totalCount": len(nodes), "pageInfo": map[string]any{"hasNextPage": false, "endCursor": "terminal"}, "nodes": nodes}
 }
+
+// Fixture-only matching actual-response quota receipt. Explicitly
+// contradictory / absent header tests construct their own headers.
+func matchingGraphQLReceipt(t *testing.T, body []byte) *http.Response {
+	t.Helper()
+	var envelope struct {
+		Data struct {
+			RateLimit struct {
+				Limit, Remaining int
+				ResetAt          time.Time
+			}
+		}
+	}
+	require.NoError(t, json.Unmarshal(body, &envelope))
+	rate := envelope.Data.RateLimit
+	require.Positive(t, rate.Limit)
+	h := http.Header{}
+	h.Set("X-RateLimit-Resource", "graphql")
+	h.Set("X-RateLimit-Limit", strconv.Itoa(rate.Limit))
+	h.Set("X-RateLimit-Remaining", strconv.Itoa(rate.Remaining))
+	h.Set("X-RateLimit-Reset", strconv.FormatInt(rate.ResetAt.Unix(), 10))
+	return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(string(body)))}
+}
+
 func syntheticGraphQLResponse(t *testing.T, req *http.Request, heads map[int][]int, now time.Time, remaining int) []byte {
 	t.Helper()
 	require.Equal(t, http.MethodPost, req.Method)
@@ -180,8 +239,7 @@ func TestCurrentPRIntegratedSharedTransportAndHistoricalParity(t *testing.T) {
 			// Exercise empty provider display names across the real projection
 			// boundary without relaxing its identity or lifecycle evidence.
 			b = []byte(strings.ReplaceAll(string(b), `"name":"new external check"`, `"name":""`))
-			h := http.Header{"X-Ratelimit-Resource": {"graphql"}}
-			return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
+			return matchingGraphQLReceipt(t, b), nil
 		}
 		require.Equal(t, http.MethodGet, req.Method)
 		rest++
@@ -245,22 +303,11 @@ func TestCurrentPRIntegratedSharedTransportAndHistoricalParity(t *testing.T) {
 func TestCurrentPRIntegratedZeroLegacyAndSharedRateStop(t *testing.T) {
 	for _, name := range []string{"empty", "http200-rate", "http429", "redirect"} {
 		t.Run(name, func(t *testing.T) {
-			db, _ := testProjectionDB(t)
 			ctx := context.Background()
 			now := time.Now().UTC().Truncate(time.Second)
 			logical := now
 			// Status-only repository inventory has zero legacy check observation IDs.
-			e := models.CommitStatusEvent{ID: 1, Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, SHA: fmt.Sprintf("%040x", 1), Context: "observed", State: "pending", CreatedAt: now}
-			_, err := db.StoreCommitStatusObservation(ctx, e, "status", now)
-			require.NoError(t, err)
-			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-			require.NoError(t, err)
-			r.externalClock = func() time.Time { return logical }
-			require.NoError(t, r.EnableExternalCheckVerification(db))
-			p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-			require.NoError(t, err)
-			require.NoError(t, r.EnableCurrentPRProjection(p))
-			r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
+			r, p := testStatusQuotaProjection(ctx, t, now, func() time.Time { return logical }, nil, 1, "observed", "status")
 			calls := 0
 			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
 				calls++
@@ -305,26 +352,31 @@ func TestCurrentPRIntegratedZeroLegacyAndSharedRateStop(t *testing.T) {
 	}
 }
 
-// Explicit provider retry guidance is shared with the historical lane even
-// when the current lookup failed with a non-rate-specific HTTP status.
+// Explicit provider retry guidance and complete partial-read refusal text
+// stop the historical lane too; ordinary/malformed denial leaves it available.
 func TestCurrentPRIntegratedExplicitRetryAfterStopsBothLanes(t *testing.T) {
-	for _, name := range []string{"retry-after", "ordinary-refusal"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, retryAfter string
+		status                 int
+		partial                bool
+		stop                   time.Duration
+	}{
+		{"retry-after", "{}", "1200", http.StatusServiceUnavailable, false, 20 * time.Minute},
+		{"ordinary-refusal", "{}", "", http.StatusServiceUnavailable, false, 0},
+		{"partial-read-rate-limit", `{"message":"secondary rate limit"}`, "", http.StatusForbidden, true, 15 * time.Minute},
+		{"partial-read-malformed", `{"message":"secondary rate limit"}x`, "", http.StatusForbidden, true, 0},
+		{"partial-read-typed-refusal", `{"data":null,"errors":[{"type":"RATE_LIMITED"}]}`, "", http.StatusOK, true, 15 * time.Minute},
+		{"partial-read-typed-malformed", `{"data":null,"errors":[{"type":"RATE_LIMITED"}]}x`, "", http.StatusOK, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			db, _ := testProjectionDB(t)
 			ctx := context.Background()
 			// Deliberately diverge the injected shared-clock receipt from wall
 			// time so every Retry-After gate must use one consistent anchor.
 			now := time.Now().UTC().Truncate(time.Second).Add(3 * time.Hour)
 			logical := now
-			seedProjectionHistory(t, ctx, db, now)
-			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-			require.NoError(t, err)
-			r.externalClock = func() time.Time { return logical }
-			r.externalDispatchWait = func(_ context.Context, d time.Duration) error { logical = logical.Add(d); return nil }
-			require.NoError(t, r.EnableExternalCheckVerification(db))
-			p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-			require.NoError(t, err)
-			require.NoError(t, r.EnableCurrentPRProjection(p))
+			seedProjectionHistory(ctx, t, db, now)
+			r, p := testProjectionReconciler(t, db, func() time.Time { return logical }, func(_ context.Context, d time.Duration) error { logical = logical.Add(d); return nil })
 			r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
 			graph, rest := 0, 0
 			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
@@ -332,10 +384,14 @@ func TestCurrentPRIntegratedExplicitRetryAfterStopsBothLanes(t *testing.T) {
 					graph++
 					require.Equal(t, "https://api.github.com/graphql", req.URL.String())
 					h := http.Header{"X-Ratelimit-Resource": {"graphql"}}
-					if name == "retry-after" {
-						h.Set("Retry-After", "1200")
+					if tc.retryAfter != "" {
+						h.Set("Retry-After", tc.retryAfter)
 					}
-					return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: h, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+					var reader io.Reader = strings.NewReader(tc.body)
+					if tc.partial {
+						reader = &partialGraphQLBody{data: tc.body}
+					}
+					return &http.Response{StatusCode: tc.status, Header: h, Body: io.NopCloser(reader)}, nil
 				}
 				require.Equal(t, http.MethodGet, req.Method)
 				rest++
@@ -346,12 +402,12 @@ func TestCurrentPRIntegratedExplicitRetryAfterStopsBothLanes(t *testing.T) {
 			overview, err := p.Summary(ctx, 0, 0, true)
 			require.NoError(t, err)
 			require.False(t, overview.Checks.Complete)
-			if name == "retry-after" {
-				require.Zero(t, rest, "explicit Retry-After blocks legacy dispatch in the same sweep")
-				require.False(t, r.retryAt.Before(now.Add(20*time.Minute)))
-				logical = now.Add(15 * time.Minute)
+			if tc.stop > 0 {
+				require.Zero(t, rest, "qualified refusal blocks legacy dispatch in the same sweep")
+				require.False(t, r.retryAt.Before(now.Add(tc.stop)))
+				logical = now.Add(tc.stop - time.Minute)
 				r.sweepExternalChecks(ctx)
-				require.Equal(t, 1, graph, "next 15-minute sweep is still inside the explicit backoff")
+				require.Equal(t, 1, graph, "next sweep is still inside the shared backoff")
 				require.Zero(t, rest)
 				require.Equal(t, int64(4500), r.externalCoreRate.remaining)
 			} else {
@@ -367,21 +423,14 @@ func TestCurrentPRIntegratedTinyQuotaAlternatesWholeTurns(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	logical := now
-	event, started := seedProjectionHistory(t, ctx, db, now)
-	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-	require.NoError(t, err)
-	r.externalClock = func() time.Time { return logical }
-	r.externalDispatchWait = func(_ context.Context, d time.Duration) error { return nil }
-	require.NoError(t, r.EnableExternalCheckVerification(db))
-	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-	require.NoError(t, err)
-	require.NoError(t, r.EnableCurrentPRProjection(p))
+	event, started := seedProjectionHistory(ctx, t, db, now)
+	r, p := testProjectionReconciler(t, db, func() time.Time { return logical }, func(context.Context, time.Duration) error { return nil })
 	r.observeExternalCoreRate(coreHeaders(5000, 1002, logical.Add(15*time.Minute)), logical)
 	graph, rest := 0, 0
 	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
 		if req.Method == http.MethodPost {
 			graph++
-			return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(syntheticGraphQLResponse(t, req, map[int][]int{1: {10000}}, now, 4900-graph))))}, nil
+			return matchingGraphQLReceipt(t, syntheticGraphQLResponse(t, req, map[int][]int{1: {10000}}, now, 4900-graph)), nil
 		}
 		rest++
 		b := projectionHistoryResponse(t, req, event, started, now)
@@ -417,14 +466,7 @@ func TestCurrentPRIntegratedNativeAdmittedOwnershipProof(t *testing.T) {
 	}
 	_, err := db.StoreCheckRunObservation(ctx, makeEvent(1, 1, "github"), "first", now)
 	require.NoError(t, err)
-	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-	require.NoError(t, err)
-	r.externalClock = func() time.Time { return now }
-	r.externalDispatchWait = func(context.Context, time.Duration) error { return nil }
-	require.NoError(t, r.EnableExternalCheckVerification(db))
-	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-	require.NoError(t, err)
-	require.NoError(t, r.EnableCurrentPRProjection(p))
+	r, p := testProjectionReconciler(t, db, func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
 	r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
 	calls := 0
 	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
@@ -452,7 +494,7 @@ func TestCurrentPRIntegratedNativeAdmittedOwnershipProof(t *testing.T) {
 		}
 		b, err = json.Marshal(body)
 		require.NoError(t, err)
-		return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
+		return matchingGraphQLReceipt(t, b), nil
 	})
 	r.sweepExternalChecks(ctx)
 	overview, err := p.Summary(ctx, 4_000_000_001, 0, true)
@@ -542,14 +584,7 @@ func TestCurrentPRIntegratedHTTP200GraphQLExhaustionHonorsReset(t *testing.T) {
 	e := models.CheckRunEvent{Action: "created", Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, CheckRun: models.CheckRun{ID: 22, Name: "history", HeadSHA: fmt.Sprintf("%040x", 22), Status: "queued", App: &models.CheckApp{ID: 4, Slug: "fixture"}}}
 	_, err := db.StoreCheckRunObservation(ctx, e, "history", now.Add(-time.Hour))
 	require.NoError(t, err)
-	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-	require.NoError(t, err)
-	r.externalClock = func() time.Time { return logical }
-	r.externalDispatchWait = func(context.Context, time.Duration) error { return nil }
-	require.NoError(t, r.EnableExternalCheckVerification(db))
-	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-	require.NoError(t, err)
-	require.NoError(t, r.EnableCurrentPRProjection(p))
+	r, _ := testProjectionReconciler(t, db, func() time.Time { return logical }, func(context.Context, time.Duration) error { return nil })
 	r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
 	reset := now.Add(45 * time.Minute)
 	graph, rest := 0, 0
@@ -561,6 +596,7 @@ func TestCurrentPRIntegratedHTTP200GraphQLExhaustionHonorsReset(t *testing.T) {
 		graph++
 		h := http.Header{}
 		h.Set("X-RateLimit-Resource", "graphql")
+		h.Set("X-RateLimit-Limit", "5000")
 		h.Set("X-RateLimit-Remaining", "0")
 		h.Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
 		return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(`{"data":null,"errors":[{"type":"RATE_LIMITED"}]}`))}, nil
@@ -578,8 +614,10 @@ func TestCurrentPRIntegratedHTTP200GraphQLExhaustionHonorsReset(t *testing.T) {
 	}
 	logical = reset
 	r.sweepExternalChecks(ctx)
-	require.Equal(t, 2, graph)
-	require.Zero(t, rest)
+	// A complete header independently retains a zero-point unanchored
+	// bound; the shared stop ending does not create new GraphQL authority.
+	require.Equal(t, 1, graph)
+	require.Positive(t, rest, "independent REST work may resume at the shared reset")
 }
 
 func TestCurrentPRIntegratedRESTReserveDoesNotBlockGraphQL(t *testing.T) {
@@ -592,14 +630,7 @@ func TestCurrentPRIntegratedRESTReserveDoesNotBlockGraphQL(t *testing.T) {
 			e := models.CheckRunEvent{Action: "created", Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, CheckRun: models.CheckRun{ID: 22, Name: "retained", HeadSHA: fmt.Sprintf("%040x", 22), Status: "queued", App: &models.CheckApp{ID: 4, Slug: "fixture"}}}
 			_, err := db.StoreCheckRunObservation(ctx, e, "history", now.Add(-time.Hour))
 			require.NoError(t, err)
-			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-			require.NoError(t, err)
-			r.externalClock = func() time.Time { return logical }
-			r.externalDispatchWait = func(context.Context, time.Duration) error { return nil }
-			require.NoError(t, r.EnableExternalCheckVerification(db))
-			p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-			require.NoError(t, err)
-			require.NoError(t, r.EnableCurrentPRProjection(p))
+			r, p := testProjectionReconciler(t, db, func() time.Time { return logical }, func(context.Context, time.Duration) error { return nil })
 			r.observeExternalCoreRate(coreHeaders(5000, remaining, now.Add(time.Hour)), now)
 			graph, rest := 0, 0
 			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
@@ -608,7 +639,7 @@ func TestCurrentPRIntegratedRESTReserveDoesNotBlockGraphQL(t *testing.T) {
 					return &http.Response{StatusCode: 403, Header: coreHeaders(5000, 4499, now.Add(2*time.Hour)), Body: io.NopCloser(strings.NewReader("{}"))}, nil
 				}
 				graph++
-				return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(syntheticGraphQLResponse(t, req, map[int][]int{1: {10000}}, logical, 4900-graph))))}, nil
+				return matchingGraphQLReceipt(t, syntheticGraphQLResponse(t, req, map[int][]int{1: {10000}}, logical, 4900-graph)), nil
 			})
 			r.sweepExternalChecks(ctx)
 			require.Equal(t, 2, graph, "REST reserve must not stop bounded current inventory and HEAD lookup")
@@ -655,6 +686,7 @@ func TestCurrentPRGraphQLBodyBackoffHeaderQualification(t *testing.T) {
 			if tc.duplicate {
 				h.Add("X-RateLimit-Resource", tc.resource)
 			}
+			h.Set("X-RateLimit-Limit", "5000")
 			h.Set("X-RateLimit-Remaining", tc.remaining)
 			h.Set("X-RateLimit-Reset", strconv.FormatInt(tc.reset.Unix(), 10))
 			body := `{"data":null,"errors":[{"type":"RATE_LIMITED"}]}`
@@ -671,17 +703,8 @@ func TestCurrentPRIntegratedProactiveScopeContradictionPublishesUnknownBeforeNew
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	logical := now
-	e := models.CommitStatusEvent{ID: 1, Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, SHA: fmt.Sprintf("%040x", 10000), Context: "admitted", State: "pending", CreatedAt: now}
-	_, err := db.StoreCommitStatusObservation(ctx, e, "fixture", now)
-	require.NoError(t, err)
-	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-	require.NoError(t, err)
-	r.externalClock = func() time.Time { return logical }
-	r.externalDispatchWait = func(context.Context, time.Duration) error { return nil }
-	require.NoError(t, r.EnableExternalCheckVerification(db))
-	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-	require.NoError(t, err)
-	require.NoError(t, r.EnableCurrentPRProjection(p))
+	seedProjectionStatus(ctx, t, db, now, 10000, "admitted", "fixture")
+	r, p := testProjectionReconciler(t, db, func() time.Time { return logical }, func(context.Context, time.Duration) error { return nil })
 	r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
 	graph, head, remaining := 0, 10000, 4900
 	rateOrigin := now
@@ -689,7 +712,7 @@ func TestCurrentPRIntegratedProactiveScopeContradictionPublishesUnknownBeforeNew
 		require.Equal(t, http.MethodPost, req.Method, "status-only inventory has no retained check lookup")
 		graph++
 		body := syntheticGraphQLResponse(t, req, map[int][]int{1: {head}}, rateOrigin, remaining)
-		return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+		return matchingGraphQLReceipt(t, body), nil
 	})
 	r.sweepExternalChecks(ctx)
 	require.Equal(t, 2, graph)
@@ -770,7 +793,7 @@ func TestCurrentPRIntegratedWallStopReservesWholeHistoryNext(t *testing.T) {
 			ctx := context.Background()
 			now := time.Now().UTC().Truncate(time.Second)
 			logical := now
-			event, started := seedProjectionHistory(t, ctx, db, now)
+			event, started := seedProjectionHistory(ctx, t, db, now)
 			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
 			require.NoError(t, err)
 			r.externalClock = func() time.Time { return logical }
@@ -813,7 +836,7 @@ func TestCurrentPRIntegratedWallStopReservesWholeHistoryNext(t *testing.T) {
 						// GraphQL request, then history reaches pacing.
 						heads = nil
 					}
-					return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(syntheticGraphQLResponse(t, req, heads, logical, 4900-graph))))}, nil
+					return matchingGraphQLReceipt(t, syntheticGraphQLResponse(t, req, heads, logical, 4900-graph)), nil
 				}
 				require.Equal(t, http.MethodGet, req.Method)
 				rest++
@@ -875,13 +898,7 @@ func TestCurrentPRWallHistoryTurnWaitsForUsableRESTAndConsumesOverlaps(t *testin
 func TestCurrentPRWallHistoryTurnClearsWhenNoRetainedIdentitiesRemain(t *testing.T) {
 	db, _ := testProjectionDB(t)
 	now := time.Now().UTC()
-	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-	require.NoError(t, err)
-	r.externalClock = func() time.Time { return now }
-	require.NoError(t, r.EnableExternalCheckVerification(db))
-	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-	require.NoError(t, err)
-	require.NoError(t, r.EnableCurrentPRProjection(p))
+	r, p := testProjectionReconciler(t, db, func() time.Time { return now }, nil)
 	p.historyWallNext = true
 	r.client.Transport = externalCheckMockTransport(func(*http.Request) (*http.Response, error) {
 		t.Fatal("empty admitted inventory and history cannot dispatch")
@@ -899,7 +916,7 @@ func TestCurrentPRWallHistoryPromiseSurvivesInterruptedReservedTurn(t *testing.T
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	logical := now
-	event, started := seedProjectionHistory(t, ctx, db, now)
+	event, started := seedProjectionHistory(ctx, t, db, now)
 	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
 	require.NoError(t, err)
 	r.externalClock = func() time.Time { return logical }
@@ -920,7 +937,7 @@ func TestCurrentPRWallHistoryPromiseSurvivesInterruptedReservedTurn(t *testing.T
 				cancelFirst(errExternalCheckSweepDeadline)
 				return nil, req.Context().Err()
 			}
-			return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(syntheticGraphQLResponse(t, req, nil, logical, 4900-graph))))}, nil
+			return matchingGraphQLReceipt(t, syntheticGraphQLResponse(t, req, nil, logical, 4900-graph)), nil
 		}
 		require.Equal(t, http.MethodGet, req.Method)
 		rest++
@@ -973,7 +990,7 @@ func TestCurrentPRWallHistoryPromiseSettlesCompleteEmptyScan(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	logical := now
-	seedProjectionHistory(t, ctx, db, now)
+	seedProjectionHistory(ctx, t, db, now)
 	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
 	require.NoError(t, err)
 	r.externalClock = func() time.Time { return logical }
@@ -987,7 +1004,7 @@ func TestCurrentPRWallHistoryPromiseSettlesCompleteEmptyScan(t *testing.T) {
 	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
 		require.Equal(t, http.MethodPost, req.Method, "complete empty history selection must not dispatch REST")
 		graph++
-		return &http.Response{StatusCode: 200, Header: http.Header{"X-Ratelimit-Resource": {"graphql"}}, Body: io.NopCloser(strings.NewReader(string(syntheticGraphQLResponse(t, req, nil, logical, 4900-graph))))}, nil
+		return matchingGraphQLReceipt(t, syntheticGraphQLResponse(t, req, nil, logical, 4900-graph)), nil
 	})
 	r.observeExternalCoreRate(coreHeaders(5000, 1010, logical.Add(15*time.Minute)), logical)
 	r.sweepExternalChecks(ctx)
@@ -1067,6 +1084,7 @@ func TestCurrentGraphQLHTTPBackoffRequiresQualifiedResetAndSharedClock(t *testin
 			h := http.Header{
 				http.CanonicalHeaderKey("Retry-After"):           tc.retry,
 				http.CanonicalHeaderKey("X-RateLimit-Resource"):  tc.resource,
+				http.CanonicalHeaderKey("X-RateLimit-Limit"):     {"5000"},
 				http.CanonicalHeaderKey("X-RateLimit-Remaining"): tc.remaining,
 				http.CanonicalHeaderKey("X-RateLimit-Reset"):     tc.reset,
 			}

@@ -234,12 +234,12 @@ function ObservedCheckOverview({ summary, retry }: { summary: SummaryResult | nu
   return (
     <section aria-label="Check overview" className="space-y-2">
       <h2 className="text-sm font-semibold text-gray-200">Observed webhook history</h2>
-      <p className="text-xs text-gray-400">Observed check identities across the selected repository and provider, independent of table status and pagination. Not a verified live execution count.</p>
+      <p className="text-xs text-gray-400">Retained check identities across the selected repository and provider, independent of table status and pagination. Stale nonterminal evidence has aged beyond the observation freshness policy: the latest webhook observation was nonterminal. It is not evidence that the check is still running; API reconciliation may independently report completion. Counts here are diagnostic history, not verified live execution totals.</p>
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">
         {([
-          ['Observed running', 'running', 'text-emerald-400'],
-          ['Observed pending', 'pending', 'text-amber-400'],
-          ['Stale', 'stale', 'text-orange-400'],
+          ['Last observed running', 'running', 'text-gray-300'],
+          ['Last observed pending', 'pending', 'text-gray-300'],
+          ['Stale nonterminal evidence', 'stale', 'text-orange-400'],
           ['Unknown', 'unknown', 'text-gray-300'],
           ['Completed (retained)', 'completed', 'text-gray-100'],
         ] as const).map(([label, field, color]) => (

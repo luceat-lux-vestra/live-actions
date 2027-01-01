@@ -22,8 +22,19 @@ type BatchRequest struct {
 	Variables map[string]any
 	Aliases   []string
 }
+type HeaderRateEvidence struct {
+	Limit, Remaining int
+	ResetAt          time.Time
+}
+
 type BatchPage struct {
 	Body []byte
+	// The production HTTP adapter always requires a separate validated
+	// GraphQL-category receipt. A missing receipt is not authority to
+	// expand dispatch. Pure injected-reader fixtures can model body-only
+	// observations without pretending to have observed HTTP headers.
+	RequireRateHeader bool
+	RateHeader        *HeaderRateEvidence
 	// Existing wire's actual delegated count, including accepted redirects.
 	ActualDispatches int
 }
@@ -423,6 +434,98 @@ func (w *Worker) observeRate(body []byte, now time.Time) bool {
 		w.rateTrusted = false
 		return false
 	}
+	return w.observeQualifiedRate(newRate, now)
+}
+
+// A normal HTTP response must admit both quota sources independently. Numeric
+// observations can only tighten bounds. A missing or invalid receipt supplies
+// no reset authority; contradictory typed receipts additionally dispute an
+// existing window. Never alter the provider body or substitute REST quota.
+func (w *Worker) observePageRate(page BatchPage, now time.Time) bool {
+	if !page.RequireRateHeader {
+		return w.observeRate(page.Body, now)
+	}
+	body, bodyOK := readRateEvidence(page.Body, now)
+	header := page.RateHeader
+	headerOK := validPageRateHeader(header, now)
+	if !bodyOK && !headerOK {
+		w.rateTrusted = false
+		return false
+	}
+	if !bodyOK {
+		// Header-only evidence can constrain quota, not establish cost or
+		// expansion. Use the retained observed cost (or unit floor).
+		w.retainUnqualifiedRate(RateEvidence{Cost: max(1, w.rateCostCeiling),
+			Limit: header.Limit, Remaining: header.Remaining, ResetAt: header.ResetAt}, now, false)
+		return false
+	}
+	if !headerOK {
+		// Preserve the pre-existing body horizon dispute even when the
+		// companion header is absent or unusable.
+		w.retainUnqualifiedRate(body, now, body.ResetAt.After(now.Add(PrimaryResetHorizon)))
+		return false
+	}
+	bound, agree := reconcilePageRatePair(body, *header, now)
+	if !agree {
+		w.retainUnqualifiedRate(bound, now, true)
+		return false
+	}
+	return w.observeQualifiedRate(bound, now)
+}
+
+func validPageRateHeader(header *HeaderRateEvidence, now time.Time) bool {
+	return header != nil && header.Limit > 0 && header.Remaining >= 0 &&
+		header.Remaining <= header.Limit && header.ResetAt.After(now) &&
+		!header.ResetAt.After(now.Add(PrimaryResetHorizon))
+}
+
+// ExhaustedHeaderReset grants only shared-stop extension, not dispatch
+// authority. A missing/unreadable typed body leaves independently qualified
+// header evidence usable; a contradictory typed pair cannot extend the stop.
+func ExhaustedHeaderReset(header *HeaderRateEvidence, raw []byte, now time.Time) time.Time {
+	if !validPageRateHeader(header, now) || header.Remaining != 0 {
+		return time.Time{}
+	}
+	if body, ok := readRateEvidence(raw, now); ok {
+		if _, agree := reconcilePageRatePair(body, *header, now); !agree {
+			return time.Time{}
+		}
+	}
+	return header.ResetAt
+}
+
+// Independently typed receipts can only tighten numeric bounds. Only an
+// agreeing nearby reset pair can grant the worker a qualified anchor.
+func reconcilePageRatePair(body RateEvidence, header HeaderRateEvidence, now time.Time) (RateEvidence, bool) {
+	const resetSkew = time.Second
+	agree := body.Limit == header.Limit &&
+		!body.ResetAt.After(now.Add(PrimaryResetHorizon)) &&
+		!body.ResetAt.Before(header.ResetAt.Add(-resetSkew)) &&
+		!body.ResetAt.After(header.ResetAt.Add(resetSkew))
+	body.Remaining = min(body.Remaining, header.Remaining)
+	body.Limit = max(body.Limit, header.Limit)
+	// The later of independently qualified nearby resets conservatively
+	// delays rollover. Later responses still use the fixed window anchor.
+	if agree && header.ResetAt.After(body.ResetAt) {
+		body.ResetAt = header.ResetAt
+	}
+	return body, agree
+}
+
+func (w *Worker) retainUnqualifiedRate(next RateEvidence, now time.Time, disputed bool) {
+	w.rateTrusted = false
+	if w.rate.ResetAt.After(now) {
+		w.mergeOverlappingRate(&next, false)
+		w.rateWindowDisputed = w.rateWindowDisputed || disputed
+		w.rate = next
+		return
+	}
+	// Retain numeric evidence as an unanchored bound only. A repeat
+	// must not prolong this bounded local hold or fabricate a provider reset.
+	w.retainImplausibleRate(next, now)
+}
+
+func (w *Worker) observeQualifiedRate(newRate RateEvidence, now time.Time) bool {
 	if newRate.ResetAt.After(now.Add(PrimaryResetHorizon)) {
 		w.retainImplausibleRate(newRate, now)
 		return false
@@ -576,6 +679,19 @@ func (w *Worker) aliasAllowance(now time.Time, used int) int {
 	return 1
 }
 
+// Refused responses cannot publish aliases or expand authority, but a real
+// delegated response can still carry independently usable bounds. Never
+// decode an oversized body, including one from an injected reader.
+func (w *Worker) retainRefusedPageRate(page BatchPage, now time.Time) {
+	if len(page.Body) > maxBody {
+		page.Body = nil
+	}
+	if page.ActualDispatches > 0 && page.RequireRateHeader && page.RateHeader != nil {
+		w.observePageRate(page, now)
+	}
+	w.rateTrusted = false
+}
+
 func (w *Worker) readQualifiedBatch(ctx context.Context, read BoundedReader, request BatchRequest, wireBudget, reserve, used int, clock func() time.Time) (int, map[string]json.RawMessage, bool, error) {
 	remaining := wireBudget - reserve - used
 	page, err := read(ctx, request, remaining)
@@ -587,7 +703,10 @@ func (w *Worker) readQualifiedBatch(ctx context.Context, read BoundedReader, req
 	}
 	used += page.ActualDispatches
 	if err != nil || ctx.Err() != nil {
-		w.rateTrusted = false
+		// Any actual refusal can stop before data publication but must
+		// retain independently qualified quota evidence. Refusal itself
+		// still revokes expansion and never publishes alias data.
+		w.retainRefusedPageRate(page, clock().UTC())
 		if ctx.Err() != nil {
 			return used, nil, false, ctx.Err()
 		}
@@ -600,10 +719,10 @@ func (w *Worker) readQualifiedBatch(ctx context.Context, read BoundedReader, req
 		return wireBudget, nil, false, ErrInvalidDispatchAccounting
 	}
 	if len(page.Body) > maxBody {
-		w.rateTrusted = false
+		w.retainRefusedPageRate(page, clock().UTC())
 		return used, nil, false, unverified
 	}
-	canContinue := w.observeRate(page.Body, clock().UTC())
+	canContinue := w.observePageRate(page, clock().UTC())
 	qualified, err := qualifiedAliases(page.Body, request.Aliases)
 	if err != nil {
 		w.rateTrusted = false
