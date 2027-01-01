@@ -78,8 +78,8 @@ func (db *DBWrapper) CompleteReconciledRun(ctx context.Context, candidate RunRec
 		  AND COALESCE(updated_at, '') = ? AND created_at = ?
 		  AND COALESCE(html_url, '') = ? AND run_attempt = ?
 		  AND COALESCE(repository, '') = ?`,
-		run.Conclusion, run.UpdatedAt.UTC().Format(time.RFC3339),
-		run.RunAttempt, formatNullableTime(run.RunStartedAt.UTC()), formatNullableTime(run.RunStartedAt.UTC()),
+		run.Conclusion, formatNativeTime(run.UpdatedAt),
+		run.RunAttempt, formatNullableTime(run.RunStartedAt), formatNullableTime(run.RunStartedAt),
 		run.RunAttempt, run.RepositoryName, run.HtmlUrl,
 		candidate.ID, candidate.Status, candidate.UpdatedRaw, candidate.CreatedRaw, candidate.HTMLURL,
 		candidate.RunAttempt, candidate.Repository)

@@ -129,8 +129,8 @@ func (db *DBWrapper) MutateWorkflowJobForDelivery(ctx context.Context, workflowJ
 				return JobMutationResult{}, nil
 			}
 			if _, err := tx.ExecContext(ctx, completeJobSQL+" WHERE id = ?",
-				workflowJob.Conclusion, formatNullableTime(workflowJob.StartedAt.UTC()),
-				formatNullableTime(workflowJob.CompletedAt.UTC()), workflowJob.RunAttempt, workflowJob.ID); err != nil {
+				workflowJob.Conclusion, formatNullableTime(workflowJob.StartedAt),
+				formatNullableTime(workflowJob.CompletedAt), workflowJob.RunAttempt, workflowJob.ID); err != nil {
 				_ = tx.Rollback()
 				return JobMutationResult{}, err
 			}
@@ -189,7 +189,7 @@ func (db *DBWrapper) MutateWorkflowJobForDelivery(ctx context.Context, workflowJ
 			run_id = excluded.run_id,
 			run_attempt = excluded.run_attempt`,
 		workflowJob.ID, string(workflowJob.Name), string(workflowJob.Status), labelsToJSON(workflowJob.Labels),
-		workflowJob.HtmlUrl, string(workflowJob.Conclusion), workflowJob.CreatedAt.UTC().Format(time.RFC3339), formatNullableTime(workflowJob.StartedAt), formatNullableTime(workflowJob.CompletedAt), workflowJob.RunID, workflowJob.RunAttempt,
+		workflowJob.HtmlUrl, string(workflowJob.Conclusion), formatNativeTime(workflowJob.CreatedAt), formatNullableTime(workflowJob.StartedAt), formatNullableTime(workflowJob.CompletedAt), workflowJob.RunID, workflowJob.RunAttempt,
 	)
 
 	if err != nil {
@@ -315,7 +315,7 @@ func (db *DBWrapper) MutateWorkflowRunForDelivery(ctx context.Context, workflowR
 			run_attempt = excluded.run_attempt`,
 		workflowRun.ID, string(workflowRun.Name), string(workflowRun.Status), string(workflowRun.RepositoryName),
 		string(workflowRun.HtmlUrl), string(workflowRun.DisplayTitle), string(workflowRun.Conclusion),
-		workflowRun.CreatedAt.UTC().Format(time.RFC3339), formatNullableTime(workflowRun.RunStartedAt), formatNullableTime(workflowRun.UpdatedAt), workflowRun.RunAttempt,
+		formatNativeTime(workflowRun.CreatedAt), formatNullableTime(workflowRun.RunStartedAt), formatNullableTime(workflowRun.UpdatedAt), workflowRun.RunAttempt,
 	)
 
 	if err != nil {
@@ -688,14 +688,24 @@ func (db *DBWrapper) ObserveJobCounts(ctx context.Context) (models.MetricsUpdate
 	return counts, nil
 }
 
-// formatNullableTime writes a native timestamp in canonical UTC RFC3339.
-// SQLite date functions do not parse every numeric offset accepted by Go.
-// Preserve the instant at storage time, and keep absent evidence NULL.
+// formatNativeTime stores UTC when the instant fits RFC3339's four-digit
+// year range. An accepted local offset may cross either boundary on UTC
+// conversion; retain its representable provider form rather than losing
+// the instant to an unparsable string. SQLite may leave such dates unknown.
+func formatNativeTime(t time.Time) string {
+	utc := t.UTC()
+	if utc.Year() < 0 || utc.Year() > 9999 {
+		return t.Format(time.RFC3339)
+	}
+	return utc.Format(time.RFC3339)
+}
+
+// Keep absent evidence NULL; otherwise preserve the native instant.
 func formatNullableTime(t time.Time) interface{} {
 	if t.IsZero() {
 		return nil
 	}
-	return t.UTC().Format(time.RFC3339)
+	return formatNativeTime(t)
 }
 
 // parseTime parses an RFC3339 string into time.Time, returning zero time on failure

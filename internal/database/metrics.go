@@ -84,11 +84,13 @@ func (d *DBWrapper) GetMetricsSummary(ctx context.Context, since time.Duration) 
 
 	// Average queue time: average seconds between created_at and started_at for
 	// jobs that actually started within the period, excluding skipped and invalid timing.
+	// Go's zero creation sentinel represents absent evidence, not year-one queue time.
 	var avgQueue float64
 	err = d.readDB.QueryRowContext(ctx, `SELECT COALESCE(AVG(
 		(julianday(started_at) - julianday(created_at)) * 86400
 	), 0) FROM workflow_jobs
 	WHERE started_at IS NOT NULL AND started_at >= ? AND julianday(started_at) >= julianday(?) AND COALESCE(conclusion, '') <> 'skipped'
+		AND julianday(created_at) <> julianday('0001-01-01T00:00:00Z')
 		AND julianday(started_at) >= julianday(created_at)`, jobsCoarseCutoff, jobsCutoff).Scan(&avgQueue)
 	if err != nil {
 		return result, models.MetricsUpdateEvent{}, fmt.Errorf("failed to get avg queue time: %w", err)
