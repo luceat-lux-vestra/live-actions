@@ -79,6 +79,22 @@ describe("analytics scope response races — audit", () => {
     expect(screen.queryByText("22")).not.toBeInTheDocument()
     expect(totalCompletedCard().getByText("—")).toBeInTheDocument()
   })
+  it("preserves the populated failure row and links", async () => {
+    const result = failures(10)
+    result.summary.total_failed = 3
+    result.summary.failure_rate = 30
+    result.summary.top_failing_jobs = [{
+      name: "build-linux", html_url: "https://github.com/owner/repo/actions/runs/42",
+      failures: 3, total: 10, failure_rate: 30,
+    }]
+    getFailureAnalytics.mockResolvedValueOnce(result)
+    render(<FailureAnalytics ready repo="owner/repo" />)
+    const row = await screen.findByRole("row", { name: /build-linux/ })
+    expect(within(row).getByRole("link", { name: "build-linux" })).toHaveAttribute("href", result.summary.top_failing_jobs[0].html_url)
+    expect(within(row).getByText("3")).toBeInTheDocument()
+    expect(within(row).getByText("10")).toBeInTheDocument()
+    expect(within(row).getByText("30.0%")).toBeInTheDocument()
+  })
   it("describes the first-label grouping without claiming a job counts once per label", () => {
     render(<LabelDemand ready={false} repo="" />)
     expect(screen.getByText(/within the selected period.*first recorded runner label/)).toBeInTheDocument()
