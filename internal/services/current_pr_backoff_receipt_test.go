@@ -78,7 +78,7 @@ type partialGraphQLBody struct{ data string }
 func (r *partialGraphQLBody) Read(dst []byte) (int, error) {
 	n := copy(dst, r.data)
 	r.data = r.data[n:]
-	if len(r.data) == 0 {
+	if r.data == "" {
 		return n, io.ErrUnexpectedEOF
 	}
 	return n, nil
