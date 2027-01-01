@@ -41,7 +41,7 @@ This integration branch builds on [upstream Live Actions](https://github.com/gat
 - Top failing jobs table ranked by failure count with direct links to GitHub
 
 #### **🏷️ Runner Labels**
-- Per-label demand breakdown showing which runner types (e.g., `ubuntu-latest`, `self-hosted`) have the most demand
+- Primary-label demand breakdown, grouping each labelled job once by its first recorded runner label (e.g., `ubuntu-latest`, `self-hosted`)
 - Job volume chart by label over time to identify demand patterns
 - Label summary table with total jobs, current running/queued counts, and average queue time
 
