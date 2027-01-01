@@ -22,24 +22,95 @@ interface Props {
   repo: string
 }
 
+type FailureCard = { label: string; value: string | number; accent?: 'red' | 'default' }
+
+const failureCardValues = (summary?: FailureAnalyticsSummary): FailureCard[] => {
+  if (!summary) {
+    return ['Total Completed', 'Total Failures', 'Failure Rate', 'Cancelled']
+      .map((label) => ({ label, value: '—' }))
+  }
+  return [
+    { label: 'Total Completed', value: summary.total_completed },
+    { label: 'Total Failures', value: summary.total_failed, accent: summary.total_failed ? 'red' : 'default' },
+    { label: 'Failure Rate', value: `${summary.failure_rate.toFixed(1)}%`, accent: summary.failure_rate > 10 ? 'red' : 'default' },
+    { label: 'Cancelled', value: summary.total_cancelled },
+  ]
+}
+
 const FailureSummaryCards = ({ summary }: { summary?: FailureAnalyticsSummary }) => (
   <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-    <Card label="Total Completed" value={summary?.total_completed ?? '—'} />
-    <Card
-      label="Total Failures"
-      value={summary?.total_failed ?? '—'}
-      accent={summary?.total_failed ? 'red' : 'default'}
-    />
-    <Card
-      label="Failure Rate"
-      value={summary ? `${summary.failure_rate.toFixed(1)}%` : '—'}
-      accent={summary?.failure_rate && summary.failure_rate > 10 ? 'red' : 'default'}
-    />
-    <Card label="Cancelled" value={summary?.total_cancelled ?? '—'} />
+    {failureCardValues(summary).map((item) => <Card key={item.label} {...item} />)}
   </div>
 )
 
-export function FailureAnalytics({ ready, repo }: Props) {
+const FailureJobsTable = ({ summary, loaded }: { summary?: FailureAnalyticsSummary; loaded: boolean }) => (
+  <div>
+    <h3 className="mb-3 text-sm font-semibold text-gray-200">Top Failing Jobs</h3>
+    <div className="overflow-hidden rounded-xl border border-gray-800 bg-gray-900">
+      <div className="overflow-x-auto">
+      <table className="w-full min-w-[560px] text-left">
+        <thead>
+          <tr className="border-b border-gray-800 bg-gray-800/40 text-xs font-medium text-gray-500 uppercase tracking-wider">
+            <th className="py-3 px-4">Job Name</th>
+            <th className="py-3 px-4">Failures</th>
+            <th className="py-3 px-4">Total Runs</th>
+            <th className="py-3 px-4">Failure Rate</th>
+          </tr>
+        </thead>
+        <tbody>
+          {(!summary?.top_failing_jobs || summary.top_failing_jobs.length === 0) ? (
+            <tr>
+              <td colSpan={4} className="py-8 text-center text-sm text-gray-600">
+                {loaded ? 'No failures in this period' : 'No loaded result for this scope'}
+              </td>
+            </tr>
+          ) : (
+            summary.top_failing_jobs.map((job) => (
+              <tr key={job.name} className="border-t border-gray-800 hover:bg-gray-800/30">
+                <td className="py-3 px-4 text-sm">
+                  <a
+                    href={job.html_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-indigo-400 hover:text-indigo-300"
+                  >
+                    {job.name}
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </td>
+                <td className="py-3 px-4">
+                  <span className="inline-flex items-center rounded-full bg-red-400/10 px-2.5 py-0.5 text-xs font-medium text-red-400">
+                    {job.failures}
+                  </span>
+                </td>
+                <td className="py-3 px-4 text-sm tabular-nums text-gray-400">{job.total}</td>
+                <td className="py-3 px-4">
+                  <div className="flex items-center gap-2">
+                    <div className="h-1.5 w-16 overflow-hidden rounded-full bg-gray-800">
+                      <div
+                        className="h-full rounded-full bg-red-400"
+                        style={{ width: `${Math.min(job.failure_rate, 100)}%` }}
+                      />
+                    </div>
+                    <span className={clsx(
+                      'text-xs tabular-nums font-medium',
+                      job.failure_rate > 50 ? 'text-red-400' : 'text-gray-400',
+                    )}>
+                      {job.failure_rate.toFixed(1)}%
+                    </span>
+                  </div>
+                </td>
+              </tr>
+            ))
+          )}
+        </tbody>
+      </table>
+      </div>
+    </div>
+  </div>
+)
+
+export const FailureAnalytics = ({ ready, repo }: Props) => {
   const [period, setPeriod] = useState<Period>('day')
   const { data, error } = useScopedAnalytics(ready, repo, period, getFailureAnalytics)
 
@@ -145,71 +216,7 @@ export function FailureAnalytics({ ready, repo }: Props) {
         )}
       </div>
 
-      {/* Top Failing Jobs Table */}
-      <div>
-        <h3 className="mb-3 text-sm font-semibold text-gray-200">Top Failing Jobs</h3>
-        <div className="overflow-hidden rounded-xl border border-gray-800 bg-gray-900">
-          <div className="overflow-x-auto">
-          <table className="w-full min-w-[560px] text-left">
-            <thead>
-              <tr className="border-b border-gray-800 bg-gray-800/40 text-xs font-medium text-gray-500 uppercase tracking-wider">
-                <th className="py-3 px-4">Job Name</th>
-                <th className="py-3 px-4">Failures</th>
-                <th className="py-3 px-4">Total Runs</th>
-                <th className="py-3 px-4">Failure Rate</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(!summary?.top_failing_jobs || summary.top_failing_jobs.length === 0) ? (
-                <tr>
-                  <td colSpan={4} className="py-8 text-center text-sm text-gray-600">
-                    {data ? 'No failures in this period' : 'No loaded result for this scope'}
-                  </td>
-                </tr>
-              ) : (
-                summary.top_failing_jobs.map((job) => (
-                  <tr key={job.name} className="border-t border-gray-800 hover:bg-gray-800/30">
-                    <td className="py-3 px-4 text-sm">
-                      <a
-                        href={job.html_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-indigo-400 hover:text-indigo-300"
-                      >
-                        {job.name}
-                        <ExternalLink className="h-3 w-3" />
-                      </a>
-                    </td>
-                    <td className="py-3 px-4">
-                      <span className="inline-flex items-center rounded-full bg-red-400/10 px-2.5 py-0.5 text-xs font-medium text-red-400">
-                        {job.failures}
-                      </span>
-                    </td>
-                    <td className="py-3 px-4 text-sm tabular-nums text-gray-400">{job.total}</td>
-                    <td className="py-3 px-4">
-                      <div className="flex items-center gap-2">
-                        <div className="h-1.5 w-16 overflow-hidden rounded-full bg-gray-800">
-                          <div
-                            className="h-full rounded-full bg-red-400"
-                            style={{ width: `${Math.min(job.failure_rate, 100)}%` }}
-                          />
-                        </div>
-                        <span className={clsx(
-                          'text-xs tabular-nums font-medium',
-                          job.failure_rate > 50 ? 'text-red-400' : 'text-gray-400',
-                        )}>
-                          {job.failure_rate.toFixed(1)}%
-                        </span>
-                      </div>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-          </div>
-        </div>
-      </div>
+      <FailureJobsTable summary={summary} loaded={data !== null} />
     </div>
   )
 }
