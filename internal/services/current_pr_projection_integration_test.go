@@ -34,6 +34,41 @@ func testProjectionDB(t *testing.T) (*database.DBWrapper, func(string) int) {
 	}
 }
 
+// Test-only standard reconciler setup. Each scenario supplies its own clock
+// and pacing policy; special stores/callbacks stay local to their tests.
+func testProjectionReconciler(t *testing.T, db *database.DBWrapper, clock func() time.Time, wait func(context.Context, time.Duration) error) (*RunReconciler, *CurrentPRProjection) {
+	t.Helper()
+	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
+	require.NoError(t, err)
+	r.externalClock = clock
+	r.externalDispatchWait = wait
+	require.NoError(t, r.EnableExternalCheckVerification(db))
+	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, r.EnableCurrentPRProjection(p))
+	return r, p
+}
+
+// Seed only the repository identity through the original commit-status
+// observation path. No retained check identities or notification writes.
+func seedProjectionStatus(t *testing.T, ctx context.Context, db *database.DBWrapper, now time.Time, head int, statusContext, delivery string) {
+	t.Helper()
+	e := models.CommitStatusEvent{ID: 1, Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, SHA: fmt.Sprintf("%040x", head), Context: statusContext, State: "pending", CreatedAt: now}
+	_, err := db.StoreCommitStatusObservation(ctx, e, delivery, now)
+	require.NoError(t, err)
+}
+
+// Standard status-only quota scenario: use the same stored fixture,
+// explicit fake clock, and initial independent REST receipt.
+func testStatusQuotaProjection(t *testing.T, ctx context.Context, now time.Time, clock func() time.Time, wait func(context.Context, time.Duration) error, head int, statusContext, delivery string) (*RunReconciler, *CurrentPRProjection) {
+	t.Helper()
+	db, _ := testProjectionDB(t)
+	seedProjectionStatus(t, ctx, db, now, head, statusContext, delivery)
+	r, p := testProjectionReconciler(t, db, clock, wait)
+	r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
+	return r, p
+}
+
 // Seed the exact retained check used by the HTTP refusal, tiny quota and
 // interrupted-history integration scenarios. Its identity/timestamps must
 // match the corresponding synthetic REST response.
@@ -268,22 +303,11 @@ func TestCurrentPRIntegratedSharedTransportAndHistoricalParity(t *testing.T) {
 func TestCurrentPRIntegratedZeroLegacyAndSharedRateStop(t *testing.T) {
 	for _, name := range []string{"empty", "http200-rate", "http429", "redirect"} {
 		t.Run(name, func(t *testing.T) {
-			db, _ := testProjectionDB(t)
 			ctx := context.Background()
 			now := time.Now().UTC().Truncate(time.Second)
 			logical := now
 			// Status-only repository inventory has zero legacy check observation IDs.
-			e := models.CommitStatusEvent{ID: 1, Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, SHA: fmt.Sprintf("%040x", 1), Context: "observed", State: "pending", CreatedAt: now}
-			_, err := db.StoreCommitStatusObservation(ctx, e, "status", now)
-			require.NoError(t, err)
-			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-			require.NoError(t, err)
-			r.externalClock = func() time.Time { return logical }
-			require.NoError(t, r.EnableExternalCheckVerification(db))
-			p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-			require.NoError(t, err)
-			require.NoError(t, r.EnableCurrentPRProjection(p))
-			r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
+			r, p := testStatusQuotaProjection(t, ctx, now, func() time.Time { return logical }, nil, 1, "observed", "status")
 			calls := 0
 			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
 				calls++
@@ -340,14 +364,7 @@ func TestCurrentPRIntegratedExplicitRetryAfterStopsBothLanes(t *testing.T) {
 			now := time.Now().UTC().Truncate(time.Second).Add(3 * time.Hour)
 			logical := now
 			seedProjectionHistory(t, ctx, db, now)
-			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-			require.NoError(t, err)
-			r.externalClock = func() time.Time { return logical }
-			r.externalDispatchWait = func(_ context.Context, d time.Duration) error { logical = logical.Add(d); return nil }
-			require.NoError(t, r.EnableExternalCheckVerification(db))
-			p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-			require.NoError(t, err)
-			require.NoError(t, r.EnableCurrentPRProjection(p))
+			r, p := testProjectionReconciler(t, db, func() time.Time { return logical }, func(_ context.Context, d time.Duration) error { logical = logical.Add(d); return nil })
 			r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
 			graph, rest := 0, 0
 			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
@@ -391,14 +408,7 @@ func TestCurrentPRIntegratedTinyQuotaAlternatesWholeTurns(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	logical := now
 	event, started := seedProjectionHistory(t, ctx, db, now)
-	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-	require.NoError(t, err)
-	r.externalClock = func() time.Time { return logical }
-	r.externalDispatchWait = func(_ context.Context, d time.Duration) error { return nil }
-	require.NoError(t, r.EnableExternalCheckVerification(db))
-	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-	require.NoError(t, err)
-	require.NoError(t, r.EnableCurrentPRProjection(p))
+	r, p := testProjectionReconciler(t, db, func() time.Time { return logical }, func(_ context.Context, d time.Duration) error { return nil })
 	r.observeExternalCoreRate(coreHeaders(5000, 1002, logical.Add(15*time.Minute)), logical)
 	graph, rest := 0, 0
 	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
@@ -440,14 +450,7 @@ func TestCurrentPRIntegratedNativeAdmittedOwnershipProof(t *testing.T) {
 	}
 	_, err := db.StoreCheckRunObservation(ctx, makeEvent(1, 1, "github"), "first", now)
 	require.NoError(t, err)
-	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-	require.NoError(t, err)
-	r.externalClock = func() time.Time { return now }
-	r.externalDispatchWait = func(context.Context, time.Duration) error { return nil }
-	require.NoError(t, r.EnableExternalCheckVerification(db))
-	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-	require.NoError(t, err)
-	require.NoError(t, r.EnableCurrentPRProjection(p))
+	r, p := testProjectionReconciler(t, db, func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
 	r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
 	calls := 0
 	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
@@ -565,14 +568,7 @@ func TestCurrentPRIntegratedHTTP200GraphQLExhaustionHonorsReset(t *testing.T) {
 	e := models.CheckRunEvent{Action: "created", Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, CheckRun: models.CheckRun{ID: 22, Name: "history", HeadSHA: fmt.Sprintf("%040x", 22), Status: "queued", App: &models.CheckApp{ID: 4, Slug: "fixture"}}}
 	_, err := db.StoreCheckRunObservation(ctx, e, "history", now.Add(-time.Hour))
 	require.NoError(t, err)
-	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-	require.NoError(t, err)
-	r.externalClock = func() time.Time { return logical }
-	r.externalDispatchWait = func(context.Context, time.Duration) error { return nil }
-	require.NoError(t, r.EnableExternalCheckVerification(db))
-	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-	require.NoError(t, err)
-	require.NoError(t, r.EnableCurrentPRProjection(p))
+	r, _ := testProjectionReconciler(t, db, func() time.Time { return logical }, func(context.Context, time.Duration) error { return nil })
 	r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
 	reset := now.Add(45 * time.Minute)
 	graph, rest := 0, 0
@@ -615,14 +611,7 @@ func TestCurrentPRIntegratedRESTReserveDoesNotBlockGraphQL(t *testing.T) {
 			e := models.CheckRunEvent{Action: "created", Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, CheckRun: models.CheckRun{ID: 22, Name: "retained", HeadSHA: fmt.Sprintf("%040x", 22), Status: "queued", App: &models.CheckApp{ID: 4, Slug: "fixture"}}}
 			_, err := db.StoreCheckRunObservation(ctx, e, "history", now.Add(-time.Hour))
 			require.NoError(t, err)
-			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-			require.NoError(t, err)
-			r.externalClock = func() time.Time { return logical }
-			r.externalDispatchWait = func(context.Context, time.Duration) error { return nil }
-			require.NoError(t, r.EnableExternalCheckVerification(db))
-			p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-			require.NoError(t, err)
-			require.NoError(t, r.EnableCurrentPRProjection(p))
+			r, p := testProjectionReconciler(t, db, func() time.Time { return logical }, func(context.Context, time.Duration) error { return nil })
 			r.observeExternalCoreRate(coreHeaders(5000, remaining, now.Add(time.Hour)), now)
 			graph, rest := 0, 0
 			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
@@ -694,17 +683,8 @@ func TestCurrentPRIntegratedProactiveScopeContradictionPublishesUnknownBeforeNew
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	logical := now
-	e := models.CommitStatusEvent{ID: 1, Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, SHA: fmt.Sprintf("%040x", 10000), Context: "admitted", State: "pending", CreatedAt: now}
-	_, err := db.StoreCommitStatusObservation(ctx, e, "fixture", now)
-	require.NoError(t, err)
-	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-	require.NoError(t, err)
-	r.externalClock = func() time.Time { return logical }
-	r.externalDispatchWait = func(context.Context, time.Duration) error { return nil }
-	require.NoError(t, r.EnableExternalCheckVerification(db))
-	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-	require.NoError(t, err)
-	require.NoError(t, r.EnableCurrentPRProjection(p))
+	seedProjectionStatus(t, ctx, db, now, 10000, "admitted", "fixture")
+	r, p := testProjectionReconciler(t, db, func() time.Time { return logical }, func(context.Context, time.Duration) error { return nil })
 	r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
 	graph, head, remaining := 0, 10000, 4900
 	rateOrigin := now
@@ -898,13 +878,7 @@ func TestCurrentPRWallHistoryTurnWaitsForUsableRESTAndConsumesOverlaps(t *testin
 func TestCurrentPRWallHistoryTurnClearsWhenNoRetainedIdentitiesRemain(t *testing.T) {
 	db, _ := testProjectionDB(t)
 	now := time.Now().UTC()
-	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-	require.NoError(t, err)
-	r.externalClock = func() time.Time { return now }
-	require.NoError(t, r.EnableExternalCheckVerification(db))
-	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-	require.NoError(t, err)
-	require.NoError(t, r.EnableCurrentPRProjection(p))
+	r, p := testProjectionReconciler(t, db, func() time.Time { return now }, nil)
 	p.historyWallNext = true
 	r.client.Transport = externalCheckMockTransport(func(*http.Request) (*http.Response, error) {
 		t.Fatal("empty admitted inventory and history cannot dispatch")

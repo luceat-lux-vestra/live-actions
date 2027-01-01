@@ -2,7 +2,6 @@ package services
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -11,7 +10,6 @@ import (
 	"time"
 
 	"github.com/gateixeira/live-actions/internal/currentpr"
-	"github.com/gateixeira/live-actions/models"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,21 +34,9 @@ func TestCurrentPRHTTP200ContradictoryQuotaStopsExpansion(t *testing.T) {
 		{name: "one-second reset skew and lower balance above reserve", remaining: "2500", headerLimit: "5000", resetOffset: time.Hour + time.Second, want: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db, _ := testProjectionDB(t)
 			ctx := context.Background()
 			now := time.Now().UTC().Truncate(time.Second)
-			e := models.CommitStatusEvent{ID: 1, Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, SHA: fmt.Sprintf("%040x", 10000), Context: "admitted", State: "pending", CreatedAt: now}
-			_, err := db.StoreCommitStatusObservation(ctx, e, "fixture", now)
-			require.NoError(t, err)
-			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-			require.NoError(t, err)
-			r.externalClock = func() time.Time { return now }
-			r.externalDispatchWait = func(context.Context, time.Duration) error { return nil }
-			require.NoError(t, r.EnableExternalCheckVerification(db))
-			p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-			require.NoError(t, err)
-			require.NoError(t, r.EnableCurrentPRProjection(p))
-			r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
+			r, p := testStatusQuotaProjection(t, ctx, now, func() time.Time { return now }, func(context.Context, time.Duration) error { return nil }, 10000, "admitted", "fixture")
 			graph := 0
 			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
 				require.Equal(t, http.MethodPost, req.Method)

@@ -2,7 +2,6 @@ package services
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -10,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gateixeira/live-actions/models"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,22 +33,10 @@ func TestCurrentPRRefusalRetainsIndependentQuotaReceipt(t *testing.T) {
 		{"typed rate error with missing remainder", `{"data":null,"errors":[{"type":"RATE_LIMITED"}]}`, "graphql", "", 200, "", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db, _ := testProjectionDB(t)
 			ctx := context.Background()
 			now := time.Now().UTC().Truncate(time.Second)
 			logical := now
-			e := models.CommitStatusEvent{ID: 1, Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, SHA: fmt.Sprintf("%040x", 1), Context: "observed", State: "pending", CreatedAt: now}
-			_, err := db.StoreCommitStatusObservation(ctx, e, "status", now)
-			require.NoError(t, err)
-			r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-			require.NoError(t, err)
-			r.externalClock = func() time.Time { return logical }
-			r.externalDispatchWait = func(context.Context, time.Duration) error { return nil }
-			require.NoError(t, r.EnableExternalCheckVerification(db))
-			p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-			require.NoError(t, err)
-			require.NoError(t, r.EnableCurrentPRProjection(p))
-			r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
+			r, p := testStatusQuotaProjection(t, ctx, now, func() time.Time { return logical }, func(context.Context, time.Duration) error { return nil }, 1, "observed", "status")
 			calls := 0
 			r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
 				require.Equal(t, http.MethodPost, req.Method)
@@ -85,22 +71,10 @@ func TestCurrentPRRefusalRetainsIndependentQuotaReceipt(t *testing.T) {
 // exhausted typed refusal. Its shorter global backoff cannot discard the
 // independent zero balance or grant cold authority within the old window.
 func TestCurrentPRExhaustedTypedRefusalPreservesPriorWindow(t *testing.T) {
-	db, _ := testProjectionDB(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	logical := now
-	e := models.CommitStatusEvent{ID: 1, Repository: models.CheckRepository{ID: 4_000_000_001, FullName: "owner/repo-1"}, SHA: fmt.Sprintf("%040x", 1), Context: "observed", State: "pending", CreatedAt: now}
-	_, err := db.StoreCommitStatusObservation(ctx, e, "status", now)
-	require.NoError(t, err)
-	r, err := NewRunReconciler(nil, "github.com", "mock-only", 15*time.Minute, time.Hour, nil)
-	require.NoError(t, err)
-	r.externalClock = func() time.Time { return logical }
-	r.externalDispatchWait = func(context.Context, time.Duration) error { return nil }
-	require.NoError(t, r.EnableExternalCheckVerification(db))
-	p, err := NewCurrentPRProjection(db, nil, r.externalTime, 30*time.Minute, 24*time.Hour)
-	require.NoError(t, err)
-	require.NoError(t, r.EnableCurrentPRProjection(p))
-	r.observeExternalCoreRate(coreHeaders(5000, 4500, now.Add(time.Hour)), now)
+	r, p := testStatusQuotaProjection(t, ctx, now, func() time.Time { return logical }, func(context.Context, time.Duration) error { return nil }, 1, "observed", "status")
 	calls := 0
 	shorterReset := now.Add(30 * time.Minute)
 	r.client.Transport = externalCheckMockTransport(func(req *http.Request) (*http.Response, error) {
