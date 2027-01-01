@@ -352,11 +352,23 @@ func TestCurrentPRIntegratedZeroLegacyAndSharedRateStop(t *testing.T) {
 	}
 }
 
-// Explicit provider retry guidance is shared with the historical lane even
-// when the current lookup failed with a non-rate-specific HTTP status.
+// Explicit provider retry guidance and complete partial-read refusal text
+// stop the historical lane too; ordinary/malformed denial leaves it available.
 func TestCurrentPRIntegratedExplicitRetryAfterStopsBothLanes(t *testing.T) {
-	for _, name := range []string{"retry-after", "ordinary-refusal"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, retryAfter string
+		status                 int
+		partial                bool
+		stop                   time.Duration
+	}{
+		{"retry-after", "{}", "1200", http.StatusServiceUnavailable, false, 20 * time.Minute},
+		{"ordinary-refusal", "{}", "", http.StatusServiceUnavailable, false, 0},
+		{"partial-read-rate-limit", `{"message":"secondary rate limit"}`, "", http.StatusForbidden, true, 15 * time.Minute},
+		{"partial-read-malformed", `{"message":"secondary rate limit"}x`, "", http.StatusForbidden, true, 0},
+		{"partial-read-typed-refusal", `{"data":null,"errors":[{"type":"RATE_LIMITED"}]}`, "", http.StatusOK, true, 15 * time.Minute},
+		{"partial-read-typed-malformed", `{"data":null,"errors":[{"type":"RATE_LIMITED"}]}x`, "", http.StatusOK, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			db, _ := testProjectionDB(t)
 			ctx := context.Background()
 			// Deliberately diverge the injected shared-clock receipt from wall
@@ -372,10 +384,14 @@ func TestCurrentPRIntegratedExplicitRetryAfterStopsBothLanes(t *testing.T) {
 					graph++
 					require.Equal(t, "https://api.github.com/graphql", req.URL.String())
 					h := http.Header{"X-Ratelimit-Resource": {"graphql"}}
-					if name == "retry-after" {
-						h.Set("Retry-After", "1200")
+					if tc.retryAfter != "" {
+						h.Set("Retry-After", tc.retryAfter)
 					}
-					return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: h, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+					var reader io.Reader = strings.NewReader(tc.body)
+					if tc.partial {
+						reader = &partialGraphQLBody{data: tc.body}
+					}
+					return &http.Response{StatusCode: tc.status, Header: h, Body: io.NopCloser(reader)}, nil
 				}
 				require.Equal(t, http.MethodGet, req.Method)
 				rest++
@@ -386,12 +402,12 @@ func TestCurrentPRIntegratedExplicitRetryAfterStopsBothLanes(t *testing.T) {
 			overview, err := p.Summary(ctx, 0, 0, true)
 			require.NoError(t, err)
 			require.False(t, overview.Checks.Complete)
-			if name == "retry-after" {
-				require.Zero(t, rest, "explicit Retry-After blocks legacy dispatch in the same sweep")
-				require.False(t, r.retryAt.Before(now.Add(20*time.Minute)))
-				logical = now.Add(15 * time.Minute)
+			if tc.stop > 0 {
+				require.Zero(t, rest, "qualified refusal blocks legacy dispatch in the same sweep")
+				require.False(t, r.retryAt.Before(now.Add(tc.stop)))
+				logical = now.Add(tc.stop - time.Minute)
 				r.sweepExternalChecks(ctx)
-				require.Equal(t, 1, graph, "next 15-minute sweep is still inside the explicit backoff")
+				require.Equal(t, 1, graph, "next sweep is still inside the shared backoff")
 				require.Zero(t, rest)
 				require.Equal(t, int64(4500), r.externalCoreRate.remaining)
 			} else {

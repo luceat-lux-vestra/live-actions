@@ -69,3 +69,95 @@ func TestCurrentGraphQLBackoffOnlyExtendsQualifiedReceipt(t *testing.T) {
 		})
 	}
 }
+
+// A transport can return complete JSON bytes alongside an error. The
+// body is unavailable for publication, but an independently parseable
+// bounded 403 refusal must still stop both lanes.
+type partialGraphQLBody struct{ data string }
+
+func (r *partialGraphQLBody) Read(dst []byte) (int, error) {
+	n := copy(dst, r.data)
+	r.data = r.data[n:]
+	if len(r.data) == 0 {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, nil
+}
+
+func TestCurrentGraphQLPartialHTTP403RefusalStopsSharedTurn(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, body string
+		stop       bool
+	}{
+		{"complete rate-limit message with read error", `{"message":"You have exceeded a secondary rate limit"}`, true},
+		{"incomplete rate-like message", `{"message":"secondary rate limit`, false},
+		{"complete prefix followed by malformed JSON", `{"message":"secondary rate limit"}x`, false},
+		{"complete ordinary denial", `{"message":"Resource not accessible"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &RunReconciler{interval: 15 * time.Minute, externalClock: func() time.Time { return now }}
+			page, err := r.readCurrentGraphQLResponse(&http.Response{StatusCode: 403, Body: io.NopCloser(&partialGraphQLBody{data: tc.body})}, currentpr.BatchPage{ActualDispatches: 1})
+			require.Empty(t, page.Body, "read-error body cannot be published as qualified alias data")
+			if tc.stop {
+				require.ErrorIs(t, err, currentpr.ErrSharedBackoff)
+				require.Equal(t, now.Add(15*time.Minute), r.retryAt)
+				return
+			}
+			require.Error(t, err)
+			require.NotErrorIs(t, err, currentpr.ErrSharedBackoff)
+			require.True(t, r.retryAt.IsZero())
+		})
+	}
+}
+
+func TestCurrentGraphQLPartialBodyContradictionCannotExtendStop(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	reset := now.Add(45 * time.Minute)
+	for _, status := range []int{http.StatusOK, http.StatusForbidden} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			r := &RunReconciler{interval: 15 * time.Minute, externalClock: func() time.Time { return now }}
+			h := http.Header{}
+			h.Set("X-RateLimit-Resource", "graphql")
+			h.Set("X-RateLimit-Limit", "5000")
+			h.Set("X-RateLimit-Remaining", "0")
+			h.Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
+			body := backoffFixtureBody(t, 5000, reset.Add(time.Minute), false)
+			// Complete valid quota JSON plus a rate-limit message, followed by a
+			// transport error. No alias data can be published from this response.
+			body = strings.TrimSuffix(body, "}") + `,"message":"secondary rate limit"}`
+			page, err := r.readCurrentGraphQLResponse(&http.Response{StatusCode: status, Header: h, Body: io.NopCloser(&partialGraphQLBody{data: body})}, currentpr.BatchPage{ActualDispatches: 1})
+			require.ErrorIs(t, err, currentpr.ErrSharedBackoff)
+			require.Empty(t, page.Body)
+			require.NotNil(t, page.RateHeader)
+			require.Equal(t, now.Add(15*time.Minute), r.retryAt)
+		})
+	}
+}
+
+func TestCurrentGraphQLPartialHTTP200TypedRefusalStopsSharedTurn(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, body string
+		stop       bool
+	}{
+		{"complete rate-limit", `{"data":null,"errors":[{"type":"RATE_LIMITED"}]}`, true},
+		{"complete abuse", `{"data":null,"errors":[{"type":"ABUSE_DETECTED"}]}`, true},
+		{"incomplete typed refusal", `{"errors":[{"type":"RATE_LIMITED"}`, false},
+		{"malformed trailing text", `{"data":null,"errors":[{"type":"RATE_LIMITED"}]}x`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &RunReconciler{interval: 15 * time.Minute, externalClock: func() time.Time { return now }}
+			page, err := r.readCurrentGraphQLResponse(&http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(&partialGraphQLBody{data: tc.body})}, currentpr.BatchPage{ActualDispatches: 1})
+			require.Empty(t, page.Body)
+			if tc.stop {
+				require.ErrorIs(t, err, currentpr.ErrSharedBackoff)
+				require.Equal(t, now.Add(15*time.Minute), r.retryAt)
+				return
+			}
+			require.Error(t, err)
+			require.NotErrorIs(t, err, currentpr.ErrSharedBackoff)
+			require.True(t, r.retryAt.IsZero())
+		})
+	}
+}

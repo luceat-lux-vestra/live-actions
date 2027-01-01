@@ -90,24 +90,36 @@ func (r *RunReconciler) readCurrentGraphQLResponse(resp *http.Response, page cur
 	}
 	// Defer primary-reset extension until the bounded response has been
 	// inspected. Explicit Retry-After and HTTP refusal still stop both lanes.
-	if hasCurrentGraphQLRetryAfter(resp.Header) || currentGraphQLHTTPRateRefusal(resp, page.Body) {
-		r.applyCurrentGraphQLBackoff(resp.Header, page.Body)
-		return page, currentpr.ErrSharedBackoff
-	}
-	if resp.StatusCode != http.StatusOK {
+	if retryAfter := hasCurrentGraphQLRetryAfter(resp.Header); retryAfter || resp.StatusCode != http.StatusOK {
+		// Complete, bounded JSON may be delivered with a read error. It can
+		// identify a refusal or disprove reset extension, but must not be
+		// copied into page.Body or used to publish alias evidence.
+		refusalBody := boundedCurrentGraphQLRefusalBody(body)
+		if retryAfter || currentGraphQLHTTPRateRefusal(resp, refusalBody) {
+			r.applyCurrentGraphQLBackoff(resp.Header, refusalBody)
+			return page, currentpr.ErrSharedBackoff
+		}
 		return page, fmt.Errorf("current PR lookup HTTP %d", resp.StatusCode)
 	}
+	refusalBody := page.Body
+	if !bodyAvailable {
+		refusalBody = boundedCurrentGraphQLRefusalBody(body)
+	}
 	// A typed global refusal stops both lanes regardless of the presence or
-	// agreement of a quota receipt. The worker processes the same body.
-	if currentpr.BodyHasSharedBackoff(page.Body) {
-		r.applyCurrentGraphQLBackoff(resp.Header, page.Body)
+	// agreement of a quota receipt. If the read failed, preserve only this
+	// refusal decision and never let the worker publish the partial body.
+	if currentpr.BodyHasSharedBackoff(refusalBody) {
+		r.applyCurrentGraphQLBackoff(resp.Header, refusalBody)
+		if !bodyAvailable {
+			return page, currentpr.ErrSharedBackoff
+		}
 		return page, nil
 	}
 	// Exhaustion stops this turn even if the receipt is incomplete or its
 	// bounded body cannot be read. Only independent, noncontradictory
 	// primary evidence may extend the stop beyond the minimum.
 	if currentGraphQLExhausted(resp.Header, page.RateHeader) {
-		r.applyCurrentGraphQLBackoff(resp.Header, page.Body)
+		r.applyCurrentGraphQLBackoff(resp.Header, refusalBody)
 		return page, currentpr.ErrSharedBackoff
 	}
 	if !bodyAvailable {
@@ -117,6 +129,16 @@ func (r *RunReconciler) readCurrentGraphQLResponse(resp *http.Response, page cur
 		return page, fmt.Errorf("current PR lookup rate category unverified")
 	}
 	return page, nil
+}
+
+// Require one complete bounded JSON document before interpreting refusal
+// text. Incomplete, malformed or oversized bytes convey no such evidence;
+// explicit HTTP status and retry headers are handled independently.
+func boundedCurrentGraphQLRefusalBody(body []byte) []byte {
+	if len(body) <= maxReconciliationResponseBytes && json.Valid(body) {
+		return body
+	}
+	return nil
 }
 
 // Reuse the existing HTTP refusal classifier without rereading the network
