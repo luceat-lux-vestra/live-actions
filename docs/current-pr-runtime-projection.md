@@ -54,7 +54,10 @@ Shared HTTP 403/429
 rate-limit evidence, explicit Retry-After or GraphQL HTTP 200 rate errors
 stop the shared turn. These GraphQL rate-limit and explicit-hint refusal
 paths use the same shared external clock and preserve at least the minimum
-stop, even if category headers are unusable. A single valid Retry-After
+stop, even if category headers are unusable. Independently qualified header
+quota bounds survive typed body refusal, explicit retry guidance, HTTP
+failure, or unavailable body; these constrain future cold dispatches without
+authorizing expansion or publishing alias data from a refused response. A single valid Retry-After
 seconds value or a qualified exhausted GraphQL reset may extend but never
 shorten that window; contradictory or unrelated reset headers cannot.
 Unusable

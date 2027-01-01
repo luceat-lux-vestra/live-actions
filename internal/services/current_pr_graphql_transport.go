@@ -80,6 +80,9 @@ func (r *RunReconciler) currentGraphQLRequest(ctx context.Context, request curre
 func (r *RunReconciler) readCurrentGraphQLResponse(resp *http.Response, page currentpr.BatchPage) (currentpr.BatchPage, error) {
 	defer resp.Body.Close()
 	page.RequireRateHeader = true
+	// A header-only receipt can constrain quota on every actual response,
+	// independently of status or the ability to read/qualify its body.
+	page.RateHeader = parseCurrentGraphQLRate(resp.Header, r.externalTime())
 	// Explicit provider retry guidance is shared across current and
 	// historical lookups, even on non-rate-specific HTTP responses.
 	if hasCurrentGraphQLRetryAfter(resp.Header) {
@@ -102,7 +105,6 @@ func (r *RunReconciler) readCurrentGraphQLResponse(resp *http.Response, page cur
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReconciliationResponseBytes+1))
 	if err != nil || len(body) > maxReconciliationResponseBytes {
 		if exhausted {
-			page.RateHeader = parseCurrentGraphQLRate(resp.Header, r.externalTime())
 			return page, currentpr.ErrSharedBackoff
 		}
 		return page, fmt.Errorf("current PR response unavailable or oversized")
@@ -121,7 +123,6 @@ func (r *RunReconciler) readCurrentGraphQLResponse(resp *http.Response, page cur
 	// Even an HTTP-200 data response may consume the last actual point.
 	// An exact exhausted GraphQL header is an immediate shared stop, not
 	// authority for another dispatch based on a contradictory JSON receipt.
-	page.RateHeader = parseCurrentGraphQLRate(resp.Header, r.externalTime())
 	page.Body = body
 	if exhausted {
 		return page, currentpr.ErrSharedBackoff
@@ -129,9 +130,10 @@ func (r *RunReconciler) readCurrentGraphQLResponse(resp *http.Response, page cur
 	return page, nil
 }
 
-// Typed primary quota evidence for successful GraphQL data only. No REST
-// category, duplicate/missing/malformed value, or implausible reset can
-// authorize expansion. Receipt validation does not rewrite GraphQL data.
+// Typed primary quota evidence from an actual GraphQL HTTP response. A
+// receipt alone can constrain bounds, never authorize expansion. No REST
+// category, duplicate/missing/malformed value, or implausible reset is
+// eligible. Receipt validation does not rewrite GraphQL data.
 func parseCurrentGraphQLRate(h http.Header, now time.Time) *currentpr.HeaderRateEvidence {
 	if len(h.Values("X-RateLimit-Resource")) != 1 || h.Get("X-RateLimit-Resource") != "graphql" ||
 		len(h.Values("X-RateLimit-Limit")) != 1 || len(h.Values("X-RateLimit-Remaining")) != 1 ||

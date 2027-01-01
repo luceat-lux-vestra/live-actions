@@ -447,9 +447,7 @@ func (w *Worker) observePageRate(page BatchPage, now time.Time) bool {
 	}
 	body, bodyOK := readRateEvidence(page.Body, now)
 	header := page.RateHeader
-	headerOK := header != nil && header.Limit > 0 && header.Remaining >= 0 &&
-		header.Remaining <= header.Limit && header.ResetAt.After(now) &&
-		!header.ResetAt.After(now.Add(PrimaryResetHorizon))
+	headerOK := validPageRateHeader(header, now)
 	if !bodyOK && !headerOK {
 		w.rateTrusted = false
 		return false
@@ -467,6 +465,23 @@ func (w *Worker) observePageRate(page BatchPage, now time.Time) bool {
 		w.retainUnqualifiedRate(body, now, body.ResetAt.After(now.Add(PrimaryResetHorizon)))
 		return false
 	}
+	bound, agree := reconcilePageRatePair(body, *header, now)
+	if !agree {
+		w.retainUnqualifiedRate(bound, now, true)
+		return false
+	}
+	return w.observeQualifiedRate(bound, now)
+}
+
+func validPageRateHeader(header *HeaderRateEvidence, now time.Time) bool {
+	return header != nil && header.Limit > 0 && header.Remaining >= 0 &&
+		header.Remaining <= header.Limit && header.ResetAt.After(now) &&
+		!header.ResetAt.After(now.Add(PrimaryResetHorizon))
+}
+
+// Independently typed receipts can only tighten numeric bounds. Only an
+// agreeing nearby reset pair can grant the worker a qualified anchor.
+func reconcilePageRatePair(body RateEvidence, header HeaderRateEvidence, now time.Time) (RateEvidence, bool) {
 	const resetSkew = time.Second
 	agree := body.Limit == header.Limit &&
 		!body.ResetAt.After(now.Add(PrimaryResetHorizon)) &&
@@ -474,17 +489,12 @@ func (w *Worker) observePageRate(page BatchPage, now time.Time) bool {
 		!body.ResetAt.After(header.ResetAt.Add(resetSkew))
 	body.Remaining = min(body.Remaining, header.Remaining)
 	body.Limit = max(body.Limit, header.Limit)
-	if !agree {
-		w.retainUnqualifiedRate(body, now, true)
-		return false
-	}
-	// The later of these two independently qualified nearby resets
-	// conservatively delays rollover; later responses still use the fixed
-	// actual-window anchor, not a moving chain.
-	if header.ResetAt.After(body.ResetAt) {
+	// The later of independently qualified nearby resets conservatively
+	// delays rollover. Later responses still use the fixed window anchor.
+	if agree && header.ResetAt.After(body.ResetAt) {
 		body.ResetAt = header.ResetAt
 	}
-	return w.observeQualifiedRate(body, now)
+	return body, agree
 }
 
 func (w *Worker) retainUnqualifiedRate(next RateEvidence, now time.Time, disputed bool) {
@@ -665,9 +675,10 @@ func (w *Worker) readQualifiedBatch(ctx context.Context, read BoundedReader, req
 	}
 	used += page.ActualDispatches
 	if err != nil || ctx.Err() != nil {
-		// A qualified exhausted success response can stop before any data
-		// publication but must retain its low-water quota evidence.
-		if errors.Is(err, ErrSharedBackoff) && page.RequireRateHeader && page.RateHeader != nil {
+		// Any actual refusal can stop before data publication but must
+		// retain independently qualified quota evidence. Refusal itself
+		// still revokes expansion and never publishes alias data.
+		if page.ActualDispatches > 0 && page.RequireRateHeader && page.RateHeader != nil {
 			w.observePageRate(page, clock().UTC())
 		}
 		w.rateTrusted = false
