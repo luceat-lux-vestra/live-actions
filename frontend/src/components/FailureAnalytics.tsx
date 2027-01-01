@@ -96,7 +96,7 @@ const FailureJobsTableBody = ({ jobs, loaded }: { jobs: FailingJob[]; loaded: bo
   <tbody>
     {jobs.length === 0 ? (
       <tr>
-        <td colSpan={4} className="py-8 text-center text-sm text-gray-600">
+        <td colSpan={4} className="py-8 text-center text-sm text-gray-400">
           {loaded ? 'No failures in this period' : 'No loaded result for this scope'}
         </td>
       </tr>
@@ -124,7 +124,7 @@ const FailureJobsTable = ({ summary, loaded }: { summary?: FailureAnalyticsSumma
 
 export const FailureAnalytics = ({ ready, repo }: Props) => {
   const [period, setPeriod] = useState<Period>('day')
-  const { data, error } = useScopedAnalytics(ready, repo, period, getFailureAnalytics)
+  const { data, errorReason } = useScopedAnalytics(ready, repo, period, getFailureAnalytics)
 
   const trendData = useMemo(() => {
     if (!data?.trend) return []
@@ -140,7 +140,7 @@ export const FailureAnalytics = ({ ready, repo }: Props) => {
 
   return (
     <div className="space-y-6">
-      <AnalyticsScopeNotice error={error} loaded={data !== null} />
+      <AnalyticsScopeNotice errorReason={errorReason} loaded={data !== null} />
       <FailureSummaryCards summary={summary} />
 
       {/* Failure Trend Chart */}
@@ -170,7 +170,7 @@ export const FailureAnalytics = ({ ready, repo }: Props) => {
         <div className="h-[240px] sm:h-[320px]">
           {trendData.length === 0 ? (
             <div className="flex h-full items-center justify-center">
-              <span className="text-sm text-gray-600">{data ? 'No data available for this period' : 'No loaded result for this scope'}</span>
+              <span className="text-sm text-gray-400">{data ? 'No data available for this period' : 'No loaded result for this scope'}</span>
             </div>
           ) : (
             <ResponsiveContainer width="100%" height="100%">

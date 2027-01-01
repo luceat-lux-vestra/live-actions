@@ -61,7 +61,7 @@ const LabelTrendChart = ({ labels, trendData, period, onPeriodChange, emptyMessa
     <div className="h-[240px] sm:h-[320px]">
       {trendData.length === 0 ? (
         <div className="flex h-full items-center justify-center">
-          <span className="text-sm text-gray-600">{emptyMessage}</span>
+          <span className="text-sm text-gray-400">{emptyMessage}</span>
         </div>
       ) : (
         <ResponsiveContainer width="100%" height="100%">
@@ -137,7 +137,7 @@ const LabelTrendChart = ({ labels, trendData, period, onPeriodChange, emptyMessa
 
 export const LabelDemand = ({ ready, repo }: Props) => {
   const [period, setPeriod] = useState<Period>('day')
-  const { data, error } = useScopedAnalytics(ready, repo, period, getLabelDemand)
+  const { data, errorReason } = useScopedAnalytics(ready, repo, period, getLabelDemand)
 
   const labels = useMemo(() => {
     if (!data?.summary) return []
@@ -167,7 +167,7 @@ export const LabelDemand = ({ ready, repo }: Props) => {
 
   return (
     <div className="space-y-6">
-      <AnalyticsScopeNotice error={error} loaded={data !== null} />
+      <AnalyticsScopeNotice errorReason={errorReason} loaded={data !== null} />
       <p className="text-xs text-gray-400">Jobs created within the selected period are grouped by the first recorded runner label; each labelled job counts once, not once per label.</p>
       {/* Current demand per label */}
       {activeLabels.length > 0 && (
@@ -206,7 +206,7 @@ export const LabelDemand = ({ ready, repo }: Props) => {
             <tbody>
               {summary.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-8 text-center text-sm text-gray-600">
+                  <td colSpan={5} className="py-8 text-center text-sm text-gray-400">
                     {emptyMessage}
                   </td>
                 </tr>

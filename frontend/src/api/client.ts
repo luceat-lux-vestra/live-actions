@@ -20,6 +20,7 @@ import type {
   ReviewActivitySummary,
 } from './types'
 import { decodeCurrentPR } from './currentPR'
+import { HttpError } from './requestError'
 
 // End-to-end budget for a JSON request, including CSRF recovery and body
 // consumption. The shared CSRF flight also has its own independent budget.
@@ -150,12 +151,6 @@ const headers = (): Record<string, string> => {
 
 async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   return withRequestDeadline(signal, (requestSignal) => fetchJsonWithinDeadline<T>(url, requestSignal))
-}
-
-class HttpError extends Error {
-  constructor(readonly status: number, statusText: string) {
-    super(`${status} ${statusText}`)
-  }
 }
 
 async function fetchJsonWithinDeadline<T>(url: string, signal: AbortSignal): Promise<T> {

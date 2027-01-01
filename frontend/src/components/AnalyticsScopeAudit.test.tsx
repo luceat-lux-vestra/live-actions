@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { FailureAnalytics } from "./FailureAnalytics"
 import { LabelDemand } from "./LabelDemand"
 import type { FailureAnalyticsResponse, LabelDemandResponse } from "../api/types"
+import { HttpError } from "../api/requestError"
 
 const { getFailureAnalytics, getLabelDemand } = vi.hoisted(() => ({
   getFailureAnalytics: vi.fn(), getLabelDemand: vi.fn(),
@@ -75,19 +76,26 @@ describe("analytics scope response races — audit", () => {
     expect(latest.aborted).toBe(true)
   })
   it("a failed new repository read is unknown, not old data or a false zero", async () => {
-    getFailureAnalytics.mockResolvedValueOnce(failures(22)).mockRejectedValueOnce(new Error("unavailable"))
+    getFailureAnalytics.mockResolvedValueOnce(failures(22)).mockRejectedValueOnce(new HttpError(503, "secret-url-token"))
     const {rerender}=render(<FailureAnalytics ready repo="owner/a" />)
     expect(await screen.findByText("22")).toBeInTheDocument()
     rerender(<FailureAnalytics ready repo="owner/b" />)
-    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load analytics")
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("Could not load analytics")
+    expect(alert).toHaveTextContent("HTTP 503")
+    expect(alert).not.toHaveTextContent("secret-url-token")
+    for (const message of screen.getAllByText("No loaded result for this scope")) {
+      expect(message).toHaveClass("text-gray-400")
+    }
     expect(screen.queryByText("22")).not.toBeInTheDocument()
     expect(totalCompletedCard().getByText("—")).toBeInTheDocument()
   })
   it("does not revive cached failure counts after A succeeds, B fails, then A reloads", async () => {
     let resolveA!: (value: FailureAnalyticsResponse) => void
+    const pendingA = new Promise<FailureAnalyticsResponse>(resolve => { resolveA = resolve })
     getFailureAnalytics.mockResolvedValueOnce(failures(22))
       .mockRejectedValueOnce(new Error("B unavailable"))
-      .mockImplementationOnce(() => new Promise(resolve => { resolveA = resolve }))
+      .mockReturnValueOnce(pendingA)
     const { rerender } = render(<FailureAnalytics ready repo="owner/a" />)
     expect(await screen.findByText("22")).toBeInTheDocument()
     rerender(<FailureAnalytics ready repo="owner/b" />)
@@ -96,7 +104,7 @@ describe("analytics scope response races — audit", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Loading analytics")
     expect(screen.queryByText("22")).not.toBeInTheDocument()
     expect(totalCompletedCard().getByText("—")).toBeInTheDocument()
-    await act(async () => { resolveA(failures(33)) })
+    await act(async () => { resolveA(failures(33)); await pendingA })
     expect(totalCompletedCard().getByText("33")).toBeInTheDocument()
   })
   it("preserves the populated failure row and links", async () => {
@@ -114,6 +122,16 @@ describe("analytics scope response races — audit", () => {
     expect(within(row).getByText("3")).toBeInTheDocument()
     expect(within(row).getByText("10")).toBeInTheDocument()
     expect(within(row).getByText("30.0%")).toBeInTheDocument()
+  })
+  it("uses readable unknown placeholders and preserves a safe label diagnostic", async () => {
+    getLabelDemand.mockRejectedValueOnce(new TypeError("private request URL"))
+    render(<LabelDemand ready repo="owner/a" />)
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("Network or response transfer failed")
+    expect(alert).not.toHaveTextContent("private request URL")
+    for (const message of screen.getAllByText("No loaded result for this scope")) {
+      expect(message).toHaveClass("text-gray-400")
+    }
   })
   it("exposes the label trend period selection for assistive technology", () => {
     render(<LabelDemand ready={false} repo="" />)
