@@ -94,7 +94,7 @@ func (db *DBWrapper) CompleteReconciledJob(ctx context.Context, candidate JobRec
 		  AND COALESCE(updated_at, '') = ? AND COALESCE(conclusion, '') = ?
 		  AND (COALESCE(html_url, '') <> '' OR
 		       COALESCE((SELECT html_url FROM workflow_runs WHERE id = workflow_jobs.run_id), '') = ?)`,
-		job.Conclusion, formatNullableTime(job.StartedAt.UTC()), formatNullableTime(job.CompletedAt.UTC()), job.RunAttempt,
+		job.Conclusion, formatNullableTime(job.StartedAt), formatNullableTime(job.CompletedAt), job.RunAttempt,
 		candidate.ID, candidate.RunID, candidate.RunAttempt, candidate.Status, candidate.HTMLURL, candidate.CreatedRaw,
 		candidate.StartedRaw, candidate.CompletedRaw, candidate.UpdatedRaw, candidate.Conclusion, candidate.ParentURL)
 	if err != nil {

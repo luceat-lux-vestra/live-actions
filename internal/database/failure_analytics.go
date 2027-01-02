@@ -11,19 +11,19 @@ import (
 // GetFailureAnalytics returns failure summary statistics for completed jobs
 // within the given time window. If repo is non-empty, filters to that repository.
 func (db *DBWrapper) GetFailureAnalytics(ctx context.Context, since time.Duration, repo string) (*models.FailureAnalytics, error) {
-	cutoff := time.Now().Add(-since).Format(time.RFC3339)
+	coarse, cutoff := nativeJobTimeCutoffs(since)
 
 	repoJoin, repoArgs := jobRepoFilter(repo)
 
 	var totalCompleted, totalFailed, totalCancelled int
-	args := append([]interface{}{cutoff}, repoArgs...)
+	args := append([]interface{}{coarse, cutoff}, repoArgs...)
 	err := db.readDB.QueryRowContext(ctx, `
 		SELECT
 			COUNT(*),
 			COALESCE(SUM(CASE WHEN j.conclusion IN ('failure','timed_out') THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN j.conclusion = 'cancelled' THEN 1 ELSE 0 END), 0)
 		FROM workflow_jobs j`+repoJoin+`
-		WHERE j.status = 'completed' AND j.completed_at >= ?`+repoWhere(repo), args...).Scan(&totalCompleted, &totalFailed, &totalCancelled)
+		WHERE j.status = 'completed' AND j.completed_at >= ? AND julianday(j.completed_at) >= julianday(?)`+repoWhere(repo), args...).Scan(&totalCompleted, &totalFailed, &totalCancelled)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get failure summary: %w", err)
 	}
@@ -40,7 +40,7 @@ func (db *DBWrapper) GetFailureAnalytics(ctx context.Context, since time.Duratio
 			SUM(CASE WHEN j.conclusion IN ('failure','timed_out') THEN 1 ELSE 0 END) AS failures,
 			COUNT(*) AS total
 		FROM workflow_jobs j`+repoJoin+`
-		WHERE j.status = 'completed' AND j.completed_at >= ?`+repoWhere(repo)+`
+		WHERE j.status = 'completed' AND j.completed_at >= ? AND julianday(j.completed_at) >= julianday(?)`+repoWhere(repo)+`
 		GROUP BY j.name
 		HAVING failures > 0
 		ORDER BY failures DESC
@@ -81,7 +81,7 @@ func (db *DBWrapper) GetFailureAnalytics(ctx context.Context, since time.Duratio
 // GetFailureTrend returns time-bucketed failure/success/cancelled counts.
 // Uses hourly buckets for periods <= 1 day, daily buckets otherwise.
 func (db *DBWrapper) GetFailureTrend(ctx context.Context, since time.Duration, repo string) ([]models.FailureTrendPoint, error) {
-	cutoff := time.Now().Add(-since).Format(time.RFC3339)
+	coarse, cutoff := nativeJobTimeCutoffs(since)
 
 	bucketFormat := "%Y-%m-%dT%H:00:00Z"
 	if since > 24*time.Hour {
@@ -89,7 +89,7 @@ func (db *DBWrapper) GetFailureTrend(ctx context.Context, since time.Duration, r
 	}
 
 	repoJoin, repoArgs := jobRepoFilter(repo)
-	args := append([]interface{}{cutoff}, repoArgs...)
+	args := append([]interface{}{coarse, cutoff}, repoArgs...)
 
 	rows, err := db.readDB.QueryContext(ctx, fmt.Sprintf(`
 		SELECT
@@ -98,7 +98,7 @@ func (db *DBWrapper) GetFailureTrend(ctx context.Context, since time.Duration, r
 			COALESCE(SUM(CASE WHEN j.conclusion = 'success' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN j.conclusion = 'cancelled' THEN 1 ELSE 0 END), 0)
 		FROM workflow_jobs j`+repoJoin+`
-		WHERE j.status = 'completed' AND j.completed_at >= ?`+repoWhere(repo)+`
+		WHERE j.status = 'completed' AND j.completed_at >= ? AND julianday(j.completed_at) >= julianday(?)`+repoWhere(repo)+`
 		GROUP BY bucket
 		ORDER BY bucket ASC`, bucketFormat), args...)
 	if err != nil {

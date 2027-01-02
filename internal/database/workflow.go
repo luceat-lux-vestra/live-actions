@@ -129,8 +129,8 @@ func (db *DBWrapper) MutateWorkflowJobForDelivery(ctx context.Context, workflowJ
 				return JobMutationResult{}, nil
 			}
 			if _, err := tx.ExecContext(ctx, completeJobSQL+" WHERE id = ?",
-				workflowJob.Conclusion, formatNullableTime(workflowJob.StartedAt.UTC()),
-				formatNullableTime(workflowJob.CompletedAt.UTC()), workflowJob.RunAttempt, workflowJob.ID); err != nil {
+				workflowJob.Conclusion, formatNullableTime(workflowJob.StartedAt),
+				formatNullableTime(workflowJob.CompletedAt), workflowJob.RunAttempt, workflowJob.ID); err != nil {
 				_ = tx.Rollback()
 				return JobMutationResult{}, err
 			}
@@ -189,7 +189,7 @@ func (db *DBWrapper) MutateWorkflowJobForDelivery(ctx context.Context, workflowJ
 			run_id = excluded.run_id,
 			run_attempt = excluded.run_attempt`,
 		workflowJob.ID, string(workflowJob.Name), string(workflowJob.Status), labelsToJSON(workflowJob.Labels),
-		workflowJob.HtmlUrl, string(workflowJob.Conclusion), workflowJob.CreatedAt.Format(time.RFC3339), formatNullableTime(workflowJob.StartedAt), formatNullableTime(workflowJob.CompletedAt), workflowJob.RunID, workflowJob.RunAttempt,
+		workflowJob.HtmlUrl, string(workflowJob.Conclusion), formatNativeTime(workflowJob.CreatedAt), formatNullableTime(workflowJob.StartedAt), formatNullableTime(workflowJob.CompletedAt), workflowJob.RunID, workflowJob.RunAttempt,
 	)
 
 	if err != nil {
@@ -315,7 +315,7 @@ func (db *DBWrapper) MutateWorkflowRunForDelivery(ctx context.Context, workflowR
 			run_attempt = excluded.run_attempt`,
 		workflowRun.ID, string(workflowRun.Name), string(workflowRun.Status), string(workflowRun.RepositoryName),
 		string(workflowRun.HtmlUrl), string(workflowRun.DisplayTitle), string(workflowRun.Conclusion),
-		workflowRun.CreatedAt.Format(time.RFC3339), formatNullableTime(workflowRun.RunStartedAt), formatNullableTime(workflowRun.UpdatedAt), workflowRun.RunAttempt,
+		formatNativeTime(workflowRun.CreatedAt), formatNullableTime(workflowRun.RunStartedAt), formatNullableTime(workflowRun.UpdatedAt), workflowRun.RunAttempt,
 	)
 
 	if err != nil {
@@ -338,6 +338,8 @@ const runHasJobStatus = "EXISTS (SELECT 1 FROM workflow_jobs WHERE " + runJobSta
 // GetWorkflowRunsPaginated retrieves workflow runs with pagination support.
 // If repo is non-empty, results are filtered to that repository.
 // If status is non-empty, results are filtered to that status/conclusion.
+// Order known creation instants newest first, with unknown legacy times last
+// and stable ID ordering for equal or unknown instants.
 func (db *DBWrapper) GetWorkflowRunsPaginated(ctx context.Context, page int, limit int, repo string, status string) ([]models.WorkflowRun, int, error) {
 	offset := (page - 1) * limit
 
@@ -371,10 +373,10 @@ func (db *DBWrapper) GetWorkflowRunsPaginated(ctx context.Context, page int, lim
 		return nil, 0, err
 	}
 
-	queryArgs := append(args, limit, offset)
+	args = append(args, limit, offset)
 	rows, err := db.readDB.QueryContext(ctx,
-		"SELECT id, name, status, repository, html_url, display_title, conclusion, created_at, run_started_at, updated_at, run_attempt FROM workflow_runs "+where+" ORDER BY created_at DESC LIMIT ? OFFSET ?",
-		queryArgs...)
+		"SELECT id, name, status, repository, html_url, display_title, conclusion, created_at, run_started_at, updated_at, run_attempt FROM workflow_runs "+where+" ORDER BY julianday(created_at) DESC, id DESC LIMIT ? OFFSET ?",
+		args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -426,8 +428,10 @@ func (db *DBWrapper) GetRepositories(ctx context.Context) ([]string, error) {
 	return repos, nil
 }
 
+// Within each run attempt, sort by known creation instants, then by ID.
+// Keep the attempt precedence even when legacy timestamps are unparseable.
 func (db *DBWrapper) GetWorkflowJobsByRunID(ctx context.Context, runID int64) ([]models.WorkflowJob, error) {
-	rows, err := db.readDB.QueryContext(ctx, "SELECT id, name, run_id, status, labels, html_url, conclusion, created_at, started_at, completed_at, run_attempt FROM workflow_jobs WHERE run_id = ? ORDER BY run_attempt DESC, created_at DESC, id DESC", runID)
+	rows, err := db.readDB.QueryContext(ctx, "SELECT id, name, run_id, status, labels, html_url, conclusion, created_at, started_at, completed_at, run_attempt FROM workflow_jobs WHERE run_id = ? ORDER BY run_attempt DESC, julianday(created_at) DESC, id DESC", runID)
 	if err != nil {
 		return nil, err
 	}
@@ -589,7 +593,7 @@ func (db *DBWrapper) CleanupOldData(ctx context.Context, retentionPeriod time.Du
 	}
 
 	// Clean up old metrics snapshots
-	if _, err := tx.Exec("DELETE FROM metrics_snapshots WHERE timestamp < ?", cutoffTime); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM metrics_snapshots WHERE timestamp < ?", cutoff.UTC().Format("2006-01-02 15:04:05")); err != nil {
 		return 0, 0, 0, fmt.Errorf("failed to delete old metrics snapshots: %w", err)
 	}
 
@@ -606,13 +610,13 @@ func (db *DBWrapper) CleanupOldData(ctx context.Context, retentionPeriod time.Du
 // for longer than the given threshold as 'stale'. This handles cases
 // where webhook events were missed and jobs are left in a non-terminal state.
 func (db *DBWrapper) CleanupStaleJobs(ctx context.Context, threshold time.Duration) (int64, error) {
-	cutoffTime := time.Now().Add(-threshold).Format(time.RFC3339)
+	cutoffTime := time.Now().UTC().Add(-threshold).Format(time.RFC3339)
 
 	result, err := db.writeDB.ExecContext(ctx, `
 		UPDATE workflow_jobs
 		SET status = 'stale', completed_at = CURRENT_TIMESTAMP
 		WHERE status IN ('queued', 'in_progress')
-		AND created_at < ?`, cutoffTime)
+		AND julianday(created_at) < julianday(?)`, cutoffTime)
 	if err != nil {
 		return 0, fmt.Errorf("failed to mark stale jobs: %w", err)
 	}
@@ -684,12 +688,24 @@ func (db *DBWrapper) ObserveJobCounts(ctx context.Context) (models.MetricsUpdate
 	return counts, nil
 }
 
-// formatNullableTime formats a time.Time as RFC3339 string, returning nil for zero times
+// formatNativeTime stores UTC when the instant fits RFC3339's four-digit
+// year range. An accepted local offset may cross either boundary on UTC
+// conversion; retain its representable provider form rather than losing
+// the instant to an unparsable string. SQLite may leave such dates unknown.
+func formatNativeTime(t time.Time) string {
+	utc := t.UTC()
+	if utc.Year() < 0 || utc.Year() > 9999 {
+		return t.Format(time.RFC3339)
+	}
+	return utc.Format(time.RFC3339)
+}
+
+// Keep absent evidence NULL; otherwise preserve the native instant.
 func formatNullableTime(t time.Time) interface{} {
 	if t.IsZero() {
 		return nil
 	}
-	return t.Format(time.RFC3339)
+	return formatNativeTime(t)
 }
 
 // parseTime parses an RFC3339 string into time.Time, returning zero time on failure

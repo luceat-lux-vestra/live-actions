@@ -11,7 +11,7 @@ import (
 // GetLabelDemandSummary returns per-label demand statistics for the given time window.
 // If repo is non-empty, filters to that repository.
 func (db *DBWrapper) GetLabelDemandSummary(ctx context.Context, since time.Duration, repo string) ([]models.LabelDemandSummary, error) {
-	cutoff := time.Now().Add(-since).Format(time.RFC3339)
+	cutoff := time.Now().UTC().Add(-since).Format(time.RFC3339)
 
 	repoJoin, repoArgs := jobRepoFilter(repo)
 	args := append([]interface{}{cutoff}, repoArgs...)
@@ -23,12 +23,13 @@ func (db *DBWrapper) GetLabelDemandSummary(ctx context.Context, since time.Durat
 			SUM(CASE WHEN j.status = 'in_progress' THEN 1 ELSE 0 END) AS running,
 			SUM(CASE WHEN j.status = 'queued' THEN 1 ELSE 0 END) AS queued,
 			COALESCE(AVG(
-				CASE WHEN j.started_at != '' AND j.created_at != ''
+				CASE WHEN j.started_at != '' AND j.created_at != '' AND COALESCE(j.conclusion, '') <> 'skipped'
+				AND julianday(j.started_at) >= julianday(j.created_at)
 				THEN (julianday(j.started_at) - julianday(j.created_at)) * 86400
 				END
 			), 0) AS avg_queue_seconds
 		FROM workflow_jobs j`+repoJoin+`
-		WHERE j.created_at >= ? AND json_extract(j.labels, '$[0]') IS NOT NULL`+repoWhere(repo)+`
+		WHERE julianday(j.created_at) >= julianday(?) AND json_extract(j.labels, '$[0]') IS NOT NULL`+repoWhere(repo)+`
 		GROUP BY label
 		ORDER BY total_jobs DESC`, args...)
 	if err != nil {
@@ -58,7 +59,7 @@ func (db *DBWrapper) GetLabelDemandSummary(ctx context.Context, since time.Durat
 // GetLabelDemandTrend returns time-bucketed per-label job counts.
 // Uses hourly buckets for periods <= 1 day, daily buckets otherwise.
 func (db *DBWrapper) GetLabelDemandTrend(ctx context.Context, since time.Duration, repo string) ([]models.LabelDemandTrendPoint, error) {
-	cutoff := time.Now().Add(-since).Format(time.RFC3339)
+	cutoff := time.Now().UTC().Add(-since).Format(time.RFC3339)
 
 	bucketFormat := "%Y-%m-%dT%H:00:00Z"
 	if since > 24*time.Hour {
@@ -74,7 +75,7 @@ func (db *DBWrapper) GetLabelDemandTrend(ctx context.Context, since time.Duratio
 			json_extract(j.labels, '$[0]') AS label,
 			COUNT(*) AS count
 		FROM workflow_jobs j`+repoJoin+`
-		WHERE j.created_at >= ? AND json_extract(j.labels, '$[0]') IS NOT NULL`+repoWhere(repo)+`
+		WHERE julianday(j.created_at) >= julianday(?) AND json_extract(j.labels, '$[0]') IS NOT NULL`+repoWhere(repo)+`
 		GROUP BY bucket, label
 		ORDER BY bucket ASC, label ASC`, bucketFormat), args...)
 	if err != nil {
