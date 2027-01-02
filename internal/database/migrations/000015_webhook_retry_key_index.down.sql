@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS idx_webhook_events_pending_key_retry;

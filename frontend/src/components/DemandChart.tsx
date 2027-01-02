@@ -15,10 +15,11 @@ import { PERIODS, formatTime } from '../utils/format'
 interface Props {
   data: MetricsResponse | null
   period: Period
+  failed?: boolean
   onPeriodChange: (p: Period) => void
 }
 
-export function DemandChart({ data, period, onPeriodChange }: Props) {
+export function DemandChart({ data, period, failed = false, onPeriodChange }: Props) {
   const chartData = useMemo(() => {
     if (!data) return []
     const running = data.time_series.running_jobs?.data?.result ?? []
@@ -67,7 +68,11 @@ export function DemandChart({ data, period, onPeriodChange }: Props) {
       </div>
 
       <div className="h-[240px] sm:h-[320px]">
-        {chartData.length === 0 ? (
+        {!data ? (
+          <div className="flex h-full items-center justify-center">
+            <span className="text-sm text-gray-500">{failed ? 'Could not load chart' : 'Loading chart…'}</span>
+          </div>
+        ) : chartData.length === 0 ? (
           <div className="flex h-full items-center justify-center">
             <span className="text-sm text-gray-600">No data available for this period</span>
           </div>
@@ -117,7 +122,7 @@ export function DemandChart({ data, period, onPeriodChange }: Props) {
               <Area
                 type="monotone"
                 dataKey="running"
-                name="Running"
+                name="Running Jobs"
                 stroke="#34d399"
                 strokeWidth={2}
                 fill="url(#gradRunning)"
@@ -126,7 +131,7 @@ export function DemandChart({ data, period, onPeriodChange }: Props) {
               <Area
                 type="monotone"
                 dataKey="queued"
-                name="Queued"
+                name="Queued Jobs"
                 stroke="#fbbf24"
                 strokeWidth={2}
                 fill="url(#gradQueued)"
@@ -142,11 +147,11 @@ export function DemandChart({ data, period, onPeriodChange }: Props) {
         <div className="mt-3 flex items-center justify-center gap-6 text-xs text-gray-400">
           <span className="flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-emerald-400" />
-            Running
+            Running Jobs
           </span>
           <span className="flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-amber-400" />
-            Queued
+            Queued Jobs
           </span>
         </div>
       )}

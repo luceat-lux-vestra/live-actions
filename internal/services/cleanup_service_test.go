@@ -41,6 +41,7 @@ func TestCleanupService_StartStop(t *testing.T) {
 	expectedStaleThreshold := config.GetStaleJobThreshold()
 	mockDB.On("CleanupStaleJobs", mock.Anything, expectedStaleThreshold).Return(int64(0), nil)
 	mockDB.On("CleanupOldData", mock.Anything, expectedRetention).Return(int64(0), int64(0), int64(0), nil)
+	mockDB.On("ExpireManagedFailedPayloads", mock.Anything, mock.AnythingOfType("time.Time"), database.MaxFailedPayloadExpiryBatch).Return(0, nil)
 
 	// Start the service in a goroutine since it blocks
 	done := make(chan struct{})
@@ -84,6 +85,7 @@ func TestCleanupService_ContextCancellation(t *testing.T) {
 	expectedStaleThreshold := config.GetStaleJobThreshold()
 	mockDB.On("CleanupStaleJobs", mock.Anything, expectedStaleThreshold).Return(int64(0), nil)
 	mockDB.On("CleanupOldData", mock.Anything, expectedRetention).Return(int64(0), int64(0), int64(0), nil)
+	mockDB.On("ExpireManagedFailedPayloads", mock.Anything, mock.AnythingOfType("time.Time"), database.MaxFailedPayloadExpiryBatch).Return(0, nil)
 
 	// Start the service in a goroutine since it blocks
 	done := make(chan struct{})
@@ -103,4 +105,16 @@ func TestCleanupService_ContextCancellation(t *testing.T) {
 
 	// Verify expectations
 	mockDB.AssertExpectations(t)
+}
+
+func TestManagedFailedExpirySweepIsBounded(t *testing.T) {
+	setupTestLogger()
+	db := new(database.MockDatabase)
+	cfg := &config.Config{}
+	cs := NewCleanupService(cfg, db, context.Background())
+	defer cs.cancel()
+	db.On("ExpireManagedFailedPayloads", mock.Anything, mock.AnythingOfType("time.Time"), database.MaxFailedPayloadExpiryBatch).
+		Return(database.MaxFailedPayloadExpiryBatch, nil).Times(10)
+	cs.performFailedPayloadExpiry()
+	db.AssertExpectations(t)
 }

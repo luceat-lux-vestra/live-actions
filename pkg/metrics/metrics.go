@@ -22,8 +22,12 @@ type Registry struct {
 	JobConclusionsTotal *prometheus.CounterVec
 
 	// Webhook ingest counters: outcome ∈ {accepted, rejected_queue_full,
-	// rejected_invalid, ignored, spilled, spill_failed, permanent_failure}.
-	WebhookEventsTotal *prometheus.CounterVec
+	// rejected_invalid, rejected_persistence, ignored, spilled, spill_failed, permanent_failure}.
+	WebhookEventsTotal             *prometheus.CounterVec
+	WebhookAdmissionFailuresTotal  *prometheus.CounterVec
+	WebhookBodyReadFailuresTotal   *prometheus.CounterVec
+	WebhookBodyReadDurationSeconds *prometheus.HistogramVec
+	CICompletionObservationsTotal  *prometheus.CounterVec
 
 	// Ingest queue capacity is set once at startup; depth is supplied by the
 	// service via RegisterIngestQueueDepth.
@@ -70,9 +74,31 @@ func NewRegistry() *Registry {
 			Help: "Total number of webhook deliveries received, partitioned by event type and outcome",
 		}, []string{"event_type", "outcome"}),
 
+		WebhookAdmissionFailuresTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "live_actions_webhook_admission_failures_total",
+			Help: "Webhook admission failures by bounded diagnostic reason",
+		}, []string{"reason"}),
+
+		// Pre-HMAC transport diagnostics. Labels are bounded, untrusted event hints.
+		WebhookBodyReadFailuresTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "live_actions_webhook_body_read_failures_total",
+			Help: "Pre-authentication webhook body read failures by safe reason and unverified event hint",
+		}, []string{"reason", "event_hint"}),
+		WebhookBodyReadDurationSeconds: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "live_actions_webhook_body_read_duration_seconds",
+			Help:    "Pre-authentication webhook request-body read wall time by success or failure",
+			Buckets: []float64{0.001, 0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10, 20, 30},
+		}, []string{"outcome"}),
+
+		// Optional CI source only: fixed mode/outcome labels, no event identities.
+		CICompletionObservationsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "live_actions_ci_completion_observations_total",
+			Help: "Optional CI source reservation and terminal outcome observations by bounded mode and reason",
+		}, []string{"mode", "outcome"}),
+
 		IngestQueueCapacity: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "live_actions_ingest_queue_capacity",
-			Help: "Maximum number of events the in-memory ingest queue can buffer",
+			Help: "Maximum concurrent webhook admission reservations",
 		}),
 
 		FlushBatchDurationSeconds: prometheus.NewHistogram(prometheus.HistogramOpts{
@@ -83,7 +109,7 @@ func NewRegistry() *Registry {
 
 		FlushBatchEvents: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "live_actions_flush_batch_events",
-			Help:    "Number of events processed in a single flushReadyEvents tick",
+			Help:    "Number of eligible events attempted during a single flushReadyEvents tick",
 			Buckets: prometheus.ExponentialBuckets(1, 2, 14), // 1 .. ~8k
 		}),
 
@@ -104,6 +130,10 @@ func NewRegistry() *Registry {
 		r.QueueDurationSeconds,
 		r.JobConclusionsTotal,
 		r.WebhookEventsTotal,
+		r.WebhookAdmissionFailuresTotal,
+		r.WebhookBodyReadFailuresTotal,
+		r.WebhookBodyReadDurationSeconds,
+		r.CICompletionObservationsTotal,
 		r.IngestQueueCapacity,
 		r.FlushBatchDurationSeconds,
 		r.FlushBatchEvents,
@@ -144,7 +174,7 @@ func (r *Registry) ResetJobsByLabel() {
 func (r *Registry) RegisterIngestQueueDepth(depth func() float64) {
 	g := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "live_actions_ingest_queue_depth",
-		Help: "Current number of events buffered in the in-memory ingest queue",
+		Help: "Current in-flight webhook admission reservations",
 	}, depth)
 	_ = prometheus.Register(g)
 }

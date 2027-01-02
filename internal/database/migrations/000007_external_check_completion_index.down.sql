@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS idx_check_run_observations_completion_time;

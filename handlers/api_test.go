@@ -377,9 +377,11 @@ func TestGetCurrentMetrics_Success(t *testing.T) {
 	mockDB.On("GetMetricsSummary", mock.Anything, mock.Anything).Return(map[string]float64{
 		"running_jobs":   5,
 		"queued_jobs":    3,
+		"running_runs":   2,
+		"queued_runs":    1,
 		"avg_queue_time": 0,
 		"peak_demand":    0,
-	}, nil)
+	}, models.MetricsUpdateEvent{RunningJobs: 5, QueuedJobs: 3, RunningRuns: 2, QueuedRuns: 1, Epoch: "server-a", Revision: 42}, nil)
 	mockDB.On("GetMetricsHistory", mock.Anything, mock.Anything).Return([]models.MetricsSnapshot{}, nil)
 
 	router.GET("/api/current-metrics", handler.GetCurrentMetrics())
@@ -400,6 +402,12 @@ func TestGetCurrentMetrics_Success(t *testing.T) {
 	currentMetrics := response["current_metrics"].(map[string]interface{})
 	assert.Equal(t, float64(5), currentMetrics["running_jobs"])
 	assert.Equal(t, float64(3), currentMetrics["queued_jobs"])
+	assert.Equal(t, float64(2), currentMetrics["running_runs"])
+	assert.Equal(t, float64(1), currentMetrics["queued_runs"])
+	assert.NotContains(t, currentMetrics, "job_counts_revision")
+	assert.Equal(t, "server-a", response["job_counts_epoch"])
+	assert.Equal(t, float64(42), response["job_counts_revision"])
+	assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
 
 	mockDB.AssertExpectations(t)
 }
@@ -408,7 +416,7 @@ func TestGetCurrentMetrics_DBError(t *testing.T) {
 	router, mockDB, testConfig := setupAPITest()
 	handler := NewAPIHandler(testConfig, mockDB)
 
-	mockDB.On("GetMetricsSummary", mock.Anything, mock.Anything).Return(map[string]float64(nil), assert.AnError)
+	mockDB.On("GetMetricsSummary", mock.Anything, mock.Anything).Return(map[string]float64(nil), models.MetricsUpdateEvent{}, assert.AnError)
 
 	router.GET("/api/current-metrics", handler.GetCurrentMetrics())
 
@@ -431,7 +439,7 @@ func TestGetCurrentMetrics_WithTimeSeries(t *testing.T) {
 		"queued_jobs":    1,
 		"avg_queue_time": 0,
 		"peak_demand":    0,
-	}, nil)
+	}, models.MetricsUpdateEvent{RunningJobs: 2, QueuedJobs: 1, Epoch: "server-a", Revision: 43}, nil)
 	mockDB.On("GetMetricsHistory", mock.Anything, mock.Anything).Return([]models.MetricsSnapshot{
 		{Timestamp: 1672531200, Running: 2, Queued: 1},
 		{Timestamp: 1672531260, Running: 3, Queued: 0},

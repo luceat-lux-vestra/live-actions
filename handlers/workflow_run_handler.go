@@ -7,13 +7,15 @@ import (
 	"time"
 
 	"github.com/gateixeira/live-actions/internal/database"
+	"github.com/gateixeira/live-actions/internal/services"
 	"github.com/gateixeira/live-actions/models"
 	"github.com/gateixeira/live-actions/pkg/logger"
 	"go.uber.org/zap"
 )
 
 type WorkflowRunHandler struct {
-	db database.DatabaseInterface
+	db            database.DatabaseInterface
+	refreshCounts func()
 }
 
 func NewWorkflowRunHandler(db database.DatabaseInterface) *WorkflowRunHandler {
@@ -25,6 +27,22 @@ func (h *WorkflowRunHandler) GetEventType() string {
 }
 
 func (h *WorkflowRunHandler) HandleEvent(eventData []byte, sequence *models.EventSequence) error {
+	return h.HandleEventContext(context.Background(), eventData, sequence)
+}
+
+func (h *WorkflowRunHandler) HandleEventContext(ctx context.Context, eventData []byte, sequence *models.EventSequence) error {
+	_, err := h.handleEventWithMutation(ctx, eventData, sequence, false)
+	return err
+}
+
+// The optional proof capability lives on the actual database implementation.
+// Existing interface implementations/mocks retain the previous bool API.
+// Callers without the private live-admission proof can never get an alert.
+type trackedRunMutator interface {
+	MutateWorkflowRunForDelivery(context.Context, models.WorkflowRun, time.Time, string) (database.RunMutationResult, error)
+}
+
+func (h *WorkflowRunHandler) handleEventWithMutation(ctx context.Context, eventData []byte, sequence *models.EventSequence, needProof bool) (database.RunMutationResult, error) {
 	var event models.WorkflowRunEvent
 	if err := json.Unmarshal(eventData, &event); err != nil {
 		logger.Logger.Error("Failed to parse workflow_run JSON payload",
@@ -34,7 +52,7 @@ func (h *WorkflowRunHandler) HandleEvent(eventData []byte, sequence *models.Even
 		logger.Logger.Debug("Raw event data",
 			zap.ByteString("data", eventData),
 			zap.String("delivery_id", sequence.DeliveryID))
-		return fmt.Errorf("invalid JSON payload: %w", err)
+		return database.RunMutationResult{}, fmt.Errorf("invalid JSON payload: %v: %w", err, services.ErrPermanent)
 	}
 
 	event.WorkflowRun.Status = models.JobStatus(event.Action)
@@ -47,7 +65,7 @@ func (h *WorkflowRunHandler) HandleEvent(eventData []byte, sequence *models.Even
 			zap.String("action", event.Action),
 			zap.Int64("run_id", event.WorkflowRun.ID),
 			zap.String("delivery_id", sequence.DeliveryID))
-		return nil
+		return database.RunMutationResult{}, nil
 	}
 
 	logger.Logger.Info("Processing workflow run event",
@@ -59,23 +77,33 @@ func (h *WorkflowRunHandler) HandleEvent(eventData []byte, sequence *models.Even
 		zap.Time("received_at", sequence.ReceivedAt))
 
 	// Store run data in database with atomicity checks
-	updated, err := h.db.AddOrUpdateRun(context.TODO(), event.WorkflowRun, sequence.Timestamp)
+	var mutation database.RunMutationResult
+	var err error
+	if db, ok := h.db.(trackedRunMutator); needProof && ok {
+		mutation, err = db.MutateWorkflowRunForDelivery(ctx, event.WorkflowRun, sequence.Timestamp, sequence.DeliveryID)
+	} else {
+		mutation.Changed, err = h.db.AddOrUpdateRunForDelivery(ctx, event.WorkflowRun, sequence.Timestamp, sequence.DeliveryID)
+	}
 	if err != nil {
 		logger.Logger.Error("Error saving run to database",
 			zap.Error(err),
 			zap.String("delivery_id", sequence.DeliveryID),
 			zap.Int64("run_id", event.WorkflowRun.ID))
-		return fmt.Errorf("failed to save workflow run: %w", err)
+		return database.RunMutationResult{}, fmt.Errorf("failed to save workflow run: %w", err)
 	}
 
 	// If the run was not updated due to atomicity constraints, skip further processing
-	if !updated {
+	if !mutation.Changed {
 		logger.Logger.Info("Skipping older event for run that already reached terminal state",
 			zap.Int64("run_id", event.WorkflowRun.ID),
 			zap.String("incoming_status", string(event.WorkflowRun.Status)),
 			zap.Time("event_timestamp", sequence.Timestamp),
 			zap.String("delivery_id", sequence.DeliveryID))
-		return nil
+		return mutation, nil
+	}
+
+	if h.refreshCounts != nil {
+		h.refreshCounts()
 	}
 
 	// Send SSE event for workflow run update
@@ -89,7 +117,7 @@ func (h *WorkflowRunHandler) HandleEvent(eventData []byte, sequence *models.Even
 	})
 
 	logger.Logger.Debug("Event handled successfully", zap.String("event_type", h.GetEventType()))
-	return nil
+	return mutation, nil
 }
 
 func (h *WorkflowRunHandler) ExtractEventTimestamp(eventData []byte) (time.Time, error) {
